@@ -133,13 +133,9 @@ class Monitor14(QtWidgets.QMainWindow):
                                  "幅度: EEG±200μV", "幅度: EEG±500μV"])
         self.cmb_scale.setCurrentIndex(0)
         self.cmb_scale.currentIndexChanged.connect(self._set_eeg_scale)
-        # S1 要求"幅度标尺"覆盖两类曲线: 只给 EEG 调、fNIRS 固定 ±0.5 mM 就不算可调
-        self.cmb_fscale = QtWidgets.QComboBox()
-        self.cmb_fscale.addItems(["幅度: fNIRS±0.2mM", "幅度: fNIRS±0.5mM",
-                                  "幅度: fNIRS±1mM", "幅度: fNIRS±2mM"])
-        self.cmb_fscale.setCurrentIndex(1)
-        self.cmb_fscale.currentIndexChanged.connect(
-            lambda i: setattr(self, "fnirs_scale", (0.2, 0.5, 1.0, 2.0)[i]))
+        # fNIRS 纵轴量程固定 ±fnirs_scale（默认 ±0.5mM），不对外给下拉框：
+        # 现场误把它当成"信号幅度设置"，切到 ±2mM 后曲线被压平就以为数据不对。
+        # 需要改量程时改这一个常量即可，EEG 的幅度下拉框（cmb_scale）保留。
         # 缩放后必须能停在当前视野: 否则 40ms 一次的重绘会把手动缩放抢回去
         self.btn_follow = QtWidgets.QPushButton("跟随最新")
         self.btn_follow.setCheckable(True); self.btn_follow.setChecked(True)
@@ -164,7 +160,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self.btn_verify = QtWidgets.QPushButton("离线自检")
         self.btn_verify.clicked.connect(self._open_verify)
         for w in (self.btn_pause, self.cmb_fnirs, self.cmb_win, self.cmb_scale,
-                  self.cmb_fscale, self.btn_follow, self.btn_clock, self.btn_solo,
+                  self.btn_follow, self.btn_clock, self.btn_solo,
                   self.btn_verify, self.lbl):
             bar.addWidget(w)
         lay.addLayout(bar)
