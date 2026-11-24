@@ -78,6 +78,31 @@ def test_error_cleared_after_successful_install(win):
     assert "打开失败" not in win.lbl_link.text()
 
 
+def test_esc_leaves_solo_on_the_real_main_window(win, app):
+    """[规格] 放大页标题写着"按 Esc 返回" —— 在主窗口按 Esc 必须回 14 图。
+
+    旧实现把 QShortcut 挂在 Monitor14 上(WidgetWithChildrenShortcut), 但主窗口
+    只嵌 mon.centralWidget(), Monitor14 从不 show, 快捷键不在活动窗口链,
+    用户按 Esc 毫无反应 —— 界面文案与行为不符。这个用例用真实按键事件
+    (不是直接调 _restore_grid) 才测得到接线, 直接调方法等于没测。
+    """
+    from PyQt5 import QtCore, QtTest
+
+    win.show(); app.processEvents(); win.activateWindow(); app.processEvents()
+    win.mon._solo_plot(0)
+    assert win.mon._stack.currentWidget() is win.mon._solo_page
+
+    QtTest.QTest.keyClick(win, QtCore.Qt.Key_Escape)
+    app.processEvents()
+    assert win.mon._solo is None, "主窗口按 Esc 没有退出放大"
+    assert win.mon._stack.currentWidget() is win.mon._grid_page
+
+    # 非放大态按 Esc 不应有任何副作用（守卫存在）
+    QtTest.QTest.keyClick(win, QtCore.Qt.Key_Escape)
+    app.processEvents()
+    assert win.mon._stack.currentWidget() is win.mon._grid_page
+
+
 def test_port_list_has_no_fake_entry(win):
     """没插线时不能凭空塞一个 COM3，否则界面说"有口"、一点就报错。"""
     from serial.tools import list_ports

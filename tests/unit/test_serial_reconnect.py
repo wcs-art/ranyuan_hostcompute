@@ -28,12 +28,18 @@ class _FakeSerial:
         self.closed = False
         self._payload = b"\xAA\x55" + bytes(10)
         self._left = 10
+        self._pending_ack = b""   # 握手阶段待读的 "OK ... result=0"
 
     @property
     def in_waiting(self) -> int:
-        return len(self._payload)
+        return len(self._pending_ack or self._payload)
 
     def read(self, n: int) -> bytes:
+        # 启动握手：_send_eeg_command 写完命令后立刻 read 等固件确认。
+        # 这一段不计入 fail_after —— 那个计数是给"读帧时设备被拔掉"用的。
+        if self._pending_ack:
+            ack, self._pending_ack = self._pending_ack, b""
+            return ack
         self.reads += 1
         if self.fail_after is not None and self.reads > self.fail_after:
             raise OSError("ClearCommError failed (device removed)")
@@ -42,6 +48,22 @@ class _FakeSerial:
 
     def close(self) -> None:
         self.closed = True
+
+    def reset_input_buffer(self) -> None:
+        # 源码在发模式命令前会清接收缓冲（避免残留帧被当成命令应答）。
+        self._pending_ack = b""
+
+    def flush(self) -> None:
+        pass
+
+    def write(self, data: bytes) -> int:
+        # 源码现在要跟固件做命令握手：发 "EEG OUTPUT UART" / "EEG UART ON"
+        # 并等 "OK ... result=0"。假串口按命令回一段确认，否则 start() 直接
+        # 抛 LinkError，根本走不到"读帧->断线重连"这条被测路径。
+        cmd = data.decode("ascii", "replace").strip()
+        if cmd:
+            self._pending_ack = f"OK {cmd} result=0\r\n".encode("ascii")
+        return len(data)
 
 
 @pytest.fixture()
@@ -53,7 +75,10 @@ def fake_serial(monkeypatch):
     """
     made: list[_FakeSerial] = []
 
-    def factory(com, baud, timeout=0.2):
+    def factory(com, baud, timeout=0.2, write_timeout=None, **kwargs):
+        # 源码 new 了 write_timeout=2（写命令要限时），mock 必须收下这个参数，
+        # 否则测试报 "unexpected keyword argument 'write_timeout'" —— 那是 mock 落后，
+        # 不是串口链路坏了。其余未知关键字一并吞掉，避免以后加参数又挂。
         fs = _FakeSerial(com, baud, timeout, fail_after=3 if not made else None)
         made.append(fs)
         return fs

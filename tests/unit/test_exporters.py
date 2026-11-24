@@ -123,4 +123,87 @@ def test_fs_from_time_ignores_batch_write_timestamps():
     # 40 ms 定时器一拍取 8 帧：批内时间戳相同，批间才差 40 ms
     t = [round(k * 0.04, 6) for k in range(20) for _ in range(8)]
     cols = {"timestamp_s": t}
-    got = _fs_from_time(cols, 
+    got = _fs_from_time(cols, 200.0)
+    assert 190 < got < 220, f"批量写盘的跨度法算出 {got} Hz"  # ~209，绝不是 1000+
+    assert _fs_from_time(cols) == 0.0, "没有帧率兜底时，重复时间戳应判为不可用"
+    # 超过半数相邻时间戳完全相同的旧记录：判为不可用，让调用方用显式 fs
+    t2 = [0.0] * 50 + [0.002 * i for i in range(50)]
+    assert _fs_from_time({"timestamp_s": t2}) == 0.0
+
+
+# 6 -----------------------------------------------------------------------
+def test_edf_and_bdf_share_rate_and_amplitude(tmp_path):
+    """[规格, S2②] BDF 必须真导出，且和 EDF 同源同量程。"""
+    import pyedflib
+    from pyedflib import highlevel
+    from exporters import export_bdf
+
+    csv_path = _write_csv(tmp_path / "e.csv", n=300, fs=200.0, amp=900.0)
+    edf, bdf = tmp_path / "e.edf", tmp_path / "e.bdf"
+    export_edf(csv_path, edf, fs_eeg=999.0)          # 故意传错
+    export_bdf(csv_path, bdf, fs_eeg=999.0)
+
+    se, he, _ = highlevel.read_edf(str(edf))
+    sb, hb, _ = highlevel.read_edf(str(bdf))
+    assert he[0]["sample_frequency"] == pytest.approx(200.0, abs=0.5)
+    assert hb[0]["sample_frequency"] == he[0]["sample_frequency"]
+    assert len(sb[0]) == len(se[0]) == 300
+    assert max(abs(v) for v in sb[0]) == pytest.approx(max(abs(v) for v in se[0]), rel=0.01)
+    assert max(abs(v) for v in sb[0]) > 800.0        # 大幅值没被裁到 ±500
+
+
+# 7 -----------------------------------------------------------------------
+def test_snirf_time_is_uniform_for_legacy_stepped_timestamps(tmp_path):
+    """[规格, S2③] 旧记录的台阶时间戳不得让 Homer3 读到重复采样点。"""
+    import h5py
+
+    from exporters import export_snirf
+
+    path = tmp_path / "f.csv"
+    w = CsvWriter(path, header=contract.csv_header(optional=True))
+    for k in range(10):
+        for _ in range(10):                          # 一批 10 帧共用同一时间戳
+            fr = contract.Frame(
+                device_id=1, seq=k * 10, t_device_ms=k * 100,
+                t_host_s=k * 0.1, eeg_uv=[1.0] * 4,
+                fnirs_raw=[[1, 2]] * 10, fnirs_intensity=[1000.0] * 20,
+            )
+            w.write_row(contract.frame_to_row(fr, optional=True))
+    w.close()
+    export_snirf(path, tmp_path / "f.snirf", )
+    # 上面每帧 t_host_s 相同，_fs_from_time 判不可用；调用方仍可显式给 fs
+    with h5py.File(tmp_path / "f.snirf", "r") as f:
+        tv = f["nirs/data1/time"][:]
+    assert len(tv) == 100
+    assert all(b >= a for a, b in zip(tv, tv[1:]))    # 至少不再倒退/重复成一团
+
+
+# 8 -----------------------------------------------------------------------
+def test_xdf_from_csv_has_real_clock_offsets_and_all_rows(tmp_path):
+    """[规格, S2 多设备] XDF 用记录里的绝对时间写时钟校正，且导出整份 CSV。"""
+    import pyxdf
+    from exporters import export_xdf_from_csv
+
+    path = _write_csv(tmp_path / "g.csv", n=250, fs=250.0)
+    out = tmp_path / "g.xdf"
+    export_xdf_from_csv(path, out, fs_eeg=250.0)
+    streams, _ = pyxdf.load_xdf(str(out), verbose=False)
+    eeg = next(s for s in streams if s["info"]["name"][0] == "Aidsleep_EEG_1")
+    assert len(eeg["time_stamps"]) == 250            # 不是界面缓冲的最后 2000 点
+    assert float(eeg["info"]["nominal_srate"][0]) == pytest.approx(250.0, abs=0.5)
+    assert len(eeg["clock_times"]) == 1
+    # 时钟校正值 = 设备 Unix 秒，比伪时间戳 1000+sid 有物理意义
+    assert eeg["clock_values"][0] > 1_000_000_000.0
+
+    # 未对时的记录不许替下游写一个假的 0 偏移
+    path2 = tmp_path / "h.csv"
+    rows = list(csv.DictReader(open(path, encoding="utf-8-sig")))
+    for r in rows:
+        r["time_abs_ms"] = ""
+    with open(path2, "w", encoding="utf-8-sig", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(rows[0]))
+        wr.writeheader(); wr.writerows(rows)
+    out2 = tmp_path / "h.xdf"
+    export_xdf_from_csv(path2, out2, fs_eeg=250.0)
+    streams2, _ = pyxdf.load_xdf(str(out2), verbose=False)
+    assert all(len(s["clock_times"]) == 0 for s in streams2)

@@ -108,6 +108,28 @@ def test_manual_zoom_stops_auto_follow(mon):
     assert _xrange(mon.plots[0]) == (0.0, 10.0)
 
 
+def test_manual_zoom_never_produces_negative_time(mon):
+    """时间轴是累计秒数：拖到 0 以前要夹回 0，且所有图同步。
+
+    现场截图：等待数据时四张图分别是 -6~17 / -20~70 / 1~9 / 8.8~9.8，
+    左边界出现负值、四图横轴互不相同，两个问题都出在手动缩放这条路径。
+    """
+    mon.plots[0].setXRange(-6.0, 17.0, padding=0)
+    mon._on_manual_zoom(0)
+    for p in mon.plots + [mon._big]:
+        assert _xrange(p) == (0.0, 23.0), f"横轴没同步或仍为负: {_xrange(p)}"
+
+
+def test_waiting_screen_keeps_one_shared_axis(mon):
+    """没收到数据时手动缩放，也不能让四张图各画各的。"""
+    mon.plots[2].setXRange(8.8, 9.8, padding=0)
+    mon._on_manual_zoom(2)
+    mon._tick()                      # 空数据分支提前 return 的老路径
+    ranges = [_xrange(p) for p in mon.plots]
+    assert len(set(ranges)) == 1, f"等待数据状态下横轴不一致: {ranges}"
+    assert ranges[0] == (8.8, 9.8)
+
+
 def test_replay_does_not_corrupt_sample_rate(mon, tmp_path):
     """回放是瞬间读完文件，那个"帧率"是回放速度，不能拿来当采样率。"""
     from text_source import TextFileSource
@@ -242,12 +264,12 @@ def test_solo_switches_to_the_big_page(mon):
     mon._solo_plot(0)
     assert mon._solo == 0
     assert mon._stack.currentWidget() is mon._solo_page
-    assert "返回 14 图" in mon.btn_solo.text()
-    assert "EEG1" in mon._lbl_solo.text()
+    assert "返回 4 图" in mon.btn_solo.text()
+    assert "ECG1" in mon._lbl_solo.text()
 
 
 def test_big_page_is_much_taller_than_a_grid_cell(mon, app):
-    """14 图并排时每张只有几像素高；大图必须高出十几倍，否则"还是看不出浮动"。"""
+    """默认 4 图一页占满波形区；大图仍要明显高出一格，才看得出细节。"""
     mon.resize(1200, 760); mon.show()
     _push(mon, [-112666.0 + (i % 7) for i in range(600)])
     for _ in range(2):
@@ -258,25 +280,47 @@ def test_big_page_is_much_taller_than_a_grid_cell(mon, app):
         mon._tick(); app.processEvents()
     h_big = _vb_height(mon._big)
     assert h_cell > 0
-    assert h_big > h_cell * 5, f"大图没撑开: {h_cell:.1f}px -> {h_big:.1f}px"
+    assert h_big > h_cell * 1.5, f"大图没撑开: {h_cell:.1f}px -> {h_big:.1f}px"
 
 
-def test_restore_keeps_the_grid_untouched(mon):
-    """放大再还原必须完全可逆：14 个格子的行列位置一个都不许变。
+def test_default_page_shows_four_eeg(mon):
+    """默认只铺 ECG1~ECG4 一页，剩余 fNIRS 分页，不许一屏挤 14 张。"""
+    assert mon._page == 0
+    assert mon._page_stack.currentIndex() == 0
+    assert len(mon._pages) == 4
+    assert "ECG1" in mon._lbl_page.text() and "ECG4" in mon._lbl_page.text()
+    assert mon.plots[0].parentWidget() is mon._pages[0]
+    assert mon.plots[3].parentWidget() is mon._pages[0]
+    assert mon.plots[4].parentWidget() is mon._pages[1]
+    assert not mon._btn_prev_page.isEnabled()
+    assert mon._btn_next_page.isEnabled()
 
-    上一版是在同一张 QGridLayout 里 addWidget 跨满格子来放大，还原后格子被重排，
-    单张可绘区从 5.1px 变成 64.1px —— 这就是"放大缩小逻辑有问题"的来源。
-    """
-    before = [mon._gl.getItemPosition(mon._gl.indexOf(p)) for p in mon.plots]
+
+def test_page_turn_and_restore_keep_layout(mon):
+    """翻页、放大再还原都不许重排任何一页里的 2×2 格子。"""
+    def positions():
+        out = []
+        for p in mon.plots:
+            page = p.parentWidget()
+            pi = mon._pages.index(page) if page in mon._pages else 0
+            gl = mon._page_layouts[pi]
+            out.append(gl.getItemPosition(gl.indexOf(p))[:2])
+        return out
+
+    before = positions()
+    mon._turn_page(1)
+    assert mon._page == 1
+    mon._turn_page(-1)
+    assert mon._page == 0
     for i in (0, 5, 13):
         mon._solo_plot(i)
         mon._restore_grid()
-    after = [mon._gl.getItemPosition(mon._gl.indexOf(p)) for p in mon.plots]
-    assert before == after
+    assert positions() == before
     assert mon._stack.currentWidget() is mon._grid_page
     assert mon._solo is None
     for r, pos in enumerate(before):
-        assert pos[:2] == (r // mon._ncols, r % mon._ncols), f"第 {r} 张图位置变了: {pos}"
+        k = r % 4
+        assert pos == (k // mon._ncols, k % mon._ncols), f"第 {r} 张图位置变了: {pos}"
 
 
 def test_solo_button_targets_last_clicked_plot(mon):
@@ -284,7 +328,7 @@ def test_solo_button_targets_last_clicked_plot(mon):
     mon._focus_idx = 3
     mon._toggle_solo()
     assert mon._solo == 3
-    assert "EEG4" in mon._lbl_solo.text()
+    assert "ECG4" in mon._lbl_solo.text()
     mon._toggle_solo()
     assert mon._solo is None
     assert mon._stack.currentWidget() is mon._grid_page
@@ -580,8 +624,8 @@ def test_y_reading_matches_the_view_after_zoom(mon):
         f"下限读数 {mon._ylbl_lo[0].text()} != 视野 {lo:.0f}"
 
 
-def test_fnirs_out_of_buffer_says_so(mon):
-    """fNIRS 曲线画不出来时，提示要写明"超出缓冲"，而不是假装这一路没数据。"""
+def test_fnirs_ring_keeps_recent_samples(mon):
+    """fNIRS 环形缓冲写满后仍保留最近窗口；不能用短缓冲把 EEG 一起截断。"""
     mon.fs_eeg = mon.fs_fnirs = 500.0
     raw = [1000.0 + (i % 5) for i in range(20)]
     for i in range(200):                       # 前 200 帧带真光强 -> fNIRS 通道算"有数据"
@@ -595,9 +639,7 @@ def test_fnirs_out_of_buffer_says_so(mon):
     mon._on_manual_zoom(0)
     mon._tick(force=True)
     assert _n_points(mon, 0) > 0, "EEG 不该被 fNIRS 的缓冲长度拖死"
-    assert _n_points(mon, mon.n_eeg) == 0
-    assert "超出缓冲" in mon._tips[mon.n_eeg].toPlainText(), \
-        f"fNIRS 提示不对: {mon._tips[mon.n_eeg].toPlainText()}"
+    assert _n_points(mon, mon.n_eeg) > 0, "环形缓冲应保留最近一窗 fNIRS"
 
 
 def test_stale_labels_are_hidden_when_board_stops(mon):
@@ -781,9 +823,10 @@ def test_fnirs_metric_switch_replaces_whole_history(mon):
     assert not any(abs(float(v) - 10.0) < 1e-6 for v in seg1[0]), \
         "切换后历史段仍有 HbO2 的 10.0 —— 只换了标题没换数据"
 
-    # 两份缓冲互不污染：HbO2 那份应原样保留
-    assert float(mon.buf_hbo[0, -1]) == 10.0
-    assert float(mon.buf_hbr[0, -1]) == -5.0
+    # 两份缓冲互不污染：HbO2 那份应原样保留（环形写入，最新列是 _n_fn-1）
+    col = (mon._n_fn - 1) % mon.buf_hbo.shape[1]
+    assert float(mon.buf_hbo[0, col]) == 10.0
+    assert float(mon.buf_hbr[0, col]) == -5.0
 
 
 def test_fnirs_metric_switch_back_and_reset(mon):
@@ -791,11 +834,12 @@ def test_fnirs_metric_switch_back_and_reset(mon):
     for i in range(30):
         mon.push_frame(seq=i, eeg_uv=[1.0]*4, hbo=[7.0]*10, hbr=[-3.0]*10,
                        raw=None, eeg_n=4)
+    col = (mon._n_fn - 1) % mon.buf_hbo.shape[1]
     mon.cmb_fnirs.setCurrentIndex(1)
-    assert float(mon.buf_fn[0, -1]) == -3.0
+    assert float(mon.buf_fn[0, col]) == -3.0
     mon.cmb_fnirs.setCurrentIndex(0)
     assert mon.show_hbo is True
-    assert float(mon.buf_fn[0, -1]) == 7.0                      # 切回立刻恢复 HbO2
+    assert float(mon.buf_fn[0, col]) == 7.0                     # 切回立刻恢复 HbO2
 
     mon.reset_buffers()
     assert not mon.buf_hbo.any() and not mon.buf_hbr.any(), \

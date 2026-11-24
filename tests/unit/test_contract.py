@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 from pathlib import Path
 
 import pytest
 
 import contract
 
-SRC = Path(__file__).resolve().parent.parent.parent / "ev1" / "ui" / "monitor_14ch.py"
+# 不硬编码 ev1/ 路径：模块已按职责分到 ev1/ui/ 等子目录，
+# 用 importlib 找它的真实文件位置，目录再变也不影响这个守卫测试。
+SRC = Path(importlib.util.find_spec("monitor_14ch").origin)
 
 
 def _push_frame_params() -> list[str]:
