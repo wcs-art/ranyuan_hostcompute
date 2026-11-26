@@ -72,7 +72,9 @@ def test_axis_labels_carry_units(mon):
     """
     assert mon.plots[0].getAxis("bottom").labelUnits == "s"
     assert mon.plots[0].getAxis("left").labelText == "EEG"
+    assert mon.plots[0].getAxis("left").labelUnits == "μV", "未放大的网格 EEG 纵轴也要带 µV"
     assert mon.plots[4].getAxis("left").labelText == "ΔHbO2·ΔHbR"
+    assert mon.plots[4].getAxis("left").labelUnits == "mM", "网格 fNIRS 纵轴也要带 mM"
     mon._solo_plot(0)
     assert mon._big.getAxis("left").labelUnits == "μV"
     mon._solo_plot(4)
@@ -289,6 +291,22 @@ def test_default_page_shows_four_eeg(mon):
     assert mon._page_stack.currentIndex() == 0
     assert len(mon._pages) == 4
     assert "ECG1" in mon._lbl_page.text() and "ECG4" in mon._lbl_page.text()
+    assert mon._lbl_page_hint.text() == "双击图像可以放大"
+    # 提示是普通 QPushButton（和顶部「跟随最新」同款），不设自定义样式；
+    # 紧跟翻页按钮，上一版被 stretch 推到窗口最右下角根本看不见。
+    assert isinstance(mon._lbl_page_hint, QtWidgets.QPushButton)
+    assert mon._lbl_page_hint.styleSheet() == ""
+    nav = mon._btn_next_page.parentWidget().layout().itemAt(0)
+    assert isinstance(nav, QtWidgets.QHBoxLayout)
+    assert nav.itemAt(3).widget() is mon._lbl_page_hint, "提示必须紧跟在下一页按钮后，不能推到最右"
+    # 纯提示按钮：点击不能触发放大（放大只能双击子图）
+    before = (mon._stack.currentIndex(), mon._solo)
+    mon._lbl_page_hint.click()
+    assert (mon._stack.currentIndex(), mon._solo) == before, "提示按钮点击不该有效果"
+    # 放大前网格纵轴也必须有刻度数字，不能整条轴一个数字都没有
+    axg = mon.plots[0].getAxis("left")
+    assert axg.style["showValues"] is True
+    assert axg.fixedWidth >= 40, "轴没撑宽，刻度文字会被压成 0 宽"
     assert mon.plots[0].parentWidget() is mon._pages[0]
     assert mon.plots[3].parentWidget() is mon._pages[0]
     assert mon.plots[4].parentWidget() is mon._pages[1]
@@ -463,12 +481,14 @@ def test_zoom_is_shared_by_all_plots(mon):
 
 # ---- 放大缩小不许改数值本身 ---------------------------------------------------
 def test_grid_shows_y_range_as_labels_and_big_shows_raw(mon):
-    """网格图要能读到纵轴数值（贴在图内左上角两行），放大页写完整刻度。
+    """网格纵轴自己画刻度（撑宽到 70px），放大页写完整刻度，都不许被 SI 前缀缩成 -104.3。
 
-    坐标轴画不了：14 图并排时轴只有三十几像素宽，六位数字整段被裁掉（实测看不见）。
-    所以网格用两个 QLabel 写上下限；放大页仍由轴画，且不得被 SI 前缀缩成 -104.3。
+    网格里另有左上/左下两个 QLabel 写上下限作冗余读数，窄窗口轴被裁时仍能读到数。
     """
     _push(mon, [-104300.0 + (i % 7) for i in range(600)])
+    axg = mon.plots[0].getAxis("left")
+    assert axg.style["showValues"] is True
+    assert axg.tickStrings([-104300.0], 1.0, 1) == ["-104300"]
     hi = mon._ylbl_hi[0].text()
     lo = mon._ylbl_lo[0].text()
     assert hi and lo, "网格图纵轴没有读数"
@@ -844,3 +864,73 @@ def test_fnirs_metric_switch_back_and_reset(mon):
     mon.reset_buffers()
     assert not mon.buf_hbo.any() and not mon.buf_hbr.any(), \
         "清零后仍有一份残留 —— 换源会把旧指标混进新曲线"
+
+
+def test_fnirs_switch_repaints_curve_in_grid_and_overlay(mon):
+    """[规格 S1] 默认 ΔHbO2，切 ΔHbR 后网格页和叠加页的曲线都要跟着换。
+
+    真机反馈"切了没变化"：一路是 fNIRS 光强本身全 0 (hbo==hbr)，
+    一路是切换恰好落在停发 >2s 的窗口里被 stale 清屏。这里锁住切换逻辑：
+    数据不同时必须立刻换曲线，且停流时也不许把历史清成"等待数据…"。
+    """
+    import numpy as np
+    for k in range(200):
+        mon.push_frame(seq=k + 1, eeg_uv=[0.0] * 4,
+                       hbo=[0.3] * 10, hbr=[-0.15] * 10, raw=None, t_dev_ms=k * 2)
+    mon._ch_ok[mon.n_eeg:mon.n_total] = [True] * 10
+    mon._tick(force=True)
+
+    def last_y(curve):
+        _, y = curve.getData()
+        return None if y is None else round(float(np.asarray(y).reshape(-1)[-1]), 3)
+
+    assert mon.cmb_fnirs.currentIndex() == 0 and mon.show_hbo is True
+    assert last_y(mon.curves[mon.n_eeg]) == 0.3
+
+    # 切到 ΔHbR：网格页立刻变
+    mon.cmb_fnirs.setCurrentIndex(1)
+    assert mon.show_hbo is False
+    assert last_y(mon.curves[mon.n_eeg]) == -0.15
+
+    # 叠加页也跟着换
+    mon.view_tabs.setCurrentIndex(1)
+    mon._tick(force=True)
+    assert last_y(mon._overlay_curves[mon.n_eeg]) == -0.15
+
+
+def test_fnirs_switch_after_rx_stale_keeps_history(mon):
+    """[规格 S1] 板子停发超过 2s 时切指标，历史曲线必须保留，不能清成"等待数据…"。"""
+    import time
+    import numpy as np
+    for k in range(30):
+        mon.push_frame(seq=k + 1, eeg_uv=[0.0] * 4,
+                       hbo=[0.3] * 10, hbr=[-0.15] * 10, raw=None, t_dev_ms=k * 2)
+    mon._ch_ok[mon.n_eeg:mon.n_total] = [True] * 10
+    mon._tick(force=True)
+    mon._t_rx = time.time() - 5.0            # 模拟停流 5s
+    mon.cmb_fnirs.setCurrentIndex(1)
+    _, y = mon.curves[mon.n_eeg].getData()
+    assert y is not None and round(float(np.asarray(y).reshape(-1)[-1]), 3) == -0.15, \
+        "切指标时不能因为停流把历史曲线清掉"
+
+
+def test_loss_status_separates_window_from_cumulative(mon):
+    """[规格] 当前传输看窗口丢包；累计丢包下降是历史均值，不代表丢帧补回。"""
+    def push(seq):
+        mon.push_frame(seq=seq, eeg_uv=[0.0] * 4,
+                       hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
+
+    for seq in (1, 2, 5):          # 5 比 2 多 3，中间缺 2 帧
+        push(seq)
+    for seq in range(6, 1003):     # 之后 997 帧连号，把累计值拉低
+        push(seq)
+    mon._refresh_status()
+    text = mon.lbl.text()
+    # 1000 帧、累计丢 2 帧 -> 2/(2+1000)=0.2%；最近 500 帧全是连号 -> 0.0%
+    assert "累计帧 1000" in text, text
+    assert "近500帧丢包 0.0%" in text, text
+    assert "累计丢包 0.2%" in text, text
+
+    mon.reset_buffers()
+    assert mon._recv == 0 and len(mon._loss_window) == 0
+    assert mon._loss_window_lost == 0

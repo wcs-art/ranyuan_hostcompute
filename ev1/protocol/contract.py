@@ -63,26 +63,27 @@ def _od_cols() -> list[str]:
     return [f"fnirs{c}_{w}_od" for c in range(1, N_FNIRS + 1) for w in FNIRS_WLS]
 
 
-#: S1~S5 必需列。缺任何一列, S2 验收不成立(光强列是甲方独立复算的依据)。
-#: time_abs_ms 对应合同 F2 "数据项须同时携带绝对时间戳…用于多设备数据导出后的人为对比",
-#: 未对时时写空串(不是 0), 与"未标定写空"同一口径。
+#: S2 CSV 要求 + 其他合同条款点名的列, 只保留这些。
+#: S2: 时间戳、4 EEG、20 raw、20 光强、可选的 OD/ΔHbO/ΔHbR。
+#: F2: device_id(区分设备)、seq(丢包统计)、time_abs_ms(绝对时间戳)。
+#: F8: event_type/event_ts(事件标记)。H6: battery_pct(电量验收项)。
+#: 项目扩展列 loss_pct/hbt_*/sto2_delta_* 已按用户要求移除(2026-11-25)。
+#: time_abs_ms 未对时时写空串(不是 0), 与"未标定写空"同一口径。
 REQUIRED_COLUMNS: list[str] = (
-    ["timestamp_s", "time_abs_ms", "device_id", "seq", "battery_pct", "loss_pct"]
+    ["timestamp_s", "time_abs_ms", "device_id", "seq", "battery_pct"]
     + [f"eeg{i}_uv" for i in range(1, N_EEG + 1)]
     + _raw_cols()
     + _intensity_cols()
     + ["event_type", "event_ts"]
 )
 
-#: S2 原文列为"可选存 OD 与 ΔHbO/ΔHbR" —— 逐通道存, 不用均值压缩。
-#: 文档《fNIRS和血氧计算20261012---VR002》§1.3 的输出指标追加 ΔHbT 与
-#: 变化量氧合占比; 列名带 delta 后缀, 防止下游把它当绝对 StO₂ 用。
+#: S2 原文"可选存 OD 与 ΔHbO/ΔHbR", 逐通道存不用均值压缩。
+#: ΔHbT 与变化量氧合占比不是 S2 要求的 CSV 列, 算法仍在 derive.py 计算,
+#: 但不再落盘(用户 2026-11-25 要求 CSV 只保留合同点名列)。
 OPTIONAL_S2_COLUMNS: list[str] = (
     _od_cols()
     + [f"hbo_{c}" for c in range(1, N_FNIRS + 1)]
     + [f"hbr_{c}" for c in range(1, N_FNIRS + 1)]
-    + [f"hbt_{c}" for c in range(1, N_FNIRS + 1)]
-    + [f"sto2_delta_{c}" for c in range(1, N_FNIRS + 1)]
 )
 
 #: 交付范围外: 6 列 S8 姿态 + 4 列 S9 指标。默认不写, 由 --extra-cols 打开。
@@ -221,7 +222,7 @@ def frame_to_row(fr: Frame, optional: bool = False, extra: bool = False,
         round(fr.t_host_s, 6),
         fr.t_abs_ms if fr.t_abs_ms else "",     # 未对时写空, 不写 0
         fr.device_id, fr.seq,
-        _num(fr.battery_pct), _num(fr.loss_pct),
+        _num(fr.battery_pct),
     ]
     row += [_num(v) for v in fr.eeg_uv[:N_EEG]] + [""] * max(0, N_EEG - len(fr.eeg_uv))
     row += [_num(v) for v in _flatten_raw(fr.fnirs_raw)]
@@ -232,8 +233,6 @@ def frame_to_row(fr: Frame, optional: bool = False, extra: bool = False,
         row += [_num(v) if v is not None else "" for v in _flat(fr.od, N_FNIRS * len(FNIRS_WLS))]
         row += [_num(v) if v is not None else "" for v in _flat(fr.hbo, N_FNIRS)]
         row += [_num(v) if v is not None else "" for v in _flat(fr.hbr, N_FNIRS)]
-        row += [_num(v) if v is not None else "" for v in _flat(fr.hbt, N_FNIRS)]
-        row += [_num(v) if v is not None else "" for v in _flat(fr.sto2, N_FNIRS)]
     if extra:
         row += [_num(v) if v is not None else "" for v in (fr.acc_xyz or [None] * 3)]
         row += [_num(v) if v is not None else "" for v in (fr.gyro_xyz or [None] * 3)]

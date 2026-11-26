@@ -146,11 +146,15 @@ def test_insufficient_dark_samples_do_not_kill_all_channels():
 # ---------------------------------------------------------------- CSV 列与界面链
 
 
-def test_document_metrics_have_own_optional_columns():
-    """[规格 §1.3] 指标逐通道存; 列名带 delta, 防止被当绝对 StO2。"""
+def test_document_metrics_not_written_to_csv():
+    """[规格 §1.3] ΔHbT/变化量占比由 derive 计算, 但不是 S2 CSV 列, 不落盘。
+
+    用户 2026-11-25 要求 CSV 只保留合同点名列。算法层测试见本文件上方
+    test_hb_metrics_*; 这里钉死这两个派生指标不进 CSV。
+    """
     header = contract.csv_header(optional=True)
-    assert "hbt_1" in header and "sto2_delta_1" in header
-    assert not any(c.startswith("sto2_1") and c != "sto2_delta_1" for c in header)
+    assert not any(c.startswith("hbt_") for c in header)
+    assert not any(c.startswith("sto2") for c in header)
 
     fr = contract.Frame(
         device_id=1, seq=1, t_device_ms=1, t_host_s=0.001,
@@ -159,12 +163,7 @@ def test_document_metrics_have_own_optional_columns():
         sto2=[0.6] * contract.N_FNIRS,
     )
     row = contract.frame_to_row(fr, optional=True)
-    assert row[header.index("hbt_1")] == 0.3
-    assert row[header.index("sto2_delta_1")] == 0.6
-
-    fr.sto2 = [float("nan")] * contract.N_FNIRS
-    row = contract.frame_to_row(fr, optional=True)
-    assert row[header.index("sto2_delta_1")] == ""
+    assert len(row) == len(header)
 
 
 def test_monitor_blanks_bad_channel_in_csv(tmp_path, monkeypatch):
@@ -188,6 +187,6 @@ def test_monitor_blanks_bad_channel_in_csv(tmp_path, monkeypatch):
     import csv
     rows = list(csv.DictReader(open(m._csv_path, encoding="utf-8-sig")))
     last = rows[-1]
-    assert last["hbo_3"] == "" and last["hbt_3"] == "" and last["sto2_delta_3"] == ""
-    assert last["hbo_1"] != "" and last["hbt_1"] != ""
+    assert last["hbo_3"] == "", "异常通道不能写 0 冒充结果"
+    assert last["hbo_1"] != ""
     assert m.n_mbll_masked > 0

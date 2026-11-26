@@ -126,6 +126,20 @@ def test_default_header_is_required_only():
     assert len(contract.csv_header(extra=True)) == len(contract.REQUIRED_COLUMNS) + 10
 
 
+def test_no_out_of_scope_extension_columns():
+    """CSV 只保留合同点名列: loss_pct / hbt_* / sto2_delta_* 不是 S2 列, 不得出现。
+
+    用户 2026-11-25 要求"只保留文件要求必须保留的列"。这三项是项目扩展:
+    loss_pct 来自 S3 界面显示要求, hbt/sto2 来自 VR002 §1.3, 都不在 S2 CSV 原文。
+    内部算法仍可算 ΔHbT, 但不落盘。
+    """
+    h = contract.csv_header(optional=True, extra=True)
+    assert "loss_pct" not in h
+    assert not [c for c in h if c.startswith("hbt_")]
+    assert not [c for c in h if c.startswith("sto2_delta_")]
+    assert len(contract.csv_header(optional=True)) == 91, "S2+合同列应为 91 列"
+
+
 # 8 -----------------------------------------------------------------------
 def test_from_protocol_preserves_device_clock():
     """from_protocol 必须原样保留设备时间戳, 不得用上位机时间替换。

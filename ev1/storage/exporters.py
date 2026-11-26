@@ -4,12 +4,12 @@ from typing import Optional, Union
 from pathlib import Path
 import csv, datetime
 
+import contract  # 表头单一事实源: 不在本文件复制列定义(列数/列名改一处漏一处)
+import config_loader  # 源探坐标单一事实源; 未冻结时不允许写全零占位
 
-CSV_HEADER = (["timestamp_s", "device_id", "seq", "battery_pct", "loss_pct"]
-    + [f"eeg{i+1}_uv" for i in range(4)]
-    + [f"fnirs{c+1}_{w}" for c in range(10) for w in ("760", "850")]
-    + ["hbO", "hbR", "accel_x", "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z",
-       "brain_active", "brain_relax", "focus", "hr_bpm", "event"])
+
+#: 默认表头直接取契约层(S2 要求列 + 可选 OD/HbO/HbR), 不再另写一份。
+CSV_HEADER = contract.csv_header(optional=True)
 
 class CsvWriter:
     def __init__(self, path: Union[str, Path], header: Optional[list[str]] = None):
@@ -218,6 +218,20 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
     wl = np.array([760.0, 850.0])
     now = datetime.datetime.now()
 
+    # S4 坐标未冻结时禁止写全零矩阵冒充真实布局。要导出就必须显式给
+    # probe={"source":..., "detector":...}，或填 ev1/config/fnirs_calibration.json。
+    if probe is None:
+        probe = config_loader.probe_from_config()
+    if not probe:
+        raise ValueError(
+            "S4 源探坐标未冻结：请传 probe 或填写 ev1/config/fnirs_calibration.json；"
+            "不再写全零占位"
+        )
+    src_pos = np.asarray(probe["source"], dtype=np.float64)
+    det_pos = np.asarray(probe["detector"], dtype=np.float64)
+    if src_pos.size == 0 or det_pos.size == 0 or not np.any(src_pos) or not np.any(det_pos):
+        raise ValueError("源探坐标为空或全零，不能作为 S4 真实布局导出")
+
     with h5py.File(str(out_path), "w") as f:
         f.attrs["formatVersion"] = "1.0"
         nirs = f.create_group("nirs")   # 规范: 根组必须是 nirs
@@ -243,13 +257,8 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
 
         pr = nirs.create_group("probe")
         pr.create_dataset("wavelengths", data=wl)
-        # 占位几何: S4 待甲方布局坐标表冻结后, 由 probe={"source":..., "detector":...} 传入真实坐标
-        if probe is None:
-            pr.create_dataset("sourcePos3D", data=np.zeros((1, 3)))
-            pr.create_dataset("detectorPos3D", data=np.zeros((10, 3)))
-        else:
-            pr.create_dataset("sourcePos3D", data=np.asarray(probe["source"], dtype=np.float64))
-            pr.create_dataset("detectorPos3D", data=np.asarray(probe["detector"], dtype=np.float64))
+        pr.create_dataset("sourcePos3D", data=src_pos)
+        pr.create_dataset("detectorPos3D", data=det_pos)
     return out_path
 
 # ---- 最小纯Python XDF写出器 (XDF 1.x, pyxdf/MoBI可读) ----

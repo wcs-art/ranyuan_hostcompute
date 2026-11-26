@@ -111,3 +111,18 @@ def test_port_list_has_no_fake_entry(win):
     shown = [win.cmb_com.itemText(i) for i in range(win.cmb_com.count())]
     if not real:
         assert shown == []                 # 一个口都没有就老老实实空着
+
+
+def test_link_line_names_packets_and_frames(win):
+    """[规格] 链路包与解出帧是两层，文案不能都叫“收包”。"""
+
+    class _Fake:
+        def stats(self):
+            return {"link": "serial", "packets": 1408, "bytes": 195328,
+                    "frames": 18750, "fps": 49.1, "idle_s": None, "error": None}
+
+    win.source = _Fake()
+    win._refresh_link()
+    text = win.lbl_link.text()
+    assert "链路包 1408 个" in text, text
+    assert "解出帧 18750" in text, text

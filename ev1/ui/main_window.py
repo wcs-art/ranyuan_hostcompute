@@ -43,7 +43,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
-        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-23 udp-pagination]"
+        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-25 csv-contract-only]"
         self.setWindowTitle(self._base_title)
         self.resize(1600, 950)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
@@ -212,6 +212,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         for w in (self.btn_record, self.lbl_store, self.btn_export): rec_box.addWidget(w)
         bl.addLayout(rec_box, stretch=2)
         self.lbl_link = QtWidgets.QLabel("链路: 未连接")
+        self.lbl_link.setToolTip(
+            "链路包 = 每次串口 read() 或每个 UDP 数据报，一次可含多帧；\n"
+            "解出帧 = CRC/帧头校验后真正送进波形的帧数。\n"
+            "两者不同层，不能直接相减当丢包。")
         self.lbl_link.setWordWrap(True)
         self.lbl_link.setMinimumWidth(300)
         self.lbl_link.setStyleSheet("color:#8a6d00;")
@@ -524,8 +528,18 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             port = getattr(getattr(self.source, "_rx", None), "port", None)
             extra = f" @{port}" if port else ""
 
-        base = (f"链路: {link}{extra} | 收包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
-                f"解出 {frames} 帧 | {fps:.1f} Hz")
+        base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
+                f"解出帧 {frames} | {fps:.1f} Hz")
+        # 丢包归因分两层: 本机队列溢出(可见、可修: 关导出/减 UI 卡顿) 与
+        # seq 缺口(网络或下位机丢, 见波形区丢包率)。内核缓冲不足时应用层看不到丢包,
+        # 所以把实际生效的 rcvbuf 也打出来, 现场能核对是否真的设上了。
+        qdrop = int(st.get("queue_dropped") or 0)
+        if qdrop:
+            base += (f" | ⚠本机队列溢出 {qdrop} 包/"
+                     f"{st.get('queue_dropped_bytes', 0)} 字节")
+        rb = int(st.get("rcvbuf") or 0)
+        if link in ("udp", "udp-eeg") and rb:
+            base += f" | UDP缓冲 {rb // 1024}KB"
         if link == "udp-eeg":
             base += f" | 测试包 {st.get('tests', 0)}/10 | {st.get('phase', '')}"
             if st.get("invalid_packets"):

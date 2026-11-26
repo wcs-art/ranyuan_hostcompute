@@ -1,0 +1,59 @@
+S2 数据存储 · 代码层+功能层验收自检报告
+生成时间: 2026-11-25
+证据等级: [E1] 本机自测（Python 3.9.13 + pytest-8.4.2，自造数据）
+边界: 只测代码与功能层；未接真机，未用 EDFbrowser/Homer3/MoBI 本体打开（[E0]）
+测试文件: tests/unit/test_s2_code.py
+命令: .venv/Scripts/python.exe -m pytest tests/unit/test_s2_code.py --disable-warnings -v
+结果: 12 项，10 passed / 2 failed
+全量回归: 219 项，217 passed / 2 failed（失败仅下面两项外部数据缺口）
+
+--- 逐项结论（对应合同 S2 六条测试点）---
+
+① CSV 必需列（时间戳/4×EEG/20×raw/20×光强）
+   [PASS] test_s2_1a：必需列齐全。当前 csv_header(optional=True)=51 必需+40 可选=91 列；
+          「86 列」「112 列」均为旧口径。
+   [PASS] test_s2_1b：未标定时实际录制路径 20 列 intensity 全空。
+          实现：derive.FnirsOpticalParams.optical_calibrated 独立门控；
+          Monitor14._rec_row 未标定时传 None，frame_to_row 写空串。
+          证据：output/csv_item_rec_row_check.csv（表头 91 列，第 1 数据行 intensity 全空）。
+          注意：lux_per_lsb 的 1.0 只是 display_placeholder，不能用系数值判断标定。
+
+② CSV 可选存 OD 与 ΔHbO/ΔHbR，按通道分开存
+   [PASS] test_s2_2a：od_*×20 / hbo_1..10 / hbr_1..10 列齐，逐通道值不压缩，
+          HbR 负值正确落位。
+   [PASS] test_s2_2b：UI 新增「存 OD/ΔHbO/ΔHbR」勾选框；录制开始时锁定状态，
+          表头与行同源。取消勾选后 CSV 不再出现这些列。
+
+③ 换算系数随协议交付，甲方凭系数从 raw 独立复算，跟 CSV 对得上
+   [PASS] test_s2_3_recompute_chain_ready_when_calibrated：系数已确认时，
+          注入 lux_per_lsb 后 raw->lux->CSV 复算链与写盘一致。
+   [FAIL] test_s2_3_coefficients_delivered_and_recompute：真实系数未交付。
+          config/fnirs_calibration.json 中 optical.calibrated=false、lux_per_lsb=null；
+          ε/DPF 仍是 Prahl/Scholmann 文献值，VR002 无数值表，状态 pending_partner_confirmation。
+          代码入口已就绪，但不能冒充「系数已交付」。
+
+④ EDF/BDF 导出，通道数/采样率/时长
+   [PASS] test_s2_4：pyedflib 回读 EDF 与 BDF 均 4 通道、100Hz、500 点无补点。
+          边界：库回读，不是 EDFbrowser 本体打开；后者 [E0] 未验证。
+
+⑤ SNIRF 导出，波长与源探坐标
+   [PASS] test_s2_5：传入有效 probe 时 h5py 回读根组 nirs、dataTimeSeries(100,20)、
+          双波长 [760,850]、measurementList×20 齐全。
+   [PASS] test_s2_5b：S4 坐标未冻结时导出器显式报错，不再写全零矩阵冒充真实布局。
+   [FAIL] test_s2_5c_probe_coordinates_delivered：config/fnirs_calibration.json 中
+          probe.confirmed=false、sourcePos3D/detectorPos3D 为空；S4 甲方坐标表未冻结。
+          边界：Homer3 本体打开未验证 [E0]。
+
+⑥ 多设备 XDF 导出（含时钟校正），pyxdf/MoBI 可读
+   [PASS] test_s2_6：代码层 devA/devB 双流，pyxdf 回读各 120 点与时钟校正值。
+   [PASS] test_s2_6b：真实 CSV 导 XDF，250 行齐全、clock_values 为 Unix 秒量级。
+          边界：库回读，不是真机多设备联合记录；MoBI 未用 [E0]。
+
+--- 汇总 ---
+代码机制已闭环: ①留空门控、②可选列开关、③复算链（注入系数后）、⑤零坐标防护、④⑥格式回读。
+仍被外部数据阻塞: ③甲方确认的定标系数、⑤S4 源探坐标。这两项保持 FAIL，不用 xfail 掩盖。
+第三方工具本体（EDFbrowser/Homer3/MoBI）与真机端到端: 全部未验证 [E0]。
+
+结论: S2 的代码层实现已从不完整改为「机制就绪」；未标定不再写假光强，
+可选列可开关，SNIRF 不再用零坐标冒充。要判 S2 完整通过，还差两份外部数据：
+甲方确认的定标系数和 S4 源探坐标；之后才是真机与第三方工具验证。

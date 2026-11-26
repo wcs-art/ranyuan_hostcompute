@@ -6,6 +6,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+import config_loader  # 唯一的光学配置入口, 不允许在代码里再写一份系数
+
+_CFG = config_loader.load_fnirs_calibration()
+_OPT = _CFG["optical"]
+_MB = _CFG["mbll"]
+# 未标定时 lux_per_lsb 只能是显示占位；绝不能据此把 raw 当 lux 写进 CSV。
+_LUX_DEFAULT = float(_OPT["lux_per_lsb"] if _OPT["lux_per_lsb"] is not None
+                     else _OPT["display_placeholder"])
+
 # --------------------------------------------------------------------------
 # 系数表: 一个对象装全部可注入参数
 # --------------------------------------------------------------------------
@@ -13,37 +22,32 @@ import numpy as np
 
 @dataclass(frozen=True)
 class FnirsOpticalParams:
-    """fNIRS 光学/定标系数。字段顺序即默认构造顺序, 全部可注入。
+    """fNIRS 光学/定标系数。数值来自 ev1/config/fnirs_calibration.json。
 
-    禁止在别处再写这些数字: 本类是全仓唯一的系数出处。
+    本类只负责承载与注入；配置缺失/格式错由 config_loader 显式报错，
+    不在这里静默回退到占位值。
     """
 
     # ---- 定标: 原始码值 -> 光强 ----
-    # 值 1.0 / 单位 lux per LSB / 来源: 临时值, 待光学组确认(积分球定标未做)
-    lux_per_lsb: float = 1.0
+    # 未标定时 lux_per_lsb 是 display_placeholder，仅供界面把 raw 显示出来；
+    # 是否可写 CSV 由 optical_calibrated 独立决定，不看系数是否等于 1.0。
+    lux_per_lsb: float = _LUX_DEFAULT
 
     # ---- 消光系数 ε / 1/(mM·cm) ----
-    # 来源: Prahl, Oregon Medical Laser Center 摩尔消光表 (cm^-1·M^-1 除以 1000),
-    #       760nm: HbO2 1486, HbR 3843; 850nm: HbO2 2526, HbR 1798
-    # 文档 VR002 §1.2/§1.3 只给 ε 的符号与单位(mM^-1·cm^-1), 全文没有数值 ——
-    # 这里沿用公开文献值, 属待甲方定标前的占位, 不是文档给的数。
-    e_hbo_760: float = 1.4866
-    e_hbr_760: float = 3.8437
-    e_hbo_850: float = 2.5264
-    e_hbr_850: float = 1.798
+    # 来源与状态见 config/fnirs_calibration.json：VR002 无数值表，
+    # 当前为 Prahl 文献值，状态 pending_partner_confirmation。
+    e_hbo_760: float = float(_MB["e_hbo_760"])
+    e_hbr_760: float = float(_MB["e_hbr_760"])
+    e_hbo_850: float = float(_MB["e_hbo_850"])
+    e_hbr_850: float = float(_MB["e_hbr_850"])
 
     # ---- 微分路径因子 DPF / 无量纲 ----
-    # dpf_760=6.0: 文档 VR002 §1.1 原文举例"DPF 取 6"; 与成人前额典型值
-    #              (Scholkmann & Wolf 2013) 一致。
-    # dpf_850=5.5: 文档只给了 760 nm 的示例, 850 nm 无数值 —— 取文献典型值,
-    #              待甲方逐波长确认。
-    dpf_760: float = 6.0
-    dpf_850: float = 5.5
+    # 来源与状态同上：文档只给了 760nm 示例，850nm 仍是待甲方确认的文献值。
+    dpf_760: float = float(_MB["dpf_760"])
+    dpf_850: float = float(_MB["dpf_850"])
 
     # ---- 源检距 L / cm ----
-    # 文档 VR002 §1.1 原文举例"光源到探测传感器距离为 30 mm、DPF 取 6",
-    # 与本值 3.0 cm 一致。但文档措辞是"例如", 不是逐通道探头几何定标值。
-    src_det_cm: float = 3.0
+    src_det_cm: float = float(_MB["src_det_cm"])
 
     # ---- 数值参数(非物理系数) ----
     # 值 1e-9 / 单位 lux / 来源: 数值下限, 防 log(0) 得 -inf
@@ -53,13 +57,53 @@ class FnirsOpticalParams:
     # 值 1e-12 / mM / 来源: 数值判据, |ΔHbT| <= hbt_eps 时变化量占比无意义 -> NaN
     hbt_eps: float = 1e-12
 
+    # ---- 标定状态门控 ----
+    # 与 lux_per_lsb 分离：不能用系数值判断标定。False 时 CSV intensity 必须留空。
+    optical_calibrated: bool = bool(_OPT["calibrated"])
 
-_DEFAULT_PARAMS = FnirsOpticalParams()
+
+def _build_params(cfg: dict) -> FnirsOpticalParams:
+    """从配置显式构造；不能依赖 dataclass 类默认值（那会让界面改了不生效）。"""
+    opt, mb = cfg["optical"], cfg["mbll"]
+    return FnirsOpticalParams(
+        lux_per_lsb=float(opt["lux_per_lsb"] if opt.get("lux_per_lsb") is not None
+                          else opt["display_placeholder"]),
+        e_hbo_760=float(mb["e_hbo_760"]), e_hbr_760=float(mb["e_hbr_760"]),
+        e_hbo_850=float(mb["e_hbo_850"]), e_hbr_850=float(mb["e_hbr_850"]),
+        dpf_760=float(mb["dpf_760"]), dpf_850=float(mb["dpf_850"]),
+        src_det_cm=float(mb["src_det_cm"]),
+        optical_calibrated=bool(opt["calibrated"]),
+    )
+
+
+_DEFAULT_PARAMS = _build_params(_CFG)
 
 
 def default_params() -> FnirsOpticalParams:
     """全仓默认系数(不可变)。调用方需要别的取值请用 dataclasses.replace 派生。"""
     return _DEFAULT_PARAMS
+
+
+def reload_params() -> FnirsOpticalParams:
+    """界面保存系数后调用：重读 JSON 并替换进程内默认参数，不重启也生效。"""
+    global _CFG, _OPT, _MB, _LUX_DEFAULT, _DEFAULT_PARAMS
+    _CFG = config_loader.load_fnirs_calibration()
+    _OPT = _CFG["optical"]
+    _MB = _CFG["mbll"]
+    _LUX_DEFAULT = float(_OPT["lux_per_lsb"] if _OPT["lux_per_lsb"] is not None
+                         else _OPT["display_placeholder"])
+    _DEFAULT_PARAMS = _build_params(_CFG)
+    return _DEFAULT_PARAMS
+
+
+def optical_calibration_status(params: Optional[FnirsOpticalParams] = None) -> dict:
+    """对外只暴露已确认的系数；未标定时 lux_per_lsb 返回 None。"""
+    p = _p(params)
+    return {
+        "calibrated": bool(p.optical_calibrated),
+        "lux_per_lsb": float(p.lux_per_lsb) if p.optical_calibrated else None,
+        "config_status": _OPT["status"],
+    }
 
 
 def _p(params: Optional[FnirsOpticalParams]) -> FnirsOpticalParams:

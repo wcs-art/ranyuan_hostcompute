@@ -1,11 +1,14 @@
 """14 通道实时波形：4 路 EEG + 10 通道 fNIRS，可缩放、暂停、导出。"""
 from __future__ import annotations
 import sys, time, math, numpy as np
+from collections import deque
 from PyQt5 import QtWidgets, QtCore, QtGui
 import pyqtgraph as pg
 
 import contract   # _rec_row 依赖它; 缺失时 NameError 会被 _tick 的 except 吞掉,
                   # 表现为"点开始记录后一行都写不出来, 界面却毫无提示"。
+import config_loader  # 光学系数唯一配置入口(读写); 界面只收集数值, 不复制系数
+import derive         # reload_params: 界面保存后当前进程立即生效
 from derive import default_params as _derive_default_params  # 光学系数唯一出处
 
 N_EEG = 4; N_FNIRS = 10
@@ -35,6 +38,9 @@ MAX_DRAW = 20000
 MIN_SPAN_S = 0.2
 #: 量程回差: 变化不到 ±15% 就不改档, 否则每帧跟着噪声跳
 AUTO_HYST = 1.15
+#: 丢包率观察窗口(帧)。累计丢包看历史均值，启动期几个 seq 缺口会长期抬高它；
+#: 判断“此刻传输是否正常”必须看窗口值。按帧不按秒，避免帧率变化时窗口长度漂移。
+LOSS_WINDOW_FRAMES = 500
 
 
 class _RawValueAxis(pg.AxisItem):
@@ -68,11 +74,12 @@ class Monitor14(QtWidgets.QMainWindow):
         # 采样率初值，接上设备后由实测帧率覆盖
         self.fs_measured = 0.0
         self._fs_snapped = False
-        # 光强换算系数只从 derive.FnirsOpticalParams 取一次；文献/定标值到了只改那一处。
-        self.lux_per_lsb = float(_derive_default_params().lux_per_lsb)
+        # 光强换算系数与标定状态都只从 derive.FnirsOpticalParams 取一次。
+        # lux_per_lsb 未标定时是显示占位，不能据此把 raw 当 lux 写进 CSV。
+        _optical = _derive_default_params()
+        self.lux_per_lsb = float(_optical.lux_per_lsb)
+        self.optical_calibrated = bool(_optical.optical_calibrated)
         self._last_od = None     # 最近一帧的 20 路 ΔOD, 有则写入 CSV 的 OD 列
-        self._last_hbt = None    # 最近一帧的 10 路 ΔHbT (文档 §1.3)
-        self._last_sto2 = None   # 最近一帧的 10 路变化量氧合占比(非绝对 StO₂)
         self._last_mask = None   # 最近一帧的 10 路质控有效位, 异常通道 CSV 写空
         # 前 n_baseline 帧建基线 I0，之后逐帧做 MBLL
         self.n_baseline = 200          # 200 帧 @100Hz = 2 s 基线窗
@@ -155,7 +162,14 @@ class Monitor14(QtWidgets.QMainWindow):
             "勾选：横轴累加（0~10、12~22…），能看出已经采了多久；\n"
             "取消：固定 0~时间窗，刻度恒为 0~10，只有波形滚动")
         self.btn_clock.toggled.connect(self._set_clock)
-        self.lbl = QtWidgets.QLabel("丢包率 0.0% | 电量 --% | seq连续 OK")
+        self.lbl = QtWidgets.QLabel(
+            f"累计帧 0 | 近{LOSS_WINDOW_FRAMES}帧丢包 -- | 累计丢包 0.0% | 电量 --%")
+        self.lbl.setToolTip(
+            "累计帧 = 解出的帧数，不是底层收包次数；一次串口读取/UDP 包可含多帧。\n"
+            f"近{LOSS_WINDOW_FRAMES}帧丢包 = 滑动窗口，用来判断当前传输质量。\n"
+            "累计丢包 = 本次连接以来 seq 跳号的历史平均值；启动期缺口会长期影响它，\n"
+            "后续无缺口帧会把它慢慢拉低，这是统计特性，不代表丢掉的帧已补回。\n"
+            "底层收包次数见左下角链路行的“链路包”。")
         # S3: 各通道信号质量的实时显示(此前只在内存里算, 从没画到界面上)
         self.lbl_quality = QtWidgets.QLabel("通道质量 --")
         self.lbl_quality.setStyleSheet("color:#888")
@@ -202,8 +216,20 @@ class Monitor14(QtWidgets.QMainWindow):
         self.btn_record.toggled.connect(self._toggle_record)
         self.btn_export = QtWidgets.QPushButton("导出EDF/SNIRF/XDF"); self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self._export_all)
+        # S2② OD/ΔHbO/ΔHbR 是可选列：录制前勾选才写，录制中锁定避免表头/行错位。
+        self.chk_optional_cols = QtWidgets.QCheckBox("存 OD/ΔHbO/ΔHbR")
+        self.chk_optional_cols.setChecked(True)
+        self.chk_optional_cols.setToolTip("录制 CSV 时写入 20 列 OD + 10 列 ΔHbO + 10 列 ΔHbR；取消则不写这些列")
+        self._optional_cols_recording = True
+        # S1/S2：DPF 与消光系数在系统内填写；数值只写入光学配置，不写死在代码里。
+        self.btn_optical_cfg = QtWidgets.QPushButton("光学系数设置")
+        self.btn_optical_cfg.setToolTip(
+            "填写 DPF、消光系数、源检距与定标系数；保存后写入系统配置并立即生效。\n"
+            "取值需写入协议/软件文档并经甲方确认。")
+        self.btn_optical_cfg.clicked.connect(self._open_optical_config)
         self.lbl_store = QtWidgets.QLabel("未记录")
-        for w in (self.btn_record, self.btn_export, self.lbl_store): rec.addWidget(w)
+        for w in (self.btn_record, self.chk_optional_cols, self.btn_export,
+                  self.btn_optical_cfg, self.lbl_store): rec.addWidget(w)
         lay.addLayout(rec)
         # S1 通道开关
         self.chk = []
@@ -250,6 +276,13 @@ class Monitor14(QtWidgets.QMainWindow):
         self._btn_next_page.clicked.connect(lambda: self._turn_page(1))
         for w in (self._btn_prev_page, self._lbl_page, self._btn_next_page):
             nav.addWidget(w)
+        # 提示做成和顶部「跟随最新」一样的普通 QPushButton（不设自定义样式，
+        # 继承全局按钮风格）；上一版用 QLabel+addStretch 推到右下角根本看不见。
+        # 纯视觉提示：不接 clicked，点了不做任何事；真正的放大靠双击子图。
+        self._lbl_page_hint = QtWidgets.QPushButton("双击图像可以放大")
+        self._lbl_page_hint.setToolTip("双击任意子图可放大（本按钮仅作提示）")
+        nav.addWidget(self._lbl_page_hint)
+        nav.addStretch(1)
         gp.addLayout(nav)
         self._page_stack = QtWidgets.QStackedWidget()
         gp.addWidget(self._page_stack, 1)
@@ -274,6 +307,11 @@ class Monitor14(QtWidgets.QMainWindow):
         self._drag_start = None
         self._drag_obj = None
         self._stack.addWidget(self._grid_page)
+        # 网格小图纵轴必须自己画刻度数字：原来 showValues=False 让整条轴一个数字都没有，
+        # 现场就是"放大以前纵坐标没有数据"。7pt + 轴宽 42px，刚好放下 6 位原值刻度
+        # （-104300 约 42px），绘图区尽量靠左。
+        grid_tick_font = QtGui.QFont()
+        grid_tick_font.setPointSize(7)
         for r, n in enumerate(names):
             p = pg.PlotWidget(title=n, axisItems={'left': _RawValueAxis('left')})
             p.showGrid(x=True, y=True)
@@ -284,11 +322,13 @@ class Monitor14(QtWidgets.QMainWindow):
             # 合同 S1 要求「时间轴统一」: 横轴必须是同一个绝对量(秒), 不能各图各的
             p.setLabel('bottom', '时间', units='s')
             self._set_left_label(p, r, short=True)
-            # 纵轴要能读到数，但 14 图只有二三十像素高：六位刻度交给坐标轴画，
-            # pyqtgraph 会把超宽的文字整段裁掉（实测轴宽 35px、字宽 30px 就一个都看不见）。
-            # 所以网格里用两个小标签直接贴在绘图区左上/左下写上下限，见 _mark_grid_ticks。
+            # 纵轴刻度必须可见：原来只设 showValues=False，靠左上/左下两个 QLabel 写上下限，
+            # 但标签在离屏/窄窗口常被裁，现场看到的就是"纵轴没有数字"。现在让坐标轴自己画刻度。
+            # 轴宽 42px：够放六位原值（_RawValueAxis 不缩 SI），绘图区尽量靠左。
+            # 只设 tickTextWidth 不够，AxisItem 实际宽度仍停在默认 35px，文字会被压成 0 宽。
             ax_l = p.getAxis('left')
-            ax_l.setStyle(showValues=False)
+            ax_l.setStyle(showValues=True, tickTextWidth=42, tickFont=grid_tick_font)
+            ax_l.setWidth(42)
             p.setXRange(0, self.win_s, padding=0)
             # 带上序号: 之后要按"用户缩的是哪一张"取数据并统一到 14 张图
             p.getViewBox().sigRangeChangedManually.connect(
@@ -447,6 +487,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self._quality_error = ""         # 计算失败必须可见，不许静默 pass
         self.timer = QtCore.QTimer(); self.timer.timeout.connect(self._tick); self.timer.start(40)
         self._seq_last = -1; self._lost = 0; self._recv = 0; self._sim_seq = 0
+        self._dups = 0; self._seq_resets = 0
+        # (seq, 该帧新增的丢帧数)。只为窗口丢包率服务，最多留 LOSS_WINDOW_FRAMES 项。
+        self._loss_window = deque(maxlen=LOSS_WINDOW_FRAMES)
+        self._loss_window_lost = 0
         self._writer = None; self._csv_path = None; self._n_saved = 0
         self._t0 = time.time()
         self._q_tick = 0
@@ -664,11 +708,13 @@ class Monitor14(QtWidgets.QMainWindow):
         "单位."这种半截字，刻度数字也没地方放。网格里只写通道类型，完整单位在放大页看。
         """
         if i < self.n_eeg:
-            if short:
-                plot.setLabel('left', 'EEG')
-            else:
-                plot.setLabel('left', 'EEG', units=self.eeg_unit)
+            # 网格页也要带 µV：现场看的是纵轴刻度数值，没单位就不知道量纲。
+            # 文本链路 unit_unknown 时 eeg_unit 写"原始值·单位待定"，短标签放不下
+            # 那么长的括号，仍只写 EEG，完整单位去放大页看。
+            unit = None if (short and getattr(self, 'unit_unknown', False)) else self.eeg_unit
+            plot.setLabel('left', 'EEG', units=unit)
         else:
+            # 和 EEG 一样：网格页纵轴也带 mM，现场不用切到放大页才知道量纲。
             if short:
                 plot.setLabel('left', 'fNIRS 原始码' if self.fnirs_version else 'ΔHbO2·ΔHbR')
             else:
@@ -963,6 +1009,9 @@ class Monitor14(QtWidgets.QMainWindow):
         import datetime
         from pathlib import Path
         if on:
+            # 录制中锁定可选列开关，防止表头按旧值写、行按新值写导致错位。
+            self._optional_cols_recording = bool(self.chk_optional_cols.isChecked())
+            self.chk_optional_cols.setEnabled(False)
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             # 固定落在程序目录的 records/ 下。原先是相对路径, 从开始菜单快捷方式
             # 双击时工作目录可能是 system32, 录完就找不着文件了。
@@ -974,7 +1023,8 @@ class Monitor14(QtWidgets.QMainWindow):
             # 表头按契约三组列: 必需(含20路原始码值+20路光强) + 可选(OD/HbO/HbR) [+ 扩展]
             self._writer = CsvWriter(
                 self._csv_path,
-                header=contract.csv_header(optional=True, extra=self.extra_cols),
+                header=contract.csv_header(optional=self._optional_cols_recording,
+                                           extra=self.extra_cols),
             )
             self._n_saved = 0; self._t0 = time.time(); self._t_sampling0 = None
             self.btn_record.setText("■ 停止记录")
@@ -984,6 +1034,7 @@ class Monitor14(QtWidgets.QMainWindow):
             if self._writer: self._writer.close(); self._writer = None
             el = time.time()-self._t0
             self.btn_record.setText("● 开始记录")
+            self.chk_optional_cols.setEnabled(True)
             if self._n_saved <= 0 and self._csv_path is not None:
                 try: self._csv_path.unlink(missing_ok=True)
                 except Exception: pass
@@ -993,6 +1044,80 @@ class Monitor14(QtWidgets.QMainWindow):
                 return
             self.btn_export.setEnabled(self._n_saved > 0)
             self.lbl_store.setText(f"已保存 {self._n_saved} 行 ({el:.0f}s) → {self._csv_path.name}")
+    # ---- 光学系数配置接口（S1：DPF/消光系数写入软件并经甲方确认）----
+    def _optical_config_dialog(self):
+        """构造填写对话框；拆出来让测试能填值，不必真的弹出模态窗口。"""
+        cfg = config_loader.load_fnirs_calibration()
+        opt, mb = cfg["optical"], cfg["mbll"]
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("光学系数设置（DPF / 消光系数 / 定标）")
+        vbox = QtWidgets.QVBoxLayout(dlg)
+        note = QtWidgets.QLabel(
+            "S1 要求：DPF 与消光系数取值写入协议/软件文档并经甲方确认。\n"
+            f"当前状态：定标={opt.get('status')}；MBLL={mb.get('status')}。\n"
+            "留空表示未定标；勾选只由填写人按甲方确认结果负责，程序不代填数值。")
+        note.setWordWrap(True)
+        vbox.addWidget(note)
+        form = QtWidgets.QFormLayout()
+        fields = {}
+
+        def add(key, label, value, tip):
+            le = QtWidgets.QLineEdit("" if value is None else str(value))
+            le.setToolTip(tip)
+            form.addRow(label, le)
+            fields[key] = le
+
+        add("lux_per_lsb", "lux_per_lsb (lux/LSB)", opt.get("lux_per_lsb"),
+            "原始码值→光强定标系数；留空=未定标，CSV 光强列不写")
+        add("e_hbo_760", "ε HbO₂ @760nm (mM⁻¹cm⁻¹)", mb["e_hbo_760"], "消光系数")
+        add("e_hbr_760", "ε HbR  @760nm (mM⁻¹cm⁻¹)", mb["e_hbr_760"], "消光系数")
+        add("e_hbo_850", "ε HbO₂ @850nm (mM⁻¹cm⁻¹)", mb["e_hbo_850"], "消光系数")
+        add("e_hbr_850", "ε HbR  @850nm (mM⁻¹cm⁻¹)", mb["e_hbr_850"], "消光系数")
+        add("dpf_760", "DPF @760nm", mb["dpf_760"], "微分路径因子，无量纲")
+        add("dpf_850", "DPF @850nm", mb["dpf_850"], "微分路径因子，无量纲")
+        add("src_det_cm", "源检距 L (cm)", mb["src_det_cm"], "光源到探测器距离")
+        vbox.addLayout(form)
+        cks = {
+            "optical": QtWidgets.QCheckBox("lux_per_lsb 已经甲方定标确认"),
+            "mbll": QtWidgets.QCheckBox("DPF / 消光系数取值已经甲方确认"),
+        }
+        cks["optical"].setChecked(opt.get("status") == "confirmed_by_partner")
+        cks["mbll"].setChecked(mb.get("status") == "confirmed_by_partner")
+        for c in cks.values():
+            vbox.addWidget(c)
+        bb = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        vbox.addWidget(bb)
+        return dlg, fields, cks
+
+    def _save_optical_config(self, fields, cks):
+        """保存字段 → 唯一配置 JSON → 重载默认系数；异常由调用方显示。"""
+        values = {k: le.text().strip() for k, le in fields.items()}
+        values["optical_confirmed"] = cks["optical"].isChecked()
+        values["mbll_confirmed"] = cks["mbll"].isChecked()
+        cfg = config_loader.save_coefficients(values)
+        p = derive.reload_params()
+        self.lux_per_lsb = float(p.lux_per_lsb)
+        self.optical_calibrated = bool(p.optical_calibrated)
+        self.statusBar().showMessage(
+            f"光学系数已保存并生效：{config_loader.CALIBRATION_FILE.name}", 8000)
+        return cfg
+
+    def _open_optical_config(self):
+        try:
+            dlg, fields, cks = self._optical_config_dialog()
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "光学配置读取失败", str(e))
+            return
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        try:
+            self._save_optical_config(fields, cks)
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, "光学系数保存失败", str(e))
+
     def _export_all(self, only=None, out_dir=None, _checked=False):
         from pathlib import Path
         from exporters import (export_edf, export_bdf, export_snirf,
@@ -1104,16 +1229,17 @@ class Monitor14(QtWidgets.QMainWindow):
             od=list(getattr(self, "_last_od", None) or []) or None,   # 已建基线即写真值
             hbo=_by_ch(hbo),
             hbr=_by_ch(hbr),
-            hbt=_by_ch(self._last_hbt),
-            sto2=_by_ch(self._last_sto2),
             acc_xyz=list(acc_xyz) if acc_xyz is not None else None,
             gyro_xyz=list(gyro_xyz) if gyro_xyz is not None else None,
             battery_pct=float(battery),
-            loss_pct=self._lost/max(1, self._lost+self._recv),
             event_type=int(event_type), event_ts=int(event_ts),
         )
-        row = contract.frame_to_row(fr, optional=True, extra=self.extra_cols,
-                                    metrics=getattr(self, "_metrics", None))
+        row = contract.frame_to_row(
+            fr,
+            optional=getattr(self, "_optional_cols_recording", True),
+            extra=self.extra_cols,
+            metrics=getattr(self, "_metrics", None),
+        )
         expect = len(getattr(self._writer, "header", None) or row)
         if len(row) != expect:
             # 宁可不写这一行, 也不写出一份列错位、看起来正常的 CSV
@@ -1132,8 +1258,6 @@ class Monitor14(QtWidgets.QMainWindow):
         质控结果, 因此门控最多滞后 25 帧; 被排除的通道在 CSV 里写空。
         """
         self._last_mask = None
-        self._last_hbt = None
-        self._last_sto2 = None
         if raw is None:
             return None
         try:
@@ -1146,7 +1270,7 @@ class Monitor14(QtWidgets.QMainWindow):
                     return None
                 self._base_rows = np.vstack(self._base_buf).mean(axis=0)
                 self._base_buf = []
-            from derive import raw_to_lux, od_delta, mbll_batch, hb_metrics
+            from derive import raw_to_lux, od_delta, mbll_batch
             lux = raw_to_lux(r)                      # 码值 -> 光强
             od = od_delta(lux, self._base_rows)      # ΔOD = -ln(I/I0)
             valid = None
@@ -1161,10 +1285,6 @@ class Monitor14(QtWidgets.QMainWindow):
                 self._last_mask = [bool(v) for v in valid]
             hbo = np.nan_to_num(res.hbo_mM, nan=0.0)
             hbr = np.nan_to_num(res.hbr_mM, nan=0.0)
-            met = hb_metrics(res.hbo_mM, res.hbr_mM)  # §1.3 ΔHbT / 变化量占比
-            self._last_hbt = np.nan_to_num(met.hbt_mM, nan=0.0).tolist()
-            # 占比无意义时保留 NaN: 契约层会写成空串, 不能把 0 当成正常读数
-            self._last_sto2 = met.sto2_delta.tolist()
             return hbo.tolist(), hbr.tolist(), od.tolist()
         except Exception:
             return None
@@ -1246,16 +1366,25 @@ class Monitor14(QtWidgets.QMainWindow):
                 self._ch_ok[self.n_eeg + i] = True
         if device_id is not None:
             self._device_id = int(device_id)
+        lost_delta = 0
         if self._seq_last >= 0:
             # seq 是 uint32，按 32 位回绕差值判丢包，不直接比较大小
             delta = (int(seq) - int(self._seq_last)) & 0xFFFFFFFF
             if delta == 0:
-                self._dups = getattr(self, "_dups", 0) + 1        # 重复帧，不计丢包
+                self._dups += 1                                   # 重复帧，不计丢包
             elif delta < 0x80000000:
-                self._lost += delta - 1                           # 正常前进（含 32 位回绕）
+                lost_delta = delta - 1
+                self._lost += lost_delta                          # 正常前进（含 32 位回绕）
             else:
-                self._seq_resets = getattr(self, "_seq_resets", 0) + 1  # 回落=复位/大乱序
+                self._seq_resets += 1                             # 回落=复位/大乱序
+                # 序号段断了，窗口里的旧缺口不再代表当前链路，整体作废
+                self._loss_window.clear()
+                self._loss_window_lost = 0
         self._seq_last = seq; self._recv += 1
+        if len(self._loss_window) == self._loss_window.maxlen:
+            self._loss_window_lost -= self._loss_window[0][1]
+        self._loss_window.append((int(seq), lost_delta))
+        self._loss_window_lost += lost_delta
         # 样本计数只增不减(缓冲区是滚动的)，横轴的绝对秒数由它推出
         self._n_eeg += 1
         self._n_fn += 1
@@ -1337,21 +1466,31 @@ class Monitor14(QtWidgets.QMainWindow):
                                        f"{type(e).__name__}: {e}")
             self._refresh_status()
 
+    def _window_loss_rate(self):
+        """最近 LOSS_WINDOW_FRAMES 帧的丢包率；窗口还没填满也按已有帧算。"""
+        n = len(self._loss_window)
+        if n == 0:
+            return None
+        return self._loss_window_lost / (self._loss_window_lost + n)
+
     def _refresh_status(self):
-        """状态栏：收包数、丢包率、fNIRS 状态、电量；没有数据时显示「等待数据」。"""
+        """状态栏：累计帧、窗口/累计丢包率、fNIRS 状态、电量。"""
         r = self._lost / max(1, self._lost + self._recv)
+        rw = self._window_loss_rate()
+        rw_s = "--" if rw is None else f"{rw:.1%}"
         bat = f"{self.battery_pct:.0f}%" if self.battery_pct >= 0 else "--%"
         idle = 0.0 if self._t_rx is None else (time.time() - self._t_rx)
         if self._recv == 0:
             head = "等待数据"
         elif idle > 2.0:
             # 停发后不要继续显示旧帧率, 否则看起来像还在采
-            head = f"无新数据 {idle:.0f}s | 累计收包 {self._recv} | 板子已停发"
+            head = f"无新数据 {idle:.0f}s | 累计帧 {self._recv} | 板子已停发"
         else:
             fps_s = f"{self.fs_measured:.1f}Hz" if self.fs_measured else "--Hz"
             # 文本链路没做过折算, 标 μV 就是假信息
             unit = "原始值" if getattr(self, "unit_unknown", False) else "μV"
-            head = (f"帧率 {fps_s} | 收包 {self._recv} | 丢包率 {r:.1%}"
+            head = (f"帧率 {fps_s} | 累计帧 {self._recv} | "
+                    f"近{LOSS_WINDOW_FRAMES}帧丢包 {rw_s} | 累计丢包 {r:.1%}"
                     f" | 量程±{self.eeg_scale:.0f}{unit}")
         self.lbl.setText(f"{head} | fNIRS {self.fnirs_state()} | 电量 {bat}")
         self._refresh_quality()
@@ -1384,13 +1523,19 @@ class Monitor14(QtWidgets.QMainWindow):
         if self._quality_error:
             self.lbl_quality.setText(line + f"<br><span style='color:#c62828'>{self._quality_error}</span>")
             return
-        # S3: 暗噪声基线（每通道中位光强）。系数未标定时就是原始码值，
-        # 明确写出当前系数，不能让现场把 1.0 的占位值当 lux 读。
+        # S3: 暗噪声基线（每通道中位光强）。未标定时显示原始码值并明确
+        # CSV intensity 留空；已标定时才显示 lux 换算结果和真实系数。
         if self._fnirs_levels:
-            med = " ".join(f"{i+1}:{v[1]*self.lux_per_lsb:.0f}"
-                           for i, v in enumerate(self._fnirs_levels))
-            line += (f"<br><span style='color:#8e8e8e'>暗噪声基线(中位, "
-                     f"系数={self.lux_per_lsb:g}待标定): {med}</span>")
+            if getattr(self, "optical_calibrated", False):
+                med = " ".join(f"{i+1}:{v[1]*self.lux_per_lsb:.0f}"
+                               for i, v in enumerate(self._fnirs_levels))
+                line += (f"<br><span style='color:#8e8e8e'>暗噪声基线(中位, "
+                         f"系数={self.lux_per_lsb:g}): {med}</span>")
+            else:
+                med = " ".join(f"{i+1}:{v[1]:.0f}"
+                               for i, v in enumerate(self._fnirs_levels))
+                line += ("<br><span style='color:#8e8e8e'>暗噪声基线(中位, 原始码值; "
+                         f"光强未标定, CSV intensity 留空): {med}</span>")
         self.lbl_quality.setText(line)
 
     def reset_buffers(self):
@@ -1410,6 +1555,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self._seq_last = -1
         self._lost = 0
         self._recv = 0
+        self._dups = 0
+        self._seq_resets = 0
+        self._loss_window.clear()
+        self._loss_window_lost = 0
         self._n_eeg = 0               # 换源后绝对时间从 0 重新算
         self._n_fn = 0
         self._x_left = 0.0
@@ -1469,12 +1618,17 @@ class Monitor14(QtWidgets.QMainWindow):
             self.fs_eeg = self.fs_eeg * 0.9 + fs * 0.1
             self.fs_fnirs = self.fs_eeg
 
-    def _tick(self, force: bool = False):
+    def _tick(self, force: bool = False, repaint_only: bool = False):
         # force=True 只表示"用户动作要立刻重画"，不表示"暂停期间继续收数据"。
         # 旧写法把两件事绑在一起：暂停后双击放大(force)会偷偷取走串口缓冲里的帧，
         # 时间轴跟着往前跳 —— 现场就是"暂停了还在动 / 只剩最后一段"。
         if self.paused and not force: return
         frozen = self.paused
+        # repaint_only: 只把已有缓冲按当前显示选项重画一遍。
+        # 用于切换 ΔHbO2/ΔHbR 这类"换数据源"的动作：此刻就算板子已停发超过 2 s，
+        # 也不能把历史曲线清成"等待数据…"—— 用户正是要对着已有的那段看两种指标。
+        if repaint_only:
+            frozen = True
         # 唯一数据入口: _receiver。没有 receiver 就不产生任何数据(不造数)。
         if not frozen and self._receiver is not None:
             # 实机/录播: 每节拍取帧并push, 解析(帧头/seq/μV折算/事件)在receivers+device_frame里做

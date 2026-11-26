@@ -48,9 +48,9 @@ def test_recording_writes_rows_with_full_columns(app, tmp_path, monkeypatch):
     assert len(rows) == 30
     header = contract.csv_header(optional=True)
     assert len(rows[0]) == len(header)
-    # 文档 §1.3 的输出指标: 10 路 ΔHbT + 10 路变化量占比
-    assert len([c for c in header if c.startswith("hbt_")]) == contract.N_FNIRS
-    assert len([c for c in header if c.startswith("sto2_delta_")]) == contract.N_FNIRS
+    # CSV 只保留合同列; ΔHbT/占比是项目扩展, 2026-11-25 起不落盘
+    assert not [c for c in header if c.startswith("hbt_")]
+    assert not [c for c in header if c.startswith("sto2_delta_")]
 
 
 # 2 -----------------------------------------------------------------------
@@ -180,7 +180,7 @@ def test_quality_panel_shows_dark_noise_baseline(app):
     assert len(w._fnirs_levels) == 10
     text = w.lbl_quality.text()
     assert "暗噪声基线" in text, f"界面上没有基线读数: {text[:200]}"
-    assert "系数=1待标定" in text, "定标系数是占位值，必须显式提示"
+    assert "光强未标定, CSV intensity 留空" in text, "未标定时必须显式提示 CSV 留空"
 
 
 def test_lux_coefficient_has_single_source(app):

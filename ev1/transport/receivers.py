@@ -12,7 +12,15 @@ from collections import deque
 #: UDP 单包上限。原值 8192 会在模组攒包时截断(100帧/秒×90B≈9KB), 导致整包 CRC 全错。
 MAX_DGRAM = 65535
 
+#: 内核 UDP 接收缓冲(字节)。与 esp_communication_test.py 同口径。
+#: 为什么必须有: Windows 默认 UDP 接收缓冲只有几十 KB, 100Hz 批帧(一包最多 10 帧
+#: ×100B)在 UI 卡顿/GC/导出文件时会把后续整包丢在**内核层**, 应用连"收到过"都
+#: 不知道, 表现成丢包率忽然升高却查不到原因。设 1MB 给约 10 秒的突发余量。
+#: 只定义这一处, 两个 UDP 接收器共用, 避免改一处漏一处。
+UDP_RCVBUF = 1024 * 1024
+
 #: 接收队列上限(包数)。1000 包≈10 秒的数据, 界面卡顿时不至于无限堆积。
+#: 满了会丢最老的一包 —— 这个丢弃必须计数, 不能让 deque(maxlen) 静默吞掉。
 QUEUE_MAX = 1000
 
 
@@ -92,6 +100,10 @@ class _ByteReceiver:
         self.error: Optional[str] = None
         self.n_packets = 0
         self.n_bytes = 0
+        #: 队列满被丢掉的包数与字节数。deque(maxlen) 原本静默丢最老的包,
+        #: 现场只看到"波形断了一段"却查不到原因; 现在每丢一包都记账。
+        self.n_queue_dropped = 0
+        self.n_queue_dropped_bytes = 0
         self.last_rx_t: float = 0.0
         self._sk = None
 
@@ -99,6 +111,10 @@ class _ByteReceiver:
     def _push(self, data: bytes) -> None:
         if not data:
             return
+        if len(self.q) >= self.q.maxlen:
+            victim = self.q[0]
+            self.n_queue_dropped += 1
+            self.n_queue_dropped_bytes += len(victim)
         self.q.append(data)
         self.n_packets += 1
         self.n_bytes += len(data)
@@ -117,6 +133,8 @@ class _ByteReceiver:
             "bytes": self.n_bytes,
             "idle_s": idle,
             "queued": len(self.q),
+            "queue_dropped": self.n_queue_dropped,
+            "queue_dropped_bytes": self.n_queue_dropped_bytes,
             "error": self.error,
         }
 
@@ -139,12 +157,23 @@ class UdpReceiver(_ByteReceiver):
         super().__init__(bufsize)
         self.port = int(port)
         self.host = host
+        #: 内核实际给的接收缓冲字节数; start() 后回读, 0 表示尚未设置。
+        self.rcvbuf = 0
+
+    def stats(self) -> dict:
+        d = super().stats()
+        d["rcvbuf"] = self.rcvbuf
+        return d
 
     def start(self) -> None:
         if self.running:  # 幂等: 入口与界面可能各调一次
             return
         sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            # 必须在 bind 之前设: 缓冲满了内核直接丢包, 应用层完全不知情。
+            # getsockopt 回读实际值(Windows 可能按实现放大/缩小), 让现场核对是否生效。
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RCVBUF)
+            self.rcvbuf = int(sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
             sk.bind((self.host, self.port))
         except OSError as e:
             sk.close()
@@ -204,6 +233,8 @@ class EspUdpReceiver(_ByteReceiver):
         self._last_start = 0.0
         self._last_eeg = 0.0
         self._streaming = False
+        #: 内核实际给的接收缓冲字节数; start() 后回读。
+        self.rcvbuf = 0
 
     def _wireless_ip(self) -> str:
         """只选与 ESP 同网段、已连接的无线 IPv4，避免双网卡时走有线。"""
@@ -266,6 +297,10 @@ class EspUdpReceiver(_ByteReceiver):
         self.local_ip = self._wireless_ip()
         sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            # 与 esp_communication_test.py 同口径: 先放大内核缓冲再 bind。
+            # 批帧突发时缓冲不足会整包丢在内核层, 只能靠 seq 缺口事后反推。
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RCVBUF)
+            self.rcvbuf = int(sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
             # ESP 把测试包和 EEG 都回送到 HELLO 的来源端口，不能绑定 ESP 的 5000 端口。
             sk.bind((self.local_ip, 0))
             sk.settimeout(0.2)
@@ -348,6 +383,7 @@ class EspUdpReceiver(_ByteReceiver):
                      "foreign_packets": self.foreign_packets,
                      "port_unreachable": self.port_unreachable,
                      "reconnects": self.reconnects,
+                     "rcvbuf": self.rcvbuf,
                      "mcu_send_fail": self.last_send_fail,
                      "mcu_dropped": self.last_dropped})
         return info

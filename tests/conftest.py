@@ -8,10 +8,8 @@
   用实现算期望、再拿实现去比的同义反复测试, 一律删除。
 """
 from __future__ import annotations
-
 import sys
 from pathlib import Path
-
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 

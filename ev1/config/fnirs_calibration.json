@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "optical": {
+    "calibrated": false,
+    "status": "pending_partner_confirmation",
+    "lux_per_lsb": null,
+    "display_placeholder": 1.0,
+    "note": "积分球定标未做。display_placeholder 只供界面把原始码值显示出来，不作为 lux 写入 CSV；未标定时 CSV intensity 列必须留空。"
+  },
+  "mbll": {
+    "status": "literature_values_pending_partner_confirmation",
+    "source": "Prahl / Scholkmann & Wolf；VR002 未给数值表",
+    "e_hbo_760": 1.4866,
+    "e_hbr_760": 3.8437,
+    "e_hbo_850": 2.5264,
+    "e_hbr_850": 1.798,
+    "dpf_760": 6.0,
+    "dpf_850": 5.5,
+    "src_det_cm": 3.0
+  },
+  "probe": {
+    "confirmed": false,
+    "status": "pending_s4_layout",
+    "source": "S4 甲方探头布局坐标表未冻结",
+    "sourcePos3D": [],
+    "detectorPos3D": []
+  }
+}

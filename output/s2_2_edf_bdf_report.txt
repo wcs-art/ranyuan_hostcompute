@@ -1,0 +1,16 @@
+S2② EDF/BDF 最新产物报告
+证据等级: [E2] 当前代码真导出 + pyedflib 真回读；源数据为模拟真机 CSV（自造，非真机 [E3]）
+边界: EDF/BDF 均已用 EDFbrowser 2.16 本体打开核对 [E2]（界面显示 4 通道 EEG1-4、各 100 Hz、
+      Duration 0:00:02.6，无报错），截图: s2_2_edfbrowser_edf.png / s2_2_edfbrowser_bdf.png。
+      源数据仍是模拟帧（自造），不是真机 [E3]。
+源 CSV: s2_2_sim_optional_on.csv (260 帧 @100Hz)
+产物: s2_2_sim_latest.edf, s2_2_sim_latest.bdf
+------------------------------------------------------------
+[PASS] EDF 通道数=4（仅 EEG） | 实际 4
+[PASS] EDF 采样率≈100Hz（以 CSV 时间戳为准，忽略误传的 999Hz） | 实际 100.00 Hz
+[PASS] EDF 无补点：260 点 / 2.6s | 实际 260 点 / 2.60 s
+[PASS] EDF 文件非空 | 3360 B
+[PASS] BDF 通道数=4（仅 EEG） | 实际 4
+[PASS] BDF 采样率≈100Hz（以 CSV 时间戳为准，忽略误传的 999Hz） | 实际 100.00 Hz
+[PASS] BDF 无补点：260 点 / 2.6s | 实际 260 点 / 2.60 s
+[PASS] BDF 文件非空 | 4400 B

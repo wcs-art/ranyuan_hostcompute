@@ -17,6 +17,14 @@ import contract
 from exporters import CsvWriter, export_edf, export_snirf
 
 
+def _probe():
+    """测试用非零坐标；真实 S4 坐标未冻结，不能从实现里取。"""
+    return {
+        "source": [[0.0, 0.0, 30.0]],
+        "detector": [[i * 10.0, 0.0, 0.0] for i in range(10)],
+    }
+
+
 def _write_csv(path, n=200, fs=100.0, amp=20.0, fnirs=True):
     w = CsvWriter(path, header=contract.csv_header(optional=True))
     for i in range(n):
@@ -84,7 +92,7 @@ def test_snirf_root_group_is_nirs(tmp_path):
 
     csv_path = _write_csv(tmp_path / "c.csv", n=300)
     snirf = tmp_path / "c.snirf"
-    export_snirf(csv_path, snirf)
+    export_snirf(csv_path, snirf, probe=_probe())
 
     with h5py.File(snirf, "r") as f:
         assert "nirs" in f, f"根组必须是 nirs, 实际 {list(f.keys())}"
@@ -170,7 +178,7 @@ def test_snirf_time_is_uniform_for_legacy_stepped_timestamps(tmp_path):
             )
             w.write_row(contract.frame_to_row(fr, optional=True))
     w.close()
-    export_snirf(path, tmp_path / "f.snirf", )
+    export_snirf(path, tmp_path / "f.snirf", probe=_probe())
     # 上面每帧 t_host_s 相同，_fs_from_time 判不可用；调用方仍可显式给 fs
     with h5py.File(tmp_path / "f.snirf", "r") as f:
         tv = f["nirs/data1/time"][:]
