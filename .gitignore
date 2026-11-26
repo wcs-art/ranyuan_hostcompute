@@ -73,3 +73,11 @@ req_check.txt
 /tools/check_refs.py
 /tests/test_claims_discipline.py
 /tests/test_doc_refs.py
+
+# GitHub main 的规则（保留任意层级目录匹配）
+.idea/
+.venv/
+__pycache__/
+*.py[cod]
+capture/
+logs/
