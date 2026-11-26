@@ -31,6 +31,7 @@ venv/
 env/
 .python-version
 pyproject.toml
+pyrightconfig.json
 uv.lock
 
 # IDE / editor
