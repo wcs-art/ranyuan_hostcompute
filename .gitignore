@@ -2,6 +2,8 @@
 /Result/
 /logs/
 /capture/
+tests/integration/tmp/
+tests/integration/samples/
 sleep_record_*.csv
 *.edf
 *.snirf
