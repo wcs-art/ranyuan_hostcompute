@@ -42,6 +42,111 @@ AUTO_HYST = 1.15
 #: 判断“此刻传输是否正常”必须看窗口值。按帧不按秒，避免帧率变化时窗口长度漂移。
 LOSS_WINDOW_FRAMES = 500
 
+class _MinZoomViewBox(pg.ViewBox):
+    """滚轮往上(放大)时，X 轴已到当前时间窗就不再缩。
+
+    pyqtgraph 默认以鼠标为中心缩放：0~10 s 上滚一格就变成 1~9 s，
+    左端离开 0，看着像时间轴被拖走了。当前窗长已经是最小档时直接吞掉
+    滚轮事件，X 轴一格也不动；往下滚(缩小范围)照常。
+    min_x_span 由 _set_win 跟随时间窗选择更新。
+    """
+    def __init__(self, *args, min_x_span: float = 10.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.min_x_span = float(min_x_span)
+
+    def wheelEvent(self, ev, axis=None):
+        """只缩放时间轴；左端贴 0 时锁 0 缩放，保证下滚N次+上滚N次回到原位。
+
+        旧版以鼠标为中心缩放：从 0~10 下滚三次后左端变负，被夹回 0，
+        再上滚三次时就停到 7~17，回不到 0~10。左端贴 0 时改用 0 作锚点，
+        缩放只改右边界，正反操作严格互逆。
+        """
+        try:
+            dy = int(ev.angleDelta().y())
+        except Exception:  # noqa: BLE001 - 极旧 Qt 可能没有 angleDelta
+            dy = int(ev.delta()) if hasattr(ev, "delta") else 0
+        if dy == 0:
+            ev.ignore()
+            return
+
+        lo, hi = self.viewRange()[0]
+        span = hi - lo
+        if dy > 0 and axis in (None, 0) and span <= self.min_x_span + 1e-9:
+            ev.accept()
+            return
+
+        s = 1.02 ** (dy * self.state["wheelScaleFactor"])
+        if lo <= 1e-6:
+            # 左端已在 0：锚在 0，下滚扩展右边界，上滚收回来，次数相同必回原位。
+            center = pg.Point(0.0, 0.0)
+        else:
+            center = pg.Point(
+                pg.functions.invertQTransform(self.childGroup.transform()).map(ev.pos()))
+        self._resetTarget()
+        self.scaleBy((s, None), center)
+        ev.accept()
+        self.sigRangeChangedManually.emit((True, False))
+
+
+#: 全程历史归档：实时环形缓冲只留最近 CAP 个样本用于高频绘制，写满的旧块
+#: 依次压进这里，回看任意时间段时再取出。分块 append，写入 O(1)，不做 np.roll，
+#: 因此长时间运行不会因为搬移越来越大的缓冲而卡死。块大小 = 环形缓冲容量。
+class HistoryArchive:
+    """按绝对样本序号归档已满的历史块，支持跨块读取 [i0, i0+cnt)。
+
+    - 每块是 (ch, CAP) 的 float32 数组（比 float64 省一半内存，波形精度足够）。
+    - push_full(buf)：把一份写满的环形缓冲按时间顺序拷成一块；顺序由
+      ``cursor``（下一个写入列）决定：cursor..末尾是较旧段，0..cursor-1 是较新段。
+    - read(i0, cnt)：返回按时间顺序排列的 (绝对序号 ndarray, 数据 (ch,n))；
+      请求区间跨过的块自动拼接。归档从绝对序号 0 开始、块连续。
+    """
+
+    def __init__(self, cap: int, dtype=np.float32):
+        self.cap = int(cap)
+        self.dtype = dtype
+        self.blocks = []          # list[np.ndarray (ch, cap)]
+        self.n_ch = None
+
+    def clear(self):
+        self.blocks.clear()
+
+    @property
+    def n_samples(self):
+        return len(self.blocks) * self.cap
+
+    def push_full(self, buf, cursor: int):
+        """buf 已写满且按环形顺序存放：cursor 列是最旧的，cursor-1 列是最新的。"""
+        arr = buf if isinstance(buf, np.ndarray) else np.asarray(buf)
+        if self.n_ch is None:
+            self.n_ch = arr.shape[0]
+        c = int(cursor) % self.cap
+        # 按时间顺序：旧段 buf[c:] + 新段 buf[:c]
+        block = np.concatenate((arr[:, c:], arr[:, :c]), axis=1).astype(self.dtype, copy=False)
+        self.blocks.append(block)
+
+    def read(self, i0: int, cnt: int):
+        """读绝对区间 [i0, i0+cnt)，返回 (ids 绝对序号, seg (ch,n)) 或 (None,None)。"""
+        if cnt < 2 or not self.blocks:
+            return None, None
+        i0 = max(0, int(i0))
+        i1 = min(self.n_samples, i0 + int(cnt))
+        if i1 - i0 < 2:
+            return None, None
+        parts = []
+        for idx in range(i0 // self.cap, (i1 - 1) // self.cap + 1):
+            if idx >= len(self.blocks):
+                break
+            b0 = idx * self.cap
+            c0 = max(0, i0 - b0)
+            c1 = min(self.cap, i1 - b0)
+            if c1 > c0:
+                parts.append((np.arange(b0 + c0, b0 + c1), self.blocks[idx][:, c0:c1]))
+        if not parts:
+            return None, None
+        ids = np.concatenate([p[0] for p in parts])
+        seg = np.concatenate([p[1] for p in parts], axis=1)
+        return ids, seg
+
 
 class _RawValueAxis(pg.AxisItem):
     """纵轴刻度永远写收到的原值，不让 pyqtgraph 乘 SI 系数。
@@ -55,6 +160,99 @@ class _RawValueAxis(pg.AxisItem):
         return super().tickStrings(values, 1.0, spacing)
 
 
+class _IntegerTimeAxis(pg.AxisItem):
+    """横轴时间刻度只写整数秒，不出现小数点。
+
+    pyqtgraph 默认按 view 宽度自动选 spacing（0.2/0.5/1.5…），tickStrings 再按
+    spacing 算小数位，于是 1.5、0.2 这类刻度满屏。这里在 tickValues 里把刻度
+    钉在整数秒上；窗口窄到不足 1 s 时没有整数可标，返回空表——宁可不写刻度，
+    也不显示小数（现场更在意"整数秒读得懂"，细看靠放大波形本身）。
+    """
+
+    def tickValues(self, minVal, maxVal, size):
+        lo, hi = sorted((float(minVal), float(maxVal)))
+        first = int(math.ceil(lo))
+        last = int(math.floor(hi))
+        if first > last:
+            return []                      # 窗宽 <1s：无整数秒，隐藏刻度
+        step = max(1, int(math.ceil((hi - lo) / max(1, size / 60))))
+        vals = list(range(first, last + 1, step))
+        return [(step, vals)]
+
+    def tickStrings(self, values, scale, spacing):
+        return ["%d" % int(round(v * scale)) for v in values]
+
+    def generateDrawSpecs(self, p):
+        """把被 pyqtgraph 裁掉的两端刻度文字夹回轴内，尤其是初始的 "0"。
+
+        `AxisItem.generateDrawSpecs` 末尾有 `if not br.contains(rect): continue`
+        （pyqtgraph AxisItem.py:1242-1244）：标签矩形只要有一角超出轴自身范围，
+        整块就不画。X 轴视图从 0 起时，"0" 的矩形左边界是 `0 - 字宽/2`
+        （同文件 :1236），右端最后一个刻度同理越界 —— 两端必然被裁，
+        于是初始 0~10 s 上永远看不到 0 和右端那个数。刻度数据在 tickValues
+        里一直有，字是在绘制阶段被扔掉的。
+
+        这里只补"档位第一/最后一个值恰好落在视图端点、但文字没画出来"的那两个：
+        矩形贴到轴内 0 像素、文字相应左/右对齐，两端数字因此完整可见。
+        刻度位置、滚轮倍率、整数秒档位一律不动。
+        """
+        axisSpec, tickSpecs, textSpecs = super().generateDrawSpecs(p)
+        try:
+            if self.orientation != 'bottom' or not textSpecs:
+                return axisSpec, tickSpecs, textSpecs
+            v0, v1 = float(self.range[0]), float(self.range[1])
+            if not (v1 > v0):
+                return axisSpec, tickSpecs, textSpecs
+            br = self.boundingRect()
+            w_axis = float(br.width())
+            if w_axis <= 1.0:
+                return axisSpec, tickSpecs, textSpecs
+            levels = self.tickValues(v0, v1, w_axis)
+            if not levels:
+                return axisSpec, tickSpecs, textSpecs
+            spacing, vals = levels[0]
+            vals = [float(v) for v in vals]
+            if not vals:
+                return axisSpec, tickSpecs, textSpecs
+            drawn = {str(s).strip() for _r, _f, s in textSpecs}
+            ref = textSpecs[0][0]          # 借用同轴其它标签的行高/基线
+            tol = 1e-9 * max(1.0, v1 - v0, abs(v0), abs(v1))
+            cand = []
+            if abs(vals[0] - v0) <= tol:        # 第一个刻度就在左端点上
+                cand.append((vals[0], 'left'))
+            if abs(vals[-1] - v1) <= tol:       # 最后一个刻度就在右端点上
+                cand.append((vals[-1], 'right'))
+            for val, side in cand:
+                txt = self.tickStrings([val],
+                                       self.autoSIPrefixScale * self.scale,
+                                       spacing)[0]
+                if not txt or txt.strip() in drawn:
+                    continue               # 已经画出来了（端点在视图内部时）
+                tw = float(p.boundingRect(QtCore.QRectF(0, 0, 100, 100),
+                                          QtCore.Qt.AlignmentFlag.AlignCenter,
+                                          txt).width())
+                if side == 'left':
+                    rect = QtCore.QRectF(0.0, ref.top(), tw, ref.height())
+                    flags = (QtCore.Qt.AlignmentFlag.AlignLeft
+                             | QtCore.Qt.AlignmentFlag.AlignTop
+                             | QtCore.Qt.TextFlag.TextDontClip)
+                else:
+                    rect = QtCore.QRectF(w_axis - tw, ref.top(), tw, ref.height())
+                    flags = (QtCore.Qt.AlignmentFlag.AlignRight
+                             | QtCore.Qt.AlignmentFlag.AlignTop
+                             | QtCore.Qt.TextFlag.TextDontClip)
+                if not br.contains(rect):
+                    continue
+                textSpecs.append((rect, flags, txt))
+                drawn.add(txt.strip())
+        except Exception as e:  # noqa: BLE001
+            # 补画失败最多少一两个数字，不能拖垮整条轴；但不能静默
+            self._edge_label_errors = getattr(self, '_edge_label_errors', 0) + 1
+            print(f"[axis] 补画端点刻度失败 x{self._edge_label_errors}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+        return axisSpec, tickSpecs, textSpecs
+
+
 class Monitor14(QtWidgets.QMainWindow):
     def __init__(self, eeg_names=None, sim=False):
         super().__init__()
@@ -63,7 +261,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._receiver = None
         #: 设备编号取自帧头 device_id，不能写死
         self._device_id = 1
-        self.eeg_names = eeg_names or [f"ECG{i+1}" for i in range(N_EEG)]
+        self.eeg_names = eeg_names or [f"EEG{i+1}" for i in range(N_EEG)]
         self.n_eeg = len(self.eeg_names)
         self.n_total = self.n_eeg + N_FNIRS
         self.setWindowTitle(f"{self.n_total}通道同步显示 (统一时间轴)")
@@ -258,7 +456,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._solo = None
         #: 最近一次点到的子图，供工具栏按钮"放大当前"用
         self._focus_idx = 0
-        # 网格页内部再分 4 张一页：默认 ECG1~ECG4 铺满一屏，剩下 fNIRS 翻页看。
+        # 网格页内部再分 4 张一页：默认 EEG1~EEG4 铺满一屏，剩下 fNIRS 翻页看。
         # 单通道放大仍在最外层 QStackedWidget：放大/缩小只切页，不动任何子图布局。
         self._stack = QtWidgets.QStackedWidget()
         lay.addWidget(self._stack, 1)
@@ -313,7 +511,9 @@ class Monitor14(QtWidgets.QMainWindow):
         grid_tick_font = QtGui.QFont()
         grid_tick_font.setPointSize(7)
         for r, n in enumerate(names):
-            p = pg.PlotWidget(title=n, axisItems={'left': _RawValueAxis('left')})
+            p = pg.PlotWidget(title=n, axisItems={
+                'left': _RawValueAxis('left'), 'bottom': _IntegerTimeAxis('bottom')},
+                viewBox=_MinZoomViewBox(min_x_span=self.win_s))
             p.showGrid(x=True, y=True)
             # 只让鼠标改横轴：纵轴永远由程序按可见数据贴合（自动档）或按标尺固定档。
             # 之前 x/y 都开放，滚轮一下就把 Y 也缩了/拖了，数据跑出窗口后屏幕上什么都没有，
@@ -375,7 +575,9 @@ class Monitor14(QtWidgets.QMainWindow):
         self._btn_back.clicked.connect(self._restore_grid)
         head.addWidget(self._lbl_solo, 1); head.addWidget(self._btn_back)
         sl.addLayout(head)
-        self._big = pg.PlotWidget(axisItems={'left': _RawValueAxis('left')})
+        self._big = pg.PlotWidget(axisItems={
+            'left': _RawValueAxis('left'), 'bottom': _IntegerTimeAxis('bottom')},
+            viewBox=_MinZoomViewBox(min_x_span=self.win_s))
         self._big.showGrid(x=True, y=True)
         self._big.setMouseEnabled(x=True, y=False)   # 纵轴恒由数据贴合，见网格页注释
         self._big.setLabel('bottom', '时间', units='s')
@@ -403,7 +605,9 @@ class Monitor14(QtWidgets.QMainWindow):
         ol = QtWidgets.QVBoxLayout(self._overlay_page)
         ol.setContentsMargins(0, 0, 0, 0)
         self._overlay = pg.PlotWidget(axisItems={
-            'left': _RawValueAxis('left'), 'right': _RawValueAxis('right')})
+            'left': _RawValueAxis('left'), 'right': _RawValueAxis('right'),
+            'bottom': _IntegerTimeAxis('bottom')},
+            viewBox=_MinZoomViewBox(min_x_span=self.win_s))
         self._overlay.showGrid(x=True, y=True)
         self._overlay.setMouseEnabled(x=True, y=False)
         self._overlay.setLabel('bottom', '时间', units='s')
@@ -481,6 +685,11 @@ class Monitor14(QtWidgets.QMainWindow):
         self.buf_hbr = np.zeros((10, int(self.fs_eeg*30)))
         # 原始光强只用于最近 50 帧的质控，保留较短缓存即可。
         self.buf_raw = np.zeros((20, 3000))
+        # 全程历史归档：环形缓冲写满的旧块压进来，回看任意时间段时取用。
+        # 容量与环形缓冲一致（self.buf_eeg.shape[1]），一块 = 30s。
+        self._hist_eeg = HistoryArchive(self.buf_eeg.shape[1])
+        self._hist_hbo = HistoryArchive(self.buf_hbo.shape[1])
+        self._hist_hbr = HistoryArchive(self.buf_hbr.shape[1])
         self.battery_pct = -1.0
         self.eeg_quality = ["--"]*self.n_eeg; self.fnirs_quality = ["--"]*10
         self._fnirs_levels = []          # S3: 每通道(最小,中位,最大)光强，暗噪声基线显示用
@@ -553,24 +762,20 @@ class Monitor14(QtWidgets.QMainWindow):
         self._show_page(self._page + int(step))
 
     def eventFilter(self, obj, ev):
-        """网格页上：普通滚轮/左右滑翻页，Ctrl+滚轮仍交给 pyqtgraph 缩放时间轴。"""
+        """网格页滚轮缩放时间轴；翻页只用按钮/左右拖拽/滑动手势。
+
+        旧版把普通滚轮吞掉做翻页（Ctrl+滚轮才缩放），现场直接滚滚轮时
+        时间轴不动、通道却翻页，看着像"上滑下滑都在放大"。滚轮是缩放
+        时间轴的第一入口，必须放行给 ViewBox.wheelEvent（上滑放大、
+        下滑缩小）；翻页交给工具栏按钮和左右拖拽，不再抢滚轮。
+        """
         watch = obj in self.plots or obj in getattr(self, "_plot_viewboxes", [])
         if getattr(self, "_solo", None) is not None or not watch:
             return super().eventFilter(obj, ev)
         t = ev.type()
-        if t == QtCore.QEvent.Wheel:
-            if ev.modifiers() & QtCore.Qt.ControlModifier:
-                return super().eventFilter(obj, ev)
-            d = ev.angleDelta()
-            if abs(d.x()) > abs(d.y()):
-                step = -1 if d.x() > 0 else (1 if d.x() < 0 else 0)
-            else:
-                step = -1 if d.y() > 0 else (1 if d.y() < 0 else 0)
-            if step:
-                self._turn_page(step)
-                ev.accept()
-                return True
-        elif t == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
+        # 滚轮不在此拦截：放行到 ViewBox.wheelEvent 做时间轴缩放。
+        # 翻页保留：左右拖拽(MouseButtonPress/Release)与手势(QEvent.Gesture)。
+        if t == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
             self._drag_start = ev.pos()
             self._drag_obj = obj
         elif t == QtCore.QEvent.MouseButtonRelease and self._drag_start is not None \
@@ -819,6 +1024,9 @@ class Monitor14(QtWidgets.QMainWindow):
             self.cmb_win.setCurrentIndex(i)
             self.cmb_win.blockSignals(False)
         self.win_s = self.WIN_CHOICES[i]
+        for vb in self._plot_viewboxes + [self._big.getViewBox(), self._overlay.getViewBox()]:
+            if isinstance(vb, _MinZoomViewBox):
+                vb.min_x_span = self.win_s
         self._recalc_x_left()
         self._reset_x_range()
         self._tick(force=True)
@@ -902,11 +1110,21 @@ class Monitor14(QtWidgets.QMainWindow):
                                self._stack.currentWidget() is self._overlay_page) else
                    self.plots[self._page * PAGE_SIZE])
         v0, v1 = self._view_bounds(ref)
-        if v0 < 0.0:
-            v1 -= v0                       # 整体右移，保持用户选的窗宽
+        # 有数据时一次夹进"还有数据"的区间：和 _tick 用同一个 _clamp_to_data。
+        # 旧写法 v0<0 就 v1-=v0 右移保窗宽，滚轮往回缩时 pyqtgraph 先把 v0
+        # 拉得很负，右移后 v1 暴涨；下一帧 _tick 的 clamp 又把它拽回 30s，
+        # 两处每帧对拉 -> 横轴反复横跳。这里提前夹好，_tick 再夹就是同一段。
+        recv = int(getattr(self, "_recv", 0))
+        fe = max(self.fs_eeg, 1e-6)
+        if recv > 0:
+            # 自由平移/缩放：保留用户选的区间，只把下界夹到 0（能一路拉到 0 停住），
+            # 上界夹到当前累计时长。不钉死左端——用户要能看任意一段。
+            # 两处（滚轮事件、每帧 _tick）都调同一个 _clamp_to_data，口径一致防横跳。
+            v0, v1 = self._clamp_to_data(v0, v1, 0.0, recv / fe,
+                                        max(MIN_SPAN_S, 2.0 / fe))
+        elif v0 < 0.0:
+            v1 -= v0                       # 空屏无区间可夹，仅右移守住非负
             v0 = 0.0
-        if not (v1 > v0):
-            v0, v1 = 0.0, float(self.win_s)
         for p in targets:
             a, b = self._view_bounds(p)
             if abs(a - v0) > 1e-6 or abs(b - v1) > 1e-6:
@@ -1389,13 +1607,26 @@ class Monitor14(QtWidgets.QMainWindow):
         self._n_eeg += 1
         self._n_fn += 1
         if battery >= 0: self.battery_pct = float(battery)
+        # 全程历史：环形缓冲写满前，把当前这块按时间顺序压进归档（O(1) 追加，
+        # 不 np.roll 整段历史）。n>B 且刚跨过一块边界时归档，cursor=0：
+        # EEG 是 roll 语义（列0最旧），hbo/hbr 此刻下一写入列也是 0。
+        B_eeg = self.buf_eeg.shape[1]
+        if self._n_eeg > B_eeg and (self._n_eeg - 1) % B_eeg == 0:
+            self._hist_eeg.push_full(self.buf_eeg, 0)
         self.buf_eeg = np.roll(self.buf_eeg, -1, axis=1); self.buf_eeg[:, -1] = eeg_uv
         # 有真实光强就用真实值算 ΔHbO/ΔHbR; 算不出来(基线未建完/坏道)沿用入参(通常为 0)
         _d = None if firmware_fnirs else self._derive_fnirs(raw)
         if _d is not None:
             hbo, hbr, self._last_od = _d
         # 两份浓度缓存都按绝对样本序号环形写入，切换指标时历史立刻可用。
-        fn_col = (self._n_fn - 1) % self.buf_hbo.shape[1]
+        B_fn = self.buf_hbo.shape[1]
+        if self._n_fn > B_fn and (self._n_fn - 1) % B_fn == 0:
+            # 写指针即将回到 0：当前缓冲最旧列是 1（第 0 列已被上一轮覆盖前先归档）。
+            # 归档用 cursor=fn_col 保证时间顺序正确。
+            fn_col = (self._n_fn - 1) % B_fn
+            self._hist_hbo.push_full(self.buf_hbo, fn_col)
+            self._hist_hbr.push_full(self.buf_hbr, fn_col)
+        fn_col = (self._n_fn - 1) % B_fn
         self.buf_hbo[:, fn_col] = hbo
         self.buf_hbr[:, fn_col] = hbr
         if raw is not None:
@@ -1544,6 +1775,9 @@ class Monitor14(QtWidgets.QMainWindow):
         self.buf_hbo[:] = 0.0
         self.buf_hbr[:] = 0.0
         self.buf_raw[:] = 0.0
+        self._hist_eeg.clear()
+        self._hist_hbo.clear()
+        self._hist_hbr.clear()
         self.fnirs_version = 0
         self.fnirs_unit = "mM"
         self._fw_fnirs_latest[:] = np.nan
@@ -1682,11 +1916,9 @@ class Monitor14(QtWidgets.QMainWindow):
             c_f = min(recv, int(self.win_s*ff)); i0_f = recv - c_f
         else:
             v0, v1 = self._view_bounds(ref)
-            # 视图夹进"还有数据"的区间：越出去就会看到一段空白，看着像数据断了。
-            lo_ok = max(0.0, (recv - self.buf_eeg.shape[1]) / fe)
-            # min_span: 放最大时至少留 MIN_SPAN_S（0.2 s）。再窄就只剩一两个采样点，
-            # _take 取不到东西会清屏，或者画出一个点 —— 现场就是"放到最大数据没了"。
-            v0, v1 = self._clamp_to_data(v0, v1, lo_ok, recv / fe,
+            # 与滚轮事件同一个夹取：自由区间，下界 0（能拉到 0）、上界累计时长。
+            # 两处同口径防对拉。
+            v0, v1 = self._clamp_to_data(v0, v1, 0.0, recv / fe,
                                         max(MIN_SPAN_S, 2.0 / fe))
             # 14 张图统一到这一段（合同 S1「时间轴统一」）：缩一张，其余跟着走，
             # 否则别的子图还停在旧窗口，同一时刻看的是不同时间段的数据。
@@ -1809,35 +2041,57 @@ class Monitor14(QtWidgets.QMainWindow):
             v0 = v1 - span
         return v0, v1
 
-    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int):
-        """从环形缓冲取绝对样本区间 [i0, i0+cnt)，返回 (x 秒, 二维切片)。
+    def _archive_for(self, buf):
+        """buffer -> 对应的全程归档（按对象身份，buf_fn 属性指向 hbo/hbr 本体）。"""
+        if buf is self.buf_hbo:
+            return self._hist_hbo
+        if buf is self.buf_hbr:
+            return self._hist_hbr
+        if buf is self.buf_eeg:
+            return self._hist_eeg
+        return None
 
-        缓冲里只有最近 B 个样本（B/fs 秒），更早的已经被覆盖；要的那段如果
-        整段落在外面就返回 (None, None)，让调用方清屏而不是画错位的数据。
-        点数超过 MAX_DRAW 就等间隔抽稀：缩到 150 s 时 14 张图各 7.5 万点会明显卡。
+    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int):
+        """取绝对样本区间 [i0, i0+cnt) 的 (x 秒, 二维切片)，支持回看全程历史。
+
+        环形缓冲只有最近 B 个样本；更早的按块压进 HistoryArchive。这里先把
+        环形能给的区间算出来，缺口从归档补，再按绝对序号拼接成连续一段。
+        整段都取不到才返回 (None, None) 让调用方清屏。
+        点数超过 MAX_DRAW 等间隔抽稀，避免缩到全程时 14 图各几万点拖垮节拍。
         """
         if cnt < 2:
             return None, None
         B = buf.shape[1]
+        i1 = i0 + cnt
+        hist = self._archive_for(buf)
+        arch_n = hist.n_samples if hist is not None else 0
+
+        parts = []  # [(ids ndarray绝对序号, seg (ch,n))]
+        # 1) 归档段：[i0, min(i1, arch_n))
+        if hist is not None and i0 < arch_n:
+            ids, seg = hist.read(i0, min(i1, arch_n) - i0)
+            if ids is not None:
+                parts.append((ids, seg))
+        # 2) 环形段：从 max(i0, arch_n) 到 i1，且不超过 recv
+        ring_from = max(i0, arch_n)
         if buf is self.buf_hbo or buf is self.buf_hbr:
-            # 浓度缓冲按绝对样本序号环形存储；显示时按时间顺序取视窗。
-            first = max(0, i0, recv - B)
-            last = min(recv, i0 + cnt)
-            if last - first < 2:
-                return None, None
-            indexes = np.arange(first, last)
-            x = indexes / fs
-            seg = buf[:, indexes % B]
-            if seg.shape[1] > MAX_DRAW:
-                step = int(np.ceil(seg.shape[1] / MAX_DRAW))
-                x = x[::step]; seg = seg[:, ::step]
-            return x, seg
-        off = recv - B                       # 缓冲第 0 列对应的绝对样本序号
-        c0 = max(0, i0 - off); c1 = min(B, i0 + cnt - off)
-        if c1 - c0 < 2:
+            first = max(0, ring_from, recv - B)
+            last = min(recv, i1)
+            if last - first >= 2:
+                ids = np.arange(first, last)
+                parts.append((ids, buf[:, ids % B]))
+        else:
+            off = recv - B
+            c0 = max(0, ring_from - off); c1 = min(B, i1 - off)
+            if c1 - c0 >= 2:
+                ids = off + np.arange(c0, c1)
+                parts.append((ids, buf[:, c0:c1]))
+
+        if not parts:
             return None, None
-        x = (off + np.arange(c0, c1)) / fs
-        seg = buf[:, c0:c1]
+        ids = np.concatenate([p[0] for p in parts])
+        seg = np.concatenate([p[1] for p in parts], axis=1)
+        x = ids / fs
         if seg.shape[1] > MAX_DRAW:
             step = int(np.ceil(seg.shape[1] / MAX_DRAW))
             x = x[::step]; seg = seg[:, ::step]

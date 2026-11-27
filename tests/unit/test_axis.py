@@ -267,7 +267,7 @@ def test_solo_switches_to_the_big_page(mon):
     assert mon._solo == 0
     assert mon._stack.currentWidget() is mon._solo_page
     assert "返回 4 图" in mon.btn_solo.text()
-    assert "ECG1" in mon._lbl_solo.text()
+    assert "EEG1" in mon._lbl_solo.text()
 
 
 def test_big_page_is_much_taller_than_a_grid_cell(mon, app):
@@ -286,11 +286,11 @@ def test_big_page_is_much_taller_than_a_grid_cell(mon, app):
 
 
 def test_default_page_shows_four_eeg(mon):
-    """默认只铺 ECG1~ECG4 一页，剩余 fNIRS 分页，不许一屏挤 14 张。"""
+    """默认只铺 EEG1~EEG4 一页，剩余 fNIRS 分页，不许一屏挤 14 张。"""
     assert mon._page == 0
     assert mon._page_stack.currentIndex() == 0
     assert len(mon._pages) == 4
-    assert "ECG1" in mon._lbl_page.text() and "ECG4" in mon._lbl_page.text()
+    assert "EEG1" in mon._lbl_page.text() and "EEG4" in mon._lbl_page.text()
     assert mon._lbl_page_hint.text() == "双击图像可以放大"
     # 提示是普通 QPushButton（和顶部「跟随最新」同款），不设自定义样式；
     # 紧跟翻页按钮，上一版被 stretch 推到窗口最右下角根本看不见。
@@ -346,7 +346,7 @@ def test_solo_button_targets_last_clicked_plot(mon):
     mon._focus_idx = 3
     mon._toggle_solo()
     assert mon._solo == 3
-    assert "ECG4" in mon._lbl_solo.text()
+    assert "EEG4" in mon._lbl_solo.text()
     mon._toggle_solo()
     assert mon._solo is None
     assert mon._stack.currentWidget() is mon._grid_page
@@ -934,3 +934,110 @@ def test_loss_status_separates_window_from_cumulative(mon):
     mon.reset_buffers()
     assert mon._recv == 0 and len(mon._loss_window) == 0
     assert mon._loss_window_lost == 0
+
+
+def test_time_axis_ticks_are_integers(mon):
+    """[时间轴] 刻度必须是整数秒，不能出现 0.2 / 1.5 这类小数。"""
+    axis = mon.plots[0].getAxis("bottom")
+    for lo, hi in ((0.0, 10.0), (20.0, 30.0), (0.0, 120.0), (0.0, 1000.0)):
+        ticks = axis.tickValues(lo, hi, 600)
+        vals = [v for _, vs in ticks for v in vs]
+        texts = axis.tickStrings(vals, 1.0, ticks[0][0] if ticks else 1)
+        assert all("." not in t for t in texts), f"[{lo},{hi}] 出现小数刻度 {texts}"
+        assert all(float(t).is_integer() for t in texts), texts
+
+
+def test_time_axis_narrow_window_has_no_decimal_ticks(mon):
+    """[时间轴] 窗口窄于 1s 时宁可无刻度，也不显示小数（C 方案）。"""
+    axis = mon.plots[0].getAxis("bottom")
+    ticks = axis.tickValues(21.6, 21.9, 600)
+    vals = [v for _, vs in ticks for v in vs]
+    texts = axis.tickStrings(vals, 1.0, ticks[0][0] if ticks else 1)
+    assert not texts, f"窄窗不该有刻度: {texts}"
+
+
+def test_time_axis_never_negative_after_manual_zoom(mon):
+    """[时间轴] 滚轮/拖拽把左边界拉到负时，必须夹回 >=0。"""
+    import monitor_14ch
+    for i in range(300):
+        mon.push_frame(seq=i + 1, eeg_uv=[0.0] * 4,
+                       hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
+    plot = mon.plots[0]
+    plot.setXRange(-20.0, -10.0, padding=0)
+    mon._on_manual_zoom(0)
+    mon._tick(force=True)
+    for p in mon.plots + [mon._big, mon._overlay]:
+        lo, _ = p.getViewBox().viewRange()[0]
+        assert lo >= 0.0, f"横轴出现负值 {lo}"
+
+
+def test_time_axis_upper_bound_grows_with_samples(mon):
+    """[时间轴] 累计模式下上限随采样数增长，不跳回 0、不锁死在 10s。"""
+    mon.fs_eeg = mon.fs_fnirs = 100.0   # 降采样率：1200 帧 = 12s，超过 10s 窗长
+    for i in range(600):
+        mon.push_frame(seq=i + 1, eeg_uv=[0.0] * 4,
+                       hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
+    mon._tick(force=True)
+    hi_early = mon.plots[0].getViewBox().viewRange()[0][1]
+    for i in range(600, 2400):
+        mon.push_frame(seq=i + 1, eeg_uv=[0.0] * 4,
+                       hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
+    mon._tick(force=True)
+    hi_late = mon.plots[0].getViewBox().viewRange()[0][1]
+    assert hi_early == pytest.approx(10.0), hi_early   # 6s 数据，窗仍是 10s
+    assert hi_late > hi_early + 10.0, f"上限没随时间增长: {hi_early} -> {hi_late}"
+
+
+def test_time_axis_zoom_out_reaches_zero_long_run(mon):
+    """[时间轴] 跑久了缓冲只剩最近段，滚轮往回缩仍要能一路退到 0 并停住。
+
+    回归：lo_ok 曾取 (recv-容量)/fs，跑 120s 后变成 90s，把视图卡在
+    [90,120] 缩不回 0。修复后下界夹 0（不钉死左端），能一路缩到
+    [0, 累计时长] 停住；中间段仍可自由平移查看。
+    """
+    mon.fs_eeg = mon.fs_fnirs = 100.0
+    n = 12000  # 120s @100Hz，缓冲只存最近 30s
+    for i in range(n):
+        mon.push_frame(seq=i + 1, eeg_uv=[0.0] * 4,
+                       hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
+    mon._tick(force=True)
+    # 模拟用户连续往回缩：直接把视图拉到负、再反复走手动缩放同步路径
+    plot = mon.plots[0]
+    prev = None
+    for _ in range(12):
+        plot.setXRange(-40.0, 130.0, padding=0)
+        mon._on_manual_zoom(0)
+        mon._tick(force=True)
+        cur = tuple(plot.getViewBox().viewRange()[0])
+        if prev is not None:
+            assert cur == prev, f"缩到 0 后仍在变化: {prev} -> {cur}"
+        prev = cur
+    lo, hi = plot.getViewBox().viewRange()[0]
+    assert lo == pytest.approx(0.0), f"左边界没到 0: {lo}"
+    assert hi == pytest.approx(120.0), f"右边界应停在累计时长 120s: {hi}"
+
+
+def test_full_history_replay_any_segment(mon):
+    """[波形回看] 跑久后环形缓冲被覆盖，仍要能回看任意时间段的波形。
+
+    用户诉求：实时界面上把横轴拖到任意一段就能看那一段（不是 CSV 离线看）。
+    归档按块 append，_take 从环形+归档拼接。回归点：旧段取不到会画"超出缓冲"。
+    """
+    fs = mon.fs_eeg            # 缓冲容量按构造时 fs 建（500Hz -> 15000 = 30s）
+    B = mon.buf_eeg.shape[1]
+    n = B + int(30 * fs)       # 60s：写满一次触发归档，环形留最近 30s
+    for i in range(n):
+        v = i / fs
+        mon.push_frame(seq=i + 1, eeg_uv=[v] * 4,
+                       hbo=[v] * 10, hbr=[-v] * 10, raw=None)
+    mon._tick(force=True)
+    assert mon._hist_eeg.n_samples >= B, f"归档未生效: {mon._hist_eeg.n_samples}"
+    for lo, hi in ((0, 10), (10, 25), (25, 45), (40, 60)):
+        i0 = int(lo * fs); cnt = int((hi - lo) * fs)
+        x, seg = mon._take(mon.buf_eeg, i0, cnt, fs, mon._recv)
+        assert x is not None, f"[{lo},{hi}] 回看取不到波形"
+        assert x[0] == pytest.approx(lo, abs=0.1), f"[{lo},{hi}] 起点错: {x[0]}"
+        assert x[-1] == pytest.approx(hi, abs=0.1), f"[{lo},{hi}] 终点错: {x[-1]}"
+        # 首值尾值应与绝对时间对应（喂的是 v=t），验证取的是正确那段而非错位
+        assert seg[0][0] == pytest.approx(lo, abs=0.1)
+        assert seg[0][-1] == pytest.approx(hi, abs=0.1)

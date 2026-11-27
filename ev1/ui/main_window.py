@@ -60,7 +60,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.lbl_store.hide()  # S2: 记录状态统一看底部lbl_store
         if hasattr(self.mon, "ch_scroll"):
             self.mon.ch_scroll.hide()  # S1: 通道开关只留外部一条, 内嵌条隐藏
-        left_box = QtWidgets.QGroupBox("14通道同步显示 · 默认 ECG1-ECG4 / 滚轮翻页 (S1)")
+        left_box = QtWidgets.QGroupBox("14通道同步显示 · 默认 EEG1-EEG4 / 滚轮翻页 (S1)")
         left_lay = QtWidgets.QVBoxLayout(left_box)
         left_lay.addWidget(self.mon.centralWidget())
         # 通道开关条 (S1/E5)
@@ -716,7 +716,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
     def open_64(self):
         from monitor_14ch import Monitor14
-        w = Monitor14(eeg_names=[f"ECG{i+1}" for i in range(64)])
+        w = Monitor14(eeg_names=[f"EEG{i+1}" for i in range(64)])
         for k, cb in enumerate(self._chks):
             if k < len(w.plots):
                 w._toggle_ch(k, cb.isChecked())
