@@ -81,7 +81,8 @@ class FnirsPlotBufferTest(unittest.TestCase):
         m.push_frame(seq=2, eeg_uv=[2.0] * 4, hbo=[0.0] * 10,
                      hbr=[0.0] * 10, raw=None, fnirs_version=1, fnirs_new=False)
         self.assertEqual(m.buf_hbr[0, 1], 1.0)  # 无新光学样本时保持最近一次读数
-        self.assertEqual(m.buf_eeg[0, -1], 2.0)
+        _, seg = m._take(m.buf_eeg, max(0, m._n_eeg - 2), 2, m.fs_eeg, m._n_eeg)
+        self.assertEqual(seg[0, -1], 2.0)
         m.push_frame(seq=3, eeg_uv=[3.0] * 4, hbo=[0.0] * 10,
                      hbr=[0.0] * 10, raw=[float(i+100) for i in range(20)],
                      fnirs_version=2, fnirs_new=True)

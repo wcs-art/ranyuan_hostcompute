@@ -134,8 +134,10 @@ def test_frames_reach_monitor(app, tmp_path):
     try:
         for fr in src.poll_frames():
             w.push_frame(**fr)             # 键名不匹配会直接 TypeError
-        assert w.buf_eeg[0, -1] == pytest.approx(-11766.48)   # 最后一行
-        assert list(w.buf_eeg[1:, -1]) == [0.0, 0.0, 0.0]     # 单列不冒充其它通道
+        _, seg = w._take(w.buf_eeg, max(0, w._n_eeg - 2), 2, w.fs_eeg, w._n_eeg)
+        last = seg[:, -1]                                  # 设备时间格 % B，不再是物理最后一列
+        assert last[0] == pytest.approx(-11766.48)          # 最后一行
+        assert list(last[1:]) == [0.0, 0.0, 0.0]            # 单列不冒充其它通道
         assert list(w.buf_fn[:, -1]) == [0.0] * 10            # 没光强就不算 ΔHbO
         assert w.fnirs_state().startswith("基线")             # 如实报"没算"
     finally:
@@ -155,6 +157,7 @@ def test_tick_consumes_receiver(app, tmp_path):
         w.attach_receiver(src)
         w._tick()
         assert w._recv > 0
-        assert w.buf_eeg[0, -1] == pytest.approx(-11766.48)
+        _, seg = w._take(w.buf_eeg, max(0, w._n_eeg - 2), 2, w.fs_eeg, w._n_eeg)
+        assert seg[:, -1][0] == pytest.approx(-11766.48)
     finally:
         w.close()
