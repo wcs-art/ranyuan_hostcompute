@@ -4,6 +4,8 @@ import sys, time
 import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
+import contract  # 电量回包诊断文案唯一出处
+
 
 class _ConnectionWorker(QtCore.QThread):
     ready = QtCore.pyqtSignal(object)
@@ -51,7 +53,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
-        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-30 fw100-ui-fix]"
+        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-30 battery-no-soc]"
         self.protocol = protocol        # 来自 config/run.json，经 main() 传入；界面重连时沿用
         self.setWindowTitle(self._base_title)
         self.resize(1600, 950)
@@ -232,7 +234,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_link.setToolTip(
             "链路包 = 每次串口 read() 或每个 UDP 数据报，一次可含多帧；\n"
             "解出帧 = CRC/帧头校验后真正送进波形的帧数。\n"
-            "两者不同层，不能直接相减当丢包。")
+            "两者不同层，不能直接相减当丢包。\n"
+            "近500帧丢包/累计丢包 = seq 缺口率，与波形区状态栏同源。")
         self.lbl_link.setWordWrap(True)
         self.lbl_link.setMinimumWidth(300)
         self.lbl_link.setStyleSheet("color:#8a6d00;")
@@ -553,6 +556,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
                 f"解出帧 {frames} | {fps:.1f} Hz")
+        # 右下角链路行同步波形区状态栏的丢包口径，现场不用上下来回找。
+        if hasattr(self.mon, "loss_text"):
+            base += " | " + self.mon.loss_text()
         # S3 电量与下位机丢包。固件回包字段格式没有文档(清单 Q3 仍待确认)，
         # 解析不出时把原文打在链路行，现场不用另开串口工具就能确认格式。
         bat = st.get("battery_pct", -1.0)
@@ -560,7 +566,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if isinstance(bat, (int, float)) and 0 <= bat <= 100:
             base += f" | 电量 {bat:.0f}%"
         else:
-            base += " | 电量 --%" + (f" [回包: {raw[:40]}]" if raw else "")
+            base += " | 电量 --%" + (f" [{contract.battery_status_text(raw)}]" if raw else "")
         # 波形区状态栏同步同一份数据(含回包原文), 现场不必切到链路行也能诊断。
         if getattr(self.mon, "battery_pct", -1) != bat or \
                 getattr(self.mon, "battery_raw", "") != raw:
@@ -835,8 +841,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         rx._last_query_t = 0.0        # 接收线程下一轮立即发，避免跨线程写串口
         rx._force_battery = True      # 按钮是"读电量"，强制这一轮问 BAT READ
         if isinstance(pct, (int, float)) and 0 <= pct <= 100:
-            return f"电量 {pct:.0f}%（{raw[:40]}）· 已重新查询"
-        return f"电量 --%（已发 BAT READ，回包: {raw[:40] or '等待中'}）"
+            return f"电量 {pct:.0f}%（{raw[:80]}）· 已重新查询"
+        return f"电量 --%（已发 BAT READ，{contract.battery_status_text(raw)}）"
     def show_devices(self):
         for i in (1, 2): self.devs.connect(i)
         return "在线: " + ",".join(str(d.device_id) for d in self.devs.online)

@@ -41,9 +41,9 @@ def parse_battery_reply(line: bytes) -> tuple[float, str]:
     """从 `BAT READ` 回包取电量百分比。
 
     权威回包格式（README_UART_COMMANDS.md:27）是 `IP5356M CHARGE <状态> ...`，
-    字段含 request/applied/vbus/chg，但文档未给出百分比字段名。因此这里
-    **只认明确带 `%` 的数值**（如 soc=76% / 76%）；mV 或裸数字一律返回 -1
-    并保留原文，绝不把 vbus 电压猜成百分比。原文同时显示，现场可核对真实字段。
+    但文档未给出百分比字段名。2026-11-30 现场更正：`read_result=8` **不是**
+    电量信息，不能当 8%。这里只认明确带 `%` 的数值（如 soc=76% / 76%）；
+    `read_result`、mV、裸数字一律返回 -1 并保留原文，绝不猜数值。
     """
     text = line.decode("ascii", "replace").strip()
     m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)

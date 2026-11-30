@@ -13,6 +13,7 @@ for directory in ev1_dirs():
 
 from receivers import (LinkError, SerialReceiver, request_eeg_udp_mode,
                        parse_battery_reply, parse_status_reply, POLL_COMMANDS)
+from contract import battery_status_text
 
 
 class FakeSerial:
@@ -111,7 +112,7 @@ class ModeCommandTest(unittest.TestCase):
 
 
 class BatteryStatusQueryTest(unittest.TestCase):
-    """按 README_UART_COMMANDS.md 回包格式解析：只认明确字段，不猜数值。"""
+    """按 README_UART_COMMANDS.md 回包格式解析；read_result 不是电量字段。"""
 
     def test_battery_percent_is_parsed(self):
         # 权威回包前缀是 IP5356M CHARGE；电量只在明确带 % 时取。
@@ -119,6 +120,13 @@ class BatteryStatusQueryTest(unittest.TestCase):
                          (87.0, "IP5356M CHARGE soc=87% vbus=0"))
         self.assertEqual(parse_battery_reply(b"IP5356M CHARGE pct=42.5%\r"),
                          (42.5, "IP5356M CHARGE pct=42.5%"))
+
+    def test_read_result_is_not_battery_percent(self):
+        # 2026-11-30 现场更正：read_result=8 不是 8% 电量，不能显示成百分比。
+        line = b"IP5356M CHARGE STANDBY read_result=8 int=0"
+        self.assertEqual(parse_battery_reply(line), (-1.0, line.decode()))
+        self.assertEqual(battery_status_text(line.decode()),
+                         "非电量字段 read_result=8")
 
     def test_unknown_battery_format_keeps_raw_and_reports_unknown(self):
         # 文档未给百分比字段名；vbus(mV)/裸数字/超范围不得当成百分比。

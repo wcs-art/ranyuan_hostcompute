@@ -1755,16 +1755,21 @@ class Monitor14(QtWidgets.QMainWindow):
             return None
         return self._loss_window_lost / (self._loss_window_lost + n)
 
-    def _refresh_status(self):
-        """状态栏：累计帧、窗口/累计丢包率、fNIRS 状态、电量。"""
-        r = self._lost / max(1, self._lost + self._recv)
+    def loss_text(self) -> str:
+        """丢包率文案唯一出处：波形区状态栏和主窗口链路行共用。"""
         rw = self._window_loss_rate()
         rw_s = "--" if rw is None else f"{rw:.1%}"
+        cumulative = self._lost / max(1, self._lost + self._recv)
+        return f"近{LOSS_WINDOW_FRAMES}帧丢包 {rw_s} | 累计丢包 {cumulative:.1%}"
+
+    def _refresh_status(self):
+        """状态栏：累计帧、窗口/累计丢包率、fNIRS 状态、电量。"""
+        loss_s = self.loss_text()
         bat = f"{self.battery_pct:.0f}%" if self.battery_pct >= 0 else "--%"
         # 解析不出时把固件回包原文带上：现场一眼分清"没回包"和"回了但格式不认识"。
         if self.battery_pct < 0:
             raw = str(getattr(self, "battery_raw", "") or "").strip()
-            bat += f" [回包: {raw[:32]}]" if raw else " (等待 BAT READ 应答)"
+            bat += f" [{contract.battery_status_text(raw, limit=80)}]"
         idle = 0.0 if self._t_rx is None else (time.time() - self._t_rx)
         if self._recv == 0:
             head = "等待数据"
@@ -1775,8 +1780,7 @@ class Monitor14(QtWidgets.QMainWindow):
             fps_s = f"{self.fs_measured:.1f}Hz" if self.fs_measured else "--Hz"
             # 文本链路没做过折算, 标 μV 就是假信息
             unit = "原始值" if getattr(self, "unit_unknown", False) else "μV"
-            head = (f"帧率 {fps_s} | 累计帧 {self._recv} | "
-                    f"近{LOSS_WINDOW_FRAMES}帧丢包 {rw_s} | 累计丢包 {r:.1%}"
+            head = (f"帧率 {fps_s} | 累计帧 {self._recv} | {loss_s}"
                     f" | 量程±{self.eeg_scale:.0f}{unit}")
         self.lbl.setText(f"{head} | fNIRS {self.fnirs_state()} | 电量 {bat}")
         self._refresh_quality()

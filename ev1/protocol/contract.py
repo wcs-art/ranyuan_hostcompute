@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -15,6 +16,23 @@ from typing import Any, Optional
 N_EEG = 4
 N_FNIRS = 10
 FNIRS_WLS = (760, 850)
+
+
+def battery_status_text(raw: str, limit: int = 120) -> str:
+    """把 `BAT READ` 回包转成现场可诊断文本。
+
+    能解析出百分比时由 `receivers.parse_battery_reply()` 直接显示电量，不调用这里。
+    这里只处理解析失败。2026-11-30 现场更正：`read_result=N` 是读取结果字段，
+    **不是电量信息**，不能显示成 N%。有该字段时明确提示“非电量字段”，
+    其余情况保留原始回包，避免界面只显示 `--%` 而没有诊断信息。
+    """
+    raw = str(raw or "").strip()
+    if not raw:
+        return "等待 BAT READ 应答"
+    m = re.search(r"\bread_result\s*=\s*(\d+)", raw, re.I)
+    if m:
+        return f"非电量字段 read_result={m.group(1)}"
+    return raw if len(raw) <= limit else raw[:limit] + "…"
 
 
 # --------------------------------------------------------------------------
