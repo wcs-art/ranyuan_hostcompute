@@ -126,3 +126,57 @@ def test_link_line_names_packets_and_frames(win):
     text = win.lbl_link.text()
     assert "链路包 1408 个" in text, text
     assert "解出帧 18750" in text, text
+
+
+def test_ui_reconnect_keeps_fw100_layout(win, monkeypatch):
+    """界面点「连接并采集」必须沿用 config 的 fw100，不能退回默认 v1(104B)。
+
+    现场证据：capture/field_main_test.bin 的 AA55 帧间距是 100 字节，
+    按 v1 的 104 字节切帧时 CRC 全错、解出帧为 0。
+    """
+    import source
+    import main_window
+
+    seen = {}
+
+    class _FakeSrc:
+        kind = "serial"
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    def fake_make_source(kind, **kw):
+        seen.update(kind=kind, **kw)
+        return _FakeSrc()
+
+    monkeypatch.setattr(source, "make_source", fake_make_source)
+
+    # 1) 没传 protocol 时，默认值必须来自 source.py 的唯一定义，而不是界面里复制的常量
+    main_window._ConnectionWorker("serial", "COM4", 921600, 5000, None).run()
+    assert seen["protocol"] == source.parse_argv([])["protocol"] == "fw100"
+
+    # 2) main() 把 config/run.json 的 protocol 传进窗口后，_connect() 必须原样转给 worker
+    seen.clear()
+
+    class _DummySignal:
+        def connect(self, _slot):
+            pass
+
+    class _RecorderWorker:
+        def __init__(self, kind, com, baud, port, target_ip, parent, protocol=None):
+            seen["protocol"] = protocol
+            self.ready = self.failed = self.finished = _DummySignal()
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(main_window, "_ConnectionWorker", _RecorderWorker)
+    win.protocol = "fw100"
+    win.cmb_src.setCurrentIndex(win.cmb_src.findData("serial"))
+    win.cmb_com.addItem("COM4")
+    win.cmb_com.setCurrentText("COM4")
+    win._connect()
+    assert seen["protocol"] == "fw100"

@@ -196,7 +196,8 @@ def main() -> None:
                 log("[WARN] 当前为合成数据(source=sim), 波形不是真机数据 —— 仅用于自检")
 
     from main_window import main as new_main
-    new_main(source=src, extra_cols=opts["extra_cols"], start_error=start_err)
+    new_main(source=src, extra_cols=opts["extra_cols"], start_error=start_err,
+             protocol=opts.get("protocol"))
 
 
 if __name__ == "__main__":

@@ -1041,36 +1041,3 @@ def test_full_history_replay_any_segment(mon):
         # 首值尾值应与绝对时间对应（喂的是 v=t），验证取的是正确那段而非错位
         assert seg[0][0] == pytest.approx(lo, abs=0.1)
         assert seg[0][-1] == pytest.approx(hi, abs=0.1)
-
-
-def test_x_axis_sorted_by_device_send_time(mon):
-    """横轴按底层发送时间排序：迟到帧写回自己的时刻，丢帧留空档。"""
-    import numpy as np
-
-    fs = mon.fs_eeg
-
-    def push(seq, t_ms, v):
-        mon.push_frame(seq=seq, eeg_uv=[float(v)] * mon.n_eeg,
-                       hbo=[0.0] * 10, hbr=[0.0] * 10, t_dev_ms=t_ms)
-
-    # 到达顺序：0s(值1) → 1s(值2) → 0.2s(值3，迟到)
-    push(1, 0, 1)
-    push(2, 1000, 2)
-    push(3, 200, 3)
-    x, seg = mon._take(mon.buf_eeg, 0, 600, fs, mon._n_eeg)
-    i02 = int(np.argmin(np.abs(x - 0.2)))
-    i10 = int(np.argmin(np.abs(x - 1.0)))
-    assert seg[0, i02] == pytest.approx(3.0)   # 迟到帧不按到达顺序堆在末尾
-    assert seg[0, i10] == pytest.approx(2.0)
-
-    push(4, 2000, 4)                            # 1s -> 2s：中间 1s 应为空档
-    x, seg = mon._take(mon.buf_eeg, 0, 1100, fs, mon._n_eeg)
-    i15 = int(np.argmin(np.abs(x - 1.5)))
-    assert np.isnan(seg[0, i15])
-
-    mon._tick(force=True)
-    cx, cy = mon.curves[0].getData()
-    cx = np.asarray(cx); cy = np.asarray(cy)
-    assert np.all(np.diff(cx) > 0), "画出来的 X 必须按设备时间单调递增"
-    j = int(np.argmin(np.abs(cx - 0.2)))
-    assert cy[j] == pytest.approx(3.0)

@@ -205,7 +205,7 @@ def test_s1_four_controls_all_respond(app, tmp_path):
     from main_window import ClassicMainWindow
 
     p = tmp_path / "s1.txt"
-    p.write_bytes(b"".join(b"10.0,-20.0,30.0,-40.0\r\n" for _ in range(4000)))
+    p.write_bytes(b"".join(b"10.0,-20.0,30.0,-40.0\r\n" for _ in range(40000)))
     w = ClassicMainWindow()
     try:
         src = TextFileSource(p)
@@ -214,23 +214,7 @@ def test_s1_four_controls_all_respond(app, tmp_path):
         for _ in range(20):
             w._tick_proxy()
 
-        # 1) 缩放：先下滚扩大，再上滚收回（0~10 时上滚按设计不动）
-        vb = w.mon.plots[0].getViewBox()
-
-        def wheel(dy):
-            ev = QtGui.QWheelEvent(
-                QtCore.QPointF(0, 0), QtCore.QPointF(0, 0),
-                QtCore.QPoint(0, 0), QtCore.QPoint(0, dy),
-                QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
-                QtCore.Qt.NoScrollPhase, False)
-            vb.wheelEvent(ev)
-
-        x0 = vb.viewRange()[0]
-        wheel(-120)
-        x1 = vb.viewRange()[0]
-        assert round(x1[1] - x1[0], 3) != round(x0[1] - x0[0], 3), "滚轮没有改变时间轴"
-
-        # 2) 暂停：点按钮后回放读取位置不再前进，恢复后继续
+        # 1) 暂停：点按钮后回放读取位置不再前进，恢复后继续
         w.btn_pause.click()
         assert w.mon.paused is True
         pos0 = src.stats()["read"]
@@ -243,20 +227,64 @@ def test_s1_four_controls_all_respond(app, tmp_path):
             w._tick_proxy()
         assert src.stats()["read"] > pos0
 
-        # 3) 通道开关：外部复选框关掉 EEG1 再打开
+        # 2) 通道开关：外部复选框关掉 EEG1 再打开
         w._chks[0].setChecked(False)
         assert w.mon.ch_enable[0] is False
         w._chks[0].setChecked(True)
         assert w.mon.ch_enable[0] is True
 
-        # 4) 幅度标尺：切到固定 ±200μV，纵轴必须变成该量程
+        # 3) 幅度标尺：切到固定 ±200μV，纵轴必须变成该量程
         w.mon.cmb_scale.setCurrentIndex(2)
         assert w.mon.eeg_scale == 200.0
         w._tick_proxy()
         ylo, yhi = w.mon.plots[0].getViewBox().viewRange()[1]
         assert abs(ylo + 200.0) < 1e-6 and abs(yhi - 200.0) < 1e-6
 
-        print(f"\n[S1响应] 缩放 {round(x0[1]-x0[0],2)}→{round(x1[1]-x1[0],2)}s | "
-              f"暂停 读取位置 {pos0}→停→继续 | 通道 EEG1 关→开 | 幅度标尺 ±200μV 生效")
+        # 4) 缩放放最后：[规格] 上滚每格都缩、下滚每格都放，不再卡在最小窗。
+        #     先攒够数据，避免 _clamp_to_data 把窗夹到"已有数据时长"干扰判断。
+        for _ in range(600):
+            w._tick_proxy()
+        vb = w.mon.plots[0].getViewBox()
+
+        def wheel(dy):
+            ev = QtGui.QWheelEvent(
+                QtCore.QPointF(0, 0), QtCore.QPointF(0, 0),
+                QtCore.QPoint(0, 0), QtCore.QPoint(0, dy),
+                QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
+                QtCore.Qt.NoScrollPhase, False)
+            vb.wheelEvent(ev)
+
+        x0 = vb.viewRange()[0]
+        span0 = x0[1] - x0[0]
+        wheel(-120)
+        x1 = vb.viewRange()[0]
+        span1 = x1[1] - x1[0]
+        assert abs(span1 - span0) > 1e-6, "滚轮没有改变窗宽"
+        # 上滚：从当前窗开始，连续 3 格每格都必须继续缩（含到达最小窗后）
+        up_spans = [span1]
+        for _ in range(3):
+            wheel(120)
+            xr = vb.viewRange()[0]
+            up_spans.append(xr[1] - xr[0])
+        assert all(b < a - 1e-6 for a, b in zip(up_spans, up_spans[1:])), \
+            f"上滚没有每格都缩: {up_spans}"
+
+        # 5) [规格] 放大后横轴继续跟随最新数据滚动，不再定格在原地。
+        #    滚轮只改窗宽、不关 _follow；再跑几帧右边界必须往前走。
+        assert w.mon._follow is True, "滚轮放大后 _follow 被关掉，横轴会定格"
+        zoom_span = vb.viewRange()[0][1] - vb.viewRange()[0][0]
+        right_before = vb.viewRange()[0][1]
+        for _ in range(80):
+            w._tick_proxy()
+        right_after = vb.viewRange()[0][1]
+        assert right_after > right_before + 1e-6, \
+            f"放大后横轴没有继续右移: {right_before}->{right_after}"
+        assert abs((vb.viewRange()[0][1] - vb.viewRange()[0][0]) - zoom_span) < 1e-3, \
+            "跟随时窗宽被改了"
+
+        print(f"\n[S1响应] 暂停 读取位置 {pos0}→停→继续 | 通道 EEG1 关→开 | "
+              f"幅度标尺 ±200μV 生效 | 缩放 下滚 {span0:.2f}→{span1:.2f}s / "
+              f"上滚 {up_spans[0]:.2f}→{up_spans[-1]:.2f}s 每格都缩 | "
+              f"放大后横轴继续滚 {right_before:.2f}→{right_after:.2f}s")
     finally:
         w.close()

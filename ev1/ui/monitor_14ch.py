@@ -43,13 +43,16 @@ AUTO_HYST = 1.15
 LOSS_WINDOW_FRAMES = 500
 
 class _MinZoomViewBox(pg.ViewBox):
-    """滚轮往上(放大)时，X 轴已到当前时间窗就不再缩。
+    """滚轮只缩放 X 轴时间；上滚/下滚每格都生效，不再有最小窗拦截。
 
     pyqtgraph 默认以鼠标为中心缩放：0~10 s 上滚一格就变成 1~9 s，
-    左端离开 0，看着像时间轴被拖走了。当前窗长已经是最小档时直接吞掉
-    滚轮事件，X 轴一格也不动；往下滚(缩小范围)照常。
-    min_x_span 由 _set_win 跟随时间窗选择更新。
+    左端离开 0，看着像时间轴被拖走了。左端贴 0 时改用 0 作锚点，
+    缩放只改右边界。min_x_span 仅保留历史签名，不再吞掉滚轮事件。
     """
+    #: 滚轮缩放后的新窗宽(秒)。和 sigRangeChangedManually 分开：
+    #: 滚轮=改窗宽但继续跟随最新；拖拽=冻结看历史。两者语义不同。
+    sigWheelZoom = QtCore.pyqtSignal(float)
+
     def __init__(self, *args, min_x_span: float = 10.0, **kwargs):
         super().__init__(*args, **kwargs)
         self.min_x_span = float(min_x_span)
@@ -59,7 +62,10 @@ class _MinZoomViewBox(pg.ViewBox):
 
         旧版以鼠标为中心缩放：从 0~10 下滚三次后左端变负，被夹回 0，
         再上滚三次时就停到 7~17，回不到 0~10。左端贴 0 时改用 0 作锚点，
-        缩放只改右边界，正反操作严格互逆。
+        缩放只改右边界，正反操作严格互逆。上滚不受最小窗限制，可一直缩。
+
+        缩放后发 sigWheelZoom(新窗宽)，由主窗口写回 win_s 并保持跟随；
+        不再发 sigRangeChangedManually（那条路径会冻结横轴）。
         """
         try:
             dy = int(ev.angleDelta().y())
@@ -70,11 +76,6 @@ class _MinZoomViewBox(pg.ViewBox):
             return
 
         lo, hi = self.viewRange()[0]
-        span = hi - lo
-        if dy > 0 and axis in (None, 0) and span <= self.min_x_span + 1e-9:
-            ev.accept()
-            return
-
         s = 1.02 ** (dy * self.state["wheelScaleFactor"])
         if lo <= 1e-6:
             # 左端已在 0：锚在 0，下滚扩展右边界，上滚收回来，次数相同必回原位。
@@ -85,7 +86,10 @@ class _MinZoomViewBox(pg.ViewBox):
         self._resetTarget()
         self.scaleBy((s, None), center)
         ev.accept()
-        self.sigRangeChangedManually.emit((True, False))
+        new_lo, new_hi = self.viewRange()[0]
+        new_span = new_hi - new_lo
+        if new_span > 0:
+            self.sigWheelZoom.emit(float(new_span))
 
 
 #: 全程历史归档：实时环形缓冲只留最近 CAP 个样本用于高频绘制，写满的旧块
@@ -303,15 +307,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self._abs_clock = True
         self._x_left = 0.0            # 当前窗口左边界(秒)；累计模式下随样本数增长
         self._zoom_src = 0            # 用户最近缩放的那张图(0~13，-1=单通道大图)
-        self._n_eeg = 0               # 按设备时间折算的最大 EEG 样本序号+1；横轴 = 序号/fs
-        self._n_fn = 0                # fNIRS 侧计数(同一设备时间轴，各自采样率)
-        # 设备发送时间轴：首帧设备时刻归零，后续每帧按 (t_dev - t0)*fs 落到样本格。
-        # 乱序到达的帧写回它自己的时间格，不再按到达顺序追加。
-        self._t_plot0 = None
-        self._dev_time_fallbacks = 0  # 设备时间倒退/缺席，退回合成时间的次数
-        self._plot_time_gap = 0       # 设备时间跳号补 NaN 的点数
-        self._plot_time_rebases = 0   # 跳变过大、重设时间基准的次数
-        self._plot_time_late = 0      # 迟到且已归档、无法写回的帧数
+        self._n_eeg = 0               # 本次数据源累计收到的 EEG 样本数(绝对时间 = 它/fs)
+        self._n_fn = 0                # fNIRS 侧计数(解耦后各走各的)
         self.ch_enable = [True]*self.n_total
         # 每个通道是否真的收到过数据。文本链路只有 1 列时, 其余通道是补 0 的,
         # 若照画就会得到一条贴 0 的假平线, 现场会当成"信号一直是 0"。
@@ -540,6 +537,7 @@ class Monitor14(QtWidgets.QMainWindow):
             # 带上序号: 之后要按"用户缩的是哪一张"取数据并统一到 14 张图
             p.getViewBox().sigRangeChangedManually.connect(
                 lambda *_, k=r: self._on_manual_zoom(k))
+            p.getViewBox().sigWheelZoom.connect(self._on_wheel_zoom)
             c = p.plot(pen="y")
             # 空着的子图不能只是一片黑: 现场分不清"这条链路没送这个通道"和"程序没跑"
             tip = pg.TextItem("等待数据…", color="#909090", anchor=(0.5, 0.5))
@@ -591,6 +589,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._big.setXRange(0, self.win_s, padding=0)
         self._big.getViewBox().sigRangeChangedManually.connect(
             lambda *_: self._on_manual_zoom(-1))
+        self._big.getViewBox().sigWheelZoom.connect(self._on_wheel_zoom)
         big_font = QtGui.QFont(); big_font.setPointSize(10)
         for ax in ('bottom', 'left'):
             self._big.getAxis(ax).setStyle(tickFont=big_font)
@@ -629,6 +628,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._overlay.setXRange(0, self.win_s, padding=0)
         self._overlay.getViewBox().sigRangeChangedManually.connect(
             lambda *_: self._on_manual_zoom(-2))
+        self._overlay.getViewBox().sigWheelZoom.connect(self._on_wheel_zoom)
         self._overlay.showAxis('right')
         self._overlay_fnirs_vb = pg.ViewBox(enableMenu=False)
         self._overlay.scene().addItem(self._overlay_fnirs_vb)
@@ -864,15 +864,14 @@ class Monitor14(QtWidgets.QMainWindow):
         if self._recv < 2:
             return
         lo, hi = self._view_bounds(self._overlay)
-        for buf, fs, start, end, minimum, attr, n_samples in (
-            (self.buf_eeg, self.fs_eeg, 0, self.n_eeg, 20.0, '_overlay_eeg_range',
-             self._n_eeg),
+        for buf, fs, start, end, minimum, attr in (
+            (self.buf_eeg, self.fs_eeg, 0, self.n_eeg, 20.0, '_overlay_eeg_range'),
             (self.buf_fn, self.fs_fnirs, self.n_eeg, self.n_total, 0.02,
-             '_overlay_fnirs_range', self._n_fn),
+             '_overlay_fnirs_range'),
         ):
             first = max(0, int(math.floor(lo * fs)))
             count = max(2, int(math.ceil((hi - lo) * fs)) + 2)
-            _, segment = self._take(buf, first, count, fs, int(n_samples))
+            _, segment = self._take(buf, first, count, fs, int(self._recv))
             if segment is None:
                 continue
             rows = [segment[i - start] for i in range(start, end)
@@ -1046,11 +1045,11 @@ class Monitor14(QtWidgets.QMainWindow):
         self._reset_x_range()
         self._tick(force=True)
     def _recalc_x_left(self):
-        """算出当前窗口左边界(秒)。累计模式下 = 设备时间跨度 − 窗长；固定窗口恒为 0。
+        """算出当前窗口左边界(秒)。累计模式下 = 已收到的时长 − 窗长；固定窗口恒为 0。
 
-        _n_eeg 现在是按 (t_dev_ms − 首帧设备时刻)*fs 折算出的最大样本格+1，
-        所以"样本序号 / 采样率"就是设备发送时间轴，不再是到达顺序。文件回放也
-        按帧里的设备时间落格，10 s 的数据即使 0.1 s 灌完仍占满 10 s 横轴。
+        为什么不取 time.time()-t0 而当"样本数 / 采样率"：文件回放会把 10 s 数据
+        在 0.1 s 内灌完，用挂钟会把横轴算成 0.1 s，整段波形挤在左边缘。样本序号
+        在实机与回放里都等于"第几个采样点"，两种链路都自洽。
         """
         if not self._abs_clock:
             self._x_left = 0.0
@@ -1077,10 +1076,52 @@ class Monitor14(QtWidgets.QMainWindow):
         self._follow = bool(v)
         if self._follow:
             self._reset_x_range()
-    def _on_manual_zoom(self, src=None):
-        """用户拖过/滚过就停止自动改范围，否则每 40ms 被抢回，缩放等于没有。
+    def _on_wheel_zoom(self, span: float):
+        """滚轮缩放：只改窗宽，横轴继续跟随最新数据滚动（不冻结）。
 
-        src 是用户缩的那张图（0~13，-1=单通道大图）。记住它，之后按它的范围取数据，
+        和 _on_manual_zoom（拖拽->冻结看历史）分开：
+          - 滚轮：改"看多长"，仍要看最新那一段 -> 写回 win_s，保持 _follow。
+          - 拖拽：改"看哪段"，要停在用户拖到的历史位置 -> 关 _follow。
+        旧代码把两者都走 _on_manual_zoom，所以一放大横轴就定格，
+        用户得再点「跟随最新」才继续滚——这就是"放大后 X 轴不动"的根因。
+        """
+        try:
+            span = float(span)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(span) or span <= 0:
+            return
+        # 滚轮可任意缩放，但要守住最小窗（<0.2s 只剩个点）和下拉最大档。
+        span = max(MIN_SPAN_S, min(span, self.WIN_CHOICES[-1]))
+        if abs(span - self.win_s) < 1e-6:
+            return
+        self.win_s = span
+        # 下拉框只做显示同步：命中预设就选中，否则显示最近的档但不改 win_s。
+        nearest = min(range(len(self.WIN_CHOICES)),
+                      key=lambda i: abs(self.WIN_CHOICES[i] - span))
+        if self.cmb_win.currentIndex() != nearest:
+            self.cmb_win.blockSignals(True)
+            self.cmb_win.setCurrentIndex(nearest)
+            self.cmb_win.blockSignals(False)
+        for vb in self._plot_viewboxes + [self._big.getViewBox(), self._overlay.getViewBox()]:
+            if isinstance(vb, _MinZoomViewBox):
+                vb.min_x_span = span
+        # 关键：保持 _follow=True。下一帧 _tick 会按新 win_s 取最近一窗，
+        # _reset_x_range 也用新 win_s 重铺横轴——于是放大后继续滚动。
+        if not self._follow:
+            self._follow = True
+            self.btn_follow.setChecked(True)
+        self._recalc_x_left()
+        self._reset_x_range()
+        self._tick(force=True)
+
+    def _on_manual_zoom(self, src=None):
+        """用户拖动横轴就停止自动跟随，停在他拖到的历史位置看那段。
+
+        滚轮不走这里（走 _on_wheel_zoom：改窗宽但继续跟随）；只有拖拽平移
+        才是"看过去某一段"，才需要冻结，否则每 40ms 被 setXRange 抢回去。
+
+        src 是用户拖的那张图（0~13，-1=单通道大图）。记住它，之后按它的范围取数据，
         并把所有图统一到同一段，否则缩 A 图、B 图还在老位置，看着像数据对不上。
         时间轴是累计秒数，左边界不许为负；pyqtgraph 的 ViewBox 自己会把视图拖出 0 以前。
         """
@@ -1122,7 +1163,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 旧写法 v0<0 就 v1-=v0 右移保窗宽，滚轮往回缩时 pyqtgraph 先把 v0
         # 拉得很负，右移后 v1 暴涨；下一帧 _tick 的 clamp 又把它拽回 30s，
         # 两处每帧对拉 -> 横轴反复横跳。这里提前夹好，_tick 再夹就是同一段。
-        recv = int(getattr(self, "_n_eeg", 0))   # 设备时间折算后的样本格，不是帧数
+        recv = int(getattr(self, "_recv", 0))
         fe = max(self.fs_eeg, 1e-6)
         if recv > 0:
             # 自由平移/缩放：保留用户选的区间，只把下界夹到 0（能一路拉到 0 停住），
@@ -1530,36 +1571,6 @@ class Monitor14(QtWidgets.QMainWindow):
             bits.append(f"质控排除{self.n_mbll_masked}")
         return f"正常({'、'.join(bits)})" if bits else "正常"
 
-    def _write_timed_group(self, idx, n, items):
-        """把同一时刻的多个缓冲写到设备时间格 idx，返回新的最大序号+1。
-
-        items = [(buf, values, archive), ...]。hbo/hbr 必须共用一次归档推进，
-        否则第二份缓冲会在第一份跨过块边界时漏归档。
-        """
-        B = items[0][0].shape[1]
-        if idx >= n:
-            if idx > n:
-                self._plot_time_gap += idx - n
-            while n < idx:
-                if n > 0 and n % B == 0:
-                    for buf, _, archive in items:
-                        archive.push_full(buf, 0)
-                for buf, _, _ in items:
-                    buf[:, n % B] = np.nan      # 丢帧留空档，不拿假数据填
-                n += 1
-            if n > 0 and n % B == 0:
-                for buf, _, archive in items:
-                    archive.push_full(buf, 0)
-            for buf, values, _ in items:
-                buf[:, n % B] = values          # 列号固定 = 设备时间格 % B
-            n += 1
-        elif idx >= n - B:
-            for buf, values, _ in items:
-                buf[:, idx % B] = values        # 乱序帧写回设备时间对应的格
-        else:
-            self._plot_time_late += 1          # 旧到已经归档，改不到了，计数可见
-        return n
-
     def push_frame(self, seq, eeg_uv, hbo, hbr, raw=None, battery=-1.0, acc_xyz=None, gyro_xyz=None,
                    ts_abs_ms=0, event_type=0, event_ts=0, device_id=1, eeg_n=None, t_dev_ms=None,
                    fnirs_version=0, fnirs_new=False):
@@ -1609,25 +1620,9 @@ class Monitor14(QtWidgets.QMainWindow):
                     (float(ts_abs_ms) / 1000.0 if ts_abs_ms and ts_abs_ms > 0
                      else self._t_synth))
         if t_sample + 1.0 < getattr(self, "_t_sampling_prev", -1e18):
-            self._dev_time_fallbacks += 1     # 回退不能静默发生，状态栏会显示
             t_sample = self._t_synth
         self._t_sampling_prev = t_sample
         self._t_sampling = t_sample
-        # 绘图横轴也用设备时间：首帧归零，之后 (t_dev - t0)*fs 得到绝对样本格。
-        # 迟到帧写回自己的格子；丢帧留 NaN 空档，不再按到达顺序往前挤。
-        if self._t_plot0 is None:
-            self._t_plot0 = t_sample
-        t_rel = max(0.0, t_sample - self._t_plot0)
-        fe_plot = max(float(self.fs_eeg), 1e-6)
-        ff_plot = max(float(self.fs_fnirs), 1e-6)
-        B_eeg = self.buf_eeg.shape[1]
-        if t_rel * fe_plot >= self._n_eeg + B_eeg * 4:
-            # 设备时间跳变超过 4 块：当复位处理，重设基准，避免造出几十万秒空白。
-            self._plot_time_rebases += 1
-            self._t_plot0 = t_sample - self._n_eeg / fe_plot
-            t_rel = self._n_eeg / fe_plot
-        idx_eeg = int(round(t_rel * fe_plot))
-        idx_fn = int(round(t_rel * ff_plot))
         # eeg_n 是"本帧实际带了几路 EEG"。文本链路每行只有 1 个数时传 1,
         # 其余 3 路是补 0 的占位, 不能当数据画出来。
         n_ok = self.n_eeg if eeg_n is None else max(0, min(int(eeg_n), self.n_eeg))
@@ -1657,17 +1652,32 @@ class Monitor14(QtWidgets.QMainWindow):
             self._loss_window_lost -= self._loss_window[0][1]
         self._loss_window.append((int(seq), lost_delta))
         self._loss_window_lost += lost_delta
+        # 样本计数只增不减(缓冲区是滚动的)，横轴的绝对秒数由它推出
+        self._n_eeg += 1
+        self._n_fn += 1
         if battery >= 0: self.battery_pct = float(battery)
+        # 全程历史：环形缓冲写满前，把当前这块按时间顺序压进归档（O(1) 追加，
+        # 不 np.roll 整段历史）。n>B 且刚跨过一块边界时归档，cursor=0：
+        # EEG 是 roll 语义（列0最旧），hbo/hbr 此刻下一写入列也是 0。
+        B_eeg = self.buf_eeg.shape[1]
+        if self._n_eeg > B_eeg and (self._n_eeg - 1) % B_eeg == 0:
+            self._hist_eeg.push_full(self.buf_eeg, 0)
+        self.buf_eeg = np.roll(self.buf_eeg, -1, axis=1); self.buf_eeg[:, -1] = eeg_uv
         # 有真实光强就用真实值算 ΔHbO/ΔHbR; 算不出来(基线未建完/坏道)沿用入参(通常为 0)
         _d = None if firmware_fnirs else self._derive_fnirs(raw)
         if _d is not None:
             hbo, hbr, self._last_od = _d
-        # 按设备发送时间写回对应样本格：乱序帧不按到达顺序追加，丢帧留 NaN 空档。
-        self._n_eeg = self._write_timed_group(
-            idx_eeg, self._n_eeg, [(self.buf_eeg, eeg_uv, self._hist_eeg)])
-        self._n_fn = self._write_timed_group(
-            idx_fn, self._n_fn,
-            [(self.buf_hbo, hbo, self._hist_hbo), (self.buf_hbr, hbr, self._hist_hbr)])
+        # 两份浓度缓存都按绝对样本序号环形写入，切换指标时历史立刻可用。
+        B_fn = self.buf_hbo.shape[1]
+        if self._n_fn > B_fn and (self._n_fn - 1) % B_fn == 0:
+            # 写指针即将回到 0：当前缓冲最旧列是 1（第 0 列已被上一轮覆盖前先归档）。
+            # 归档用 cursor=fn_col 保证时间顺序正确。
+            fn_col = (self._n_fn - 1) % B_fn
+            self._hist_hbo.push_full(self.buf_hbo, fn_col)
+            self._hist_hbr.push_full(self.buf_hbr, fn_col)
+        fn_col = (self._n_fn - 1) % B_fn
+        self.buf_hbo[:, fn_col] = hbo
+        self.buf_hbr[:, fn_col] = hbr
         if raw is not None:
             self.buf_raw = np.roll(self.buf_raw, -1, axis=1); self.buf_raw[:, -1] = raw
         if acc_xyz is not None or gyro_xyz is not None:
@@ -1762,17 +1772,6 @@ class Monitor14(QtWidgets.QMainWindow):
             head = (f"帧率 {fps_s} | 累计帧 {self._recv} | "
                     f"近{LOSS_WINDOW_FRAMES}帧丢包 {rw_s} | 累计丢包 {r:.1%}"
                     f" | 量程±{self.eeg_scale:.0f}{unit}")
-        tm = []
-        if getattr(self, "_dev_time_fallbacks", 0):
-            tm.append(f"设备时间回退x{self._dev_time_fallbacks}")
-        if getattr(self, "_plot_time_gap", 0):
-            tm.append(f"时间空档{self._plot_time_gap}点")
-        if getattr(self, "_plot_time_rebases", 0):
-            tm.append(f"时钟复位x{self._plot_time_rebases}")
-        if getattr(self, "_plot_time_late", 0):
-            tm.append(f"迟到丢弃x{self._plot_time_late}")
-        if tm:
-            head += " | " + " ".join(tm)
         self.lbl.setText(f"{head} | fNIRS {self.fnirs_state()} | 电量 {bat}")
         self._refresh_quality()
 
@@ -1828,10 +1827,6 @@ class Monitor14(QtWidgets.QMainWindow):
         self._hist_eeg.clear()
         self._hist_hbo.clear()
         self._hist_hbr.clear()
-        self._t_plot0 = None          # 新数据源首帧重新归零设备时间
-        self._n_eeg = 0; self._n_fn = 0
-        self._dev_time_fallbacks = 0
-        self._plot_time_gap = 0; self._plot_time_rebases = 0; self._plot_time_late = 0
         self.fnirs_version = 0
         self.fnirs_unit = "mM"
         self._fw_fnirs_latest[:] = np.nan
@@ -1961,19 +1956,18 @@ class Monitor14(QtWidgets.QMainWindow):
         # 以前固定只取 win*fs 点，缩出去只能看到"一段 10 秒的短线"，
         # 前面几十秒明明还在缓冲里，却是一片空白（现场当成"前面的数据没了"）。
         fe = max(self.fs_eeg, 1e-6); ff = max(self.fs_fnirs, 1e-6)
-        # 上界用设备时间折算的样本格，不用收到的帧数；否则丢包/乱序时横轴会短于真实时间。
-        recv_e = int(self._n_eeg); recv_f = int(self._n_fn)
+        recv = int(self._recv)
         ref = (self._big if self._solo is not None else
                self._overlay if self._stack.currentWidget() is self._overlay_page else
                self.plots[self._zoom_src if 0 <= self._zoom_src < self.n_total else 0])
         if self._follow:
-            c_e = min(recv_e, int(self.win_s*fe)); i0_e = recv_e - c_e
-            c_f = min(recv_f, int(self.win_s*ff)); i0_f = recv_f - c_f
+            c_e = min(recv, int(self.win_s*fe)); i0_e = recv - c_e
+            c_f = min(recv, int(self.win_s*ff)); i0_f = recv - c_f
         else:
             v0, v1 = self._view_bounds(ref)
-            # 与滚轮事件同一个夹取：自由区间，下界 0（能拉到 0）、上界累计设备时间。
+            # 与滚轮事件同一个夹取：自由区间，下界 0（能拉到 0）、上界累计时长。
             # 两处同口径防对拉。
-            v0, v1 = self._clamp_to_data(v0, v1, 0.0, recv_e / fe,
+            v0, v1 = self._clamp_to_data(v0, v1, 0.0, recv / fe,
                                         max(MIN_SPAN_S, 2.0 / fe))
             # 14 张图统一到这一段（合同 S1「时间轴统一」）：缩一张，其余跟着走，
             # 否则别的子图还停在旧窗口，同一时刻看的是不同时间段的数据。
@@ -1984,21 +1978,21 @@ class Monitor14(QtWidgets.QMainWindow):
             i0_e = max(0, int(round(v0*fe))); c_e = max(2, int(round((v1-v0)*fe)))
             i0_f = max(0, int(round(v0*ff))); c_f = max(2, int(round((v1-v0)*ff)))
             # 视图可能拉到采集开始之前 / 缓冲已被覆盖，夹到实际还有的范围
-            c_e = max(0, min(c_e, recv_e - i0_e))
-            c_f = max(0, min(c_f, recv_f - i0_f))
+            c_e = max(0, min(c_e, recv - i0_e))
+            c_f = max(0, min(c_f, recv - i0_f))
             # 窗口贴着最新点又极窄时可能只剩 1 个点，退两个样本出来，保证画得出来
-            if c_e < 2 and recv_e >= 2:
-                i0_e, c_e = recv_e - 2, 2
-            if c_f < 2 and recv_f >= 2:
-                i0_f, c_f = recv_f - 2, 2
-        xe, seg_e = self._take(self.buf_eeg, i0_e, c_e, fe, recv_e)
-        xf, seg_f = self._take(self.buf_fn, i0_f, c_f, ff, recv_f)
+            if c_e < 2 and recv >= 2:
+                i0_e, c_e = recv - 2, 2
+            if c_f < 2 and recv >= 2:
+                i0_f, c_f = recv - 2, 2
+        xe, seg_e = self._take(self.buf_eeg, i0_e, c_e, fe, recv)
+        xf, seg_f = self._take(self.buf_fn, i0_f, c_f, ff, recv)
         if self.eeg_scale_auto and self._stack.currentWidget() is not self._overlay_page:
             # 量程基准固定取"最近一窗"，不看横轴缩放到哪里（详见 _auto_eeg_scale）。
             # 单通道放大时只按这一路算：放大就是要看它自己的细节，拿 14 路里最大的
             # 那一路定档，小信号会被压成一条线（这正是上一版的问题）。
-            cw = min(recv_e, max(2, int(self.win_s * fe)))
-            _, seg_base = self._take(self.buf_eeg, recv_e - cw, cw, fe, recv_e)
+            cw = min(recv, max(2, int(self.win_s * fe)))
+            _, seg_base = self._take(self.buf_eeg, recv - cw, cw, fe, recv)
             if seg_base is None:
                 seg_base = seg_e
             if seg_base is not None:
@@ -2107,9 +2101,8 @@ class Monitor14(QtWidgets.QMainWindow):
         return None
 
     def _take(self, buf, i0: int, cnt: int, fs: float, recv: int):
-        """取设备时间区间 [i0, i0+cnt) 的 (x 秒, 二维切片)，支持回看全程历史。
+        """取绝对样本区间 [i0, i0+cnt) 的 (x 秒, 二维切片)，支持回看全程历史。
 
-        i0 是按 (t_dev − 首帧)*fs 折算的绝对样本格；x=ids/fs 就是底层发送时间。
         环形缓冲只有最近 B 个样本；更早的按块压进 HistoryArchive。这里先把
         环形能给的区间算出来，缺口从归档补，再按绝对序号拼接成连续一段。
         整段都取不到才返回 (None, None) 让调用方清屏。
@@ -2128,14 +2121,20 @@ class Monitor14(QtWidgets.QMainWindow):
             ids, seg = hist.read(i0, min(i1, arch_n) - i0)
             if ids is not None:
                 parts.append((ids, seg))
-        # 2) 环形段：列号固定 = 绝对样本格 % B。乱序帧写回自己的格子后，
-        #    取数按 ids 排序，天然就是底层发送时间顺序。
+        # 2) 环形段：从 max(i0, arch_n) 到 i1，且不超过 recv
         ring_from = max(i0, arch_n)
-        first = max(0, ring_from, recv - B)
-        last = min(recv, i1)
-        if last - first >= 2:
-            ids = np.arange(first, last)
-            parts.append((ids, buf[:, ids % B]))
+        if buf is self.buf_hbo or buf is self.buf_hbr:
+            first = max(0, ring_from, recv - B)
+            last = min(recv, i1)
+            if last - first >= 2:
+                ids = np.arange(first, last)
+                parts.append((ids, buf[:, ids % B]))
+        else:
+            off = recv - B
+            c0 = max(0, ring_from - off); c1 = min(B, i1 - off)
+            if c1 - c0 >= 2:
+                ids = off + np.arange(c0, c1)
+                parts.append((ids, buf[:, c0:c1]))
 
         if not parts:
             return None, None

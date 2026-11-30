@@ -9,10 +9,14 @@ class _ConnectionWorker(QtCore.QThread):
     ready = QtCore.pyqtSignal(object)
     failed = QtCore.pyqtSignal(str)
 
-    def __init__(self, kind, com, baud, port, target_ip, parent=None):
+    def __init__(self, kind, com, baud, port, target_ip, parent=None, protocol=None):
         super().__init__(parent)
         self.kind, self.com, self.baud = kind, com, baud
         self.port, self.target_ip = port, target_ip
+        # 帧布局必须和启动时 main.py 用 config/run.json 选的保持一致。
+        # 旧实现只给 udp 传 fw100，串口/tcp 传 None → 默认 v1(104B)，
+        # 而真机是 fw100(100B)，现场表现就是"有字节、解出帧 0、CRC 全错"。
+        self.protocol = protocol
 
     def run(self):
         src = None
@@ -20,10 +24,14 @@ class _ConnectionWorker(QtCore.QThread):
             if self.kind == "udp":
                 from receivers import request_eeg_udp_mode
                 request_eeg_udp_mode(self.com, self.baud)
-            from source import make_source
+            from source import make_source, parse_argv
+            protocol = self.protocol
+            if protocol is None and self.kind in ("serial", "udp", "tcp-client"):
+                # 没有外部传入时退回 parse_argv 的同一处默认定义，不在界面里复制常量。
+                protocol = parse_argv([])["protocol"]
             src = make_source(self.kind, com=self.com, baud=self.baud,
                               port=self.port, host="0.0.0.0", target_ip=self.target_ip,
-                              protocol="fw100" if self.kind == "udp" else None,
+                              protocol=protocol,
                               proto="serial" if self.kind == "serial" else "udp")
             src.start()
             self.result_source = src
@@ -39,11 +47,12 @@ class _ConnectionWorker(QtCore.QThread):
 
 
 class ClassicMainWindow(QtWidgets.QMainWindow):
-    def __init__(self):
+    def __init__(self, protocol=None):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
-        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-25 csv-contract-only]"
+        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-30 fw100-ui-fix]"
+        self.protocol = protocol        # 来自 config/run.json，经 main() 传入；界面重连时沿用
         self.setWindowTitle(self._base_title)
         self.resize(1600, 950)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
@@ -371,7 +380,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 return
         self._disconnect(silent=True)
         self.mon.extra_cols = False
-        self._connection_worker = _ConnectionWorker(kind, com, baud, port, target_ip, self)
+        self._connection_worker = _ConnectionWorker(
+            kind, com, baud, port, target_ip, self, protocol=self.protocol)
         self._connection_worker.ready.connect(self._connection_ready)
         self._connection_worker.failed.connect(self._connection_failed)
         self._connection_worker.finished.connect(self._connection_finished)
@@ -871,14 +881,16 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 MainWindow = ClassicMainWindow
 
 
-def main(source=None, extra_cols: bool = False, start_error=None):
+def main(source=None, extra_cols: bool = False, start_error=None, protocol=None):
     """source 为 None 时不产生任何数据；接上后按名字传参推给界面。
 
     start_error: 启动时链路打不开的原因。此时窗口照常打开、参数预填好，
                  让人在界面里改端口重试，而不是看到弹窗后程序消失。
+    protocol: config/run.json 选的帧布局，界面"连接并采集"必须沿用，
+              否则启动用 fw100、重连又变回 v1，现场 CRC 全错。
     """
     app = QtWidgets.QApplication(sys.argv)
-    w = ClassicMainWindow()
+    w = ClassicMainWindow(protocol=protocol)
     w.mon.extra_cols = bool(extra_cols)
     if source is not None:
         w._sync_ui_to_source(source)     # 先把参数填进下拉框, 失败时也能一键重试
