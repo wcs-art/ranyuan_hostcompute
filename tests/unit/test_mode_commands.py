@@ -11,7 +11,8 @@ from ev1_paths import ev1_dirs
 for directory in ev1_dirs():
     sys.path.insert(0, str(directory))
 
-from receivers import LinkError, SerialReceiver, request_eeg_udp_mode
+from receivers import (LinkError, SerialReceiver, request_eeg_udp_mode,
+                       parse_battery_reply, parse_status_reply, POLL_COMMANDS)
 
 
 class FakeSerial:
@@ -107,6 +108,97 @@ class ModeCommandTest(unittest.TestCase):
             with self.assertRaisesRegex(LinkError, "未实际生效"):
                 SerialReceiver(com="COM17", baud=921600)._open()
         self.assertTrue(port.closed)
+
+
+class BatteryStatusQueryTest(unittest.TestCase):
+    """按 README_UART_COMMANDS.md 回包格式解析：只认明确字段，不猜数值。"""
+
+    def test_battery_percent_is_parsed(self):
+        # 权威回包前缀是 IP5356M CHARGE；电量只在明确带 % 时取。
+        self.assertEqual(parse_battery_reply(b"IP5356M CHARGE soc=87% vbus=0"),
+                         (87.0, "IP5356M CHARGE soc=87% vbus=0"))
+        self.assertEqual(parse_battery_reply(b"IP5356M CHARGE pct=42.5%\r"),
+                         (42.5, "IP5356M CHARGE pct=42.5%"))
+
+    def test_unknown_battery_format_keeps_raw_and_reports_unknown(self):
+        # 文档未给百分比字段名；vbus(mV)/裸数字/超范围不得当成百分比。
+        for raw in (b"IP5356M CHARGE request=ON applied=1 vbus=3700 chg=0",
+                    b"IP5356M CHARGE battery=87", b"IP5356M CHARGE soc=150%"):
+            pct, text = parse_battery_reply(raw)
+            self.assertEqual(pct, -1.0, raw)
+            self.assertIn("IP5356M CHARGE", text)
+
+    def test_status_dropped_is_parsed(self):
+        # README:49/73 EEG STATUS 的 dropped 是链路累计丢样数。
+        line = b"EEG acquisition=1 output=UART uart=1 dropped=3 uart_sent=900"
+        self.assertEqual(parse_status_reply(line),
+                         (3, line.decode()))
+        self.assertEqual(parse_status_reply(b"EEG uart=1"), (None, "EEG uart=1"))
+
+    def test_split_ascii_reply_across_reads_is_assembled(self):
+        rx = SerialReceiver(com="COM17")
+        rx._consume_bytes(b"\xaa\x55\x00\x01IP5356M CHARGE soc=6")
+        self.assertEqual(rx.battery_pct, -1.0)          # 半行不猜
+        rx._consume_bytes(b"7%\r\n")
+        self.assertEqual(rx.battery_pct, 67.0)
+        self.assertEqual(rx.battery_raw, "IP5356M CHARGE soc=67%")
+
+    def test_status_line_updates_mcu_dropped(self):
+        rx = SerialReceiver(com="COM17")
+        rx._consume_bytes(b"EEG acquisition=1 output=UART dropped=12\r\n")
+        self.assertEqual(rx.mcu_dropped, 12)
+        self.assertEqual(rx.stats()["mcu_dropped"], 12)
+
+    def test_query_writes_bat_read_and_reports_write_failure(self):
+        port = FakeSerial()
+        rx = SerialReceiver(com="COM17")
+        rx._query_commands(port)
+        self.assertEqual(port.writes, [POLL_COMMANDS[0]])
+        self.assertEqual(rx.stats()["query_error"], "")
+
+        # 按权威命令表轮换 BAT READ / EEG STATUS
+        alt_port = FakeSerial()
+        alt_rx = SerialReceiver(com="COM17")
+        for _ in range(len(POLL_COMMANDS)):
+            alt_rx._query_commands(alt_port)
+        self.assertEqual(alt_port.writes, list(POLL_COMMANDS))
+        self.assertIn(b"BAT READ\r\n", alt_port.writes)
+        self.assertIn(b"EEG STATUS\r\n", alt_port.writes)
+        self.assertEqual(alt_rx.stats()["last_query"],
+                         POLL_COMMANDS[-1].decode().strip())
+
+        # UI 点"读电量"强制问 BAT READ
+        force_port = FakeSerial()
+        force_rx = SerialReceiver(com="COM17")
+        force_rx._query_commands(force_port, force_battery=True)
+        self.assertEqual(force_port.writes, [b"BAT READ\r\n"])
+
+        class BrokenPort:
+            def write(self, _):
+                raise OSError("port gone")
+
+            def flush(self):
+                pass
+
+        rx._query_commands(BrokenPort())
+        self.assertIn("发送失败", rx.stats()["query_error"])
+
+    def test_ascii_reply_glued_to_binary_tail_is_parsed(self):
+        """回包贴在 AA55 帧二进制尾后也能抓到；纯二进制残片不当回包。"""
+        rx = SerialReceiver(com="COM17")
+        rx._consume_bytes(b"\xaa\x55\x01\x02\x03IP5356M CHARGE soc=87%\r\n")
+        self.assertEqual(rx.battery_pct, 87.0)
+        self.assertEqual(rx.battery_raw, "IP5356M CHARGE soc=87%")
+
+        rx2 = SerialReceiver(com="COM17")
+        rx2._consume_bytes(b"\xaa\x55\x01\xff\x00EEG acquisition=1 dropped=5\r\n")
+        self.assertIn("EEG acquisition=", rx2.status_raw)
+        self.assertEqual(rx2.mcu_dropped, 5)
+
+        rx3 = SerialReceiver(com="COM17")
+        rx3._consume_bytes(b"\xaa\x55\x01\xff\x00\x0a\xff")
+        self.assertEqual(rx3.battery_raw, "")
+        self.assertEqual(rx3.battery_pct, -1.0)
 
 
 if __name__ == "__main__":

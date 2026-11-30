@@ -7,6 +7,7 @@ import struct
 import threading
 import time
 import ipaddress
+import re
 from collections import deque
 
 #: UDP 单包上限。原值 8192 会在模组攒包时截断(100帧/秒×90B≈9KB), 导致整包 CRC 全错。
@@ -22,6 +23,44 @@ UDP_RCVBUF = 1024 * 1024
 #: 接收队列上限(包数)。1000 包≈10 秒的数据, 界面卡顿时不至于无限堆积。
 #: 满了会丢最老的一包 —— 这个丢弃必须计数, 不能让 deque(maxlen) 静默吞掉。
 QUEUE_MAX = 1000
+
+#: 下位机状态查询间隔(秒)。命令复用同一个串口句柄，不能另开一个口(Windows 串口独占)。
+#: 权威命令表：README_UART_COMMANDS.md（下位机提供）。
+#:   BAT READ  -> 回包 `IP5356M CHARGE <状态> ...`（含 request/applied/vbus/chg）
+#:   EEG STATUS -> 回包 `EEG acquisition=... dropped=<n> ...`（dropped=链路丢样数）
+#: 注意 BAT READ 回包前缀是 `IP5356M CHARGE`，不是命令名 `BAT` —— 之前认错前缀
+#: 导致"命令发了但一直等待应答"。
+STATUS_QUERY_INTERVAL_S = 30.0
+POLL_COMMANDS = (b"BAT READ\r\n", b"EEG STATUS\r\n")
+BAT_REPLY_PREFIX = b"IP5356M CHARGE"
+#: EEG STATUS 命令的回包以 `EEG acquisition=` 开头（不是命令名 EEG STATUS）。
+EEG_REPLY_PREFIX = b"EEG acquisition="
+
+
+def parse_battery_reply(line: bytes) -> tuple[float, str]:
+    """从 `BAT READ` 回包取电量百分比。
+
+    权威回包格式（README_UART_COMMANDS.md:27）是 `IP5356M CHARGE <状态> ...`，
+    字段含 request/applied/vbus/chg，但文档未给出百分比字段名。因此这里
+    **只认明确带 `%` 的数值**（如 soc=76% / 76%）；mV 或裸数字一律返回 -1
+    并保留原文，绝不把 vbus 电压猜成百分比。原文同时显示，现场可核对真实字段。
+    """
+    text = line.decode("ascii", "replace").strip()
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
+    if not m:
+        return -1.0, text
+    v = float(m.group(1))
+    return (v, text) if 0.0 <= v <= 100.0 else (-1.0, text)
+
+
+def parse_status_reply(line: bytes) -> tuple[Optional[int], str]:
+    """从 `EEG STATUS` 回包取下位机丢样数。
+
+    README_UART_COMMANDS.md:49/73: `dropped=<n>` 是 EEG 链路累计丢弃的采样数。
+    """
+    text = line.decode("ascii", "replace").strip()
+    m = re.search(r"\bdropped\s*=\s*(\d+)", text, re.I)
+    return (int(m.group(1)), text) if m else (None, text)
 
 
 class LinkError(RuntimeError):
@@ -545,6 +584,18 @@ class SerialReceiver(_ByteReceiver):
         self._status_tail = b""
         #: 断线后自动重连的间隔(秒)
         self.retry_s = float(retry_s)
+        #: 下位机状态查询回包。固件字段格式未定义，解析失败也保留原文，
+        #: 现场在链路行就能看到固件到底回了什么，不用另开串口工具。
+        self.battery_pct = -1.0
+        self.battery_raw = ""
+        self.mcu_dropped = None
+        self.status_raw = ""
+        self.query_error = ""
+        self.last_query = ""         # 最近发出的查询命令，现场核对固件是否支持
+        self._force_battery = False  # UI 点"读电量"后下一轮强制问 BAT READ
+        self._ascii_tail = b""
+        self._last_query_t = 0.0
+        self._query_idx = 0          # 探测阶段轮换 POLL_COMMANDS，避免连发同一条
 
     def _open(self):
         """打开串口。失败抛 LinkError(中文原因); 重连路径自行吞掉并重试。"""
@@ -589,11 +640,73 @@ class SerialReceiver(_ByteReceiver):
         threading.Thread(target=self._supervise, args=(self._ser,),
                          daemon=True, name="serial-rx").start()
 
+    def _consume_bytes(self, d: bytes) -> None:
+        """从混有 AA55 帧的字节流里摘出 ASCII 状态回包。
+
+        协议允许帧间夹控制文本；只认可打印 ASCII 诊断行，跨 read() 的半行留在
+        tail 里等下一块。二进制采样值里也可能有 0x0A，所以整行必须是可打印
+        ASCII 才收，避免把 EEG 数据当回包。回包常贴在上一帧二进制尾后，故用
+        find() 在行内定位命令前缀，不死等行首。
+        """
+        buf = self._ascii_tail + d
+        lines = buf.split(b"\n")
+        self._ascii_tail = lines[-1][-256:]
+        for line in lines[:-1]:
+            line = line.strip(b"\r")
+            # 回包常紧贴在上一帧的二进制尾巴后，不能在行首死等命令前缀，
+            # 也不能因行首有二进制残片就整行丢掉。按命令前缀切出片段，
+            # 只校验片段本身是可打印 ASCII —— 避免把 EEG 数据当回包。
+            for prefix in (BAT_REPLY_PREFIX, EEG_REPLY_PREFIX):
+                i = line.find(prefix)
+                if i < 0:
+                    continue
+                chunk = line[i:]
+                if any(c < 0x20 or c > 0x7E for c in chunk):
+                    continue
+                text = chunk.decode("ascii", "replace").strip()
+                if prefix == BAT_REPLY_PREFIX:
+                    # BAT READ 回包：取明确带 % 的电量；无 % 时保留原文给现场核对。
+                    pct, _ = parse_battery_reply(chunk)
+                    self.battery_raw = text
+                    self.battery_pct = pct
+                else:  # EEG STATUS 回包：dropped=链路丢样数
+                    dropped, _ = parse_status_reply(chunk)
+                    self.status_raw = text
+                    if dropped is not None:
+                        self.mcu_dropped = dropped
+
+    def _query_commands(self, ser, force_battery: bool = False) -> None:
+        """在同一句柄上轮换发 BAT READ / EEG STATUS；回包由 _consume_bytes 解析。
+
+        命令名与回包格式取自下位机 README_UART_COMMANDS.md。两条错开发，避免
+        连问把固件问忙。写失败必须可见：静默吞掉的话，界面永远"等待应答"却
+        查不到原因。
+        """
+        if force_battery:
+            cmd = b"BAT READ\r\n"
+        else:
+            cmd = POLL_COMMANDS[self._query_idx % len(POLL_COMMANDS)]
+            self._query_idx += 1
+        try:
+            ser.write(cmd)
+            ser.flush()
+            self.query_error = ""
+            self.last_query = cmd.decode("ascii", "replace").strip()
+        except Exception as e:  # noqa: BLE001 - 串口异常类型不固定
+            self.query_error = f"{cmd.decode().strip()} 发送失败: {e}"
+
     def _read_loop(self, ser) -> None:
         while self.running:
             n = ser.in_waiting or 1
             d = ser.read(min(n, self.bufsize))
             if d:
+                self._consume_bytes(d)
+                now = time.monotonic()
+                if now - self._last_query_t >= STATUS_QUERY_INTERVAL_S:
+                    self._last_query_t = now
+                    force = self._force_battery
+                    self._force_battery = False
+                    self._query_commands(ser, force_battery=force)
                 status = self._status_tail + d
                 if b"CHARGE LOCK: EEG TX disabled" in status:
                     self.error = "固件已触发充电禁传并停发 EEG；断开后重新连接以关闭充电并恢复采集"
@@ -638,6 +751,18 @@ class SerialReceiver(_ByteReceiver):
                 self._ser = ser
                 self.error = None
                 break
+
+    def stats(self) -> dict:
+        d = super().stats()
+        d.update({
+            "battery_pct": self.battery_pct,
+            "battery_raw": self.battery_raw,
+            "mcu_dropped": self.mcu_dropped,
+            "status_raw": self.status_raw,
+            "query_error": self.query_error,
+            "last_query": self.last_query,
+        })
+        return d
 
     def stop(self) -> None:
         super().stop()

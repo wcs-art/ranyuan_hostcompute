@@ -553,6 +553,31 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
                 f"解出帧 {frames} | {fps:.1f} Hz")
+        # S3 电量与下位机丢包。固件回包字段格式没有文档(清单 Q3 仍待确认)，
+        # 解析不出时把原文打在链路行，现场不用另开串口工具就能确认格式。
+        bat = st.get("battery_pct", -1.0)
+        raw = str(st.get("battery_raw") or "").strip()
+        if isinstance(bat, (int, float)) and 0 <= bat <= 100:
+            base += f" | 电量 {bat:.0f}%"
+        else:
+            base += " | 电量 --%" + (f" [回包: {raw[:40]}]" if raw else "")
+        # 波形区状态栏同步同一份数据(含回包原文), 现场不必切到链路行也能诊断。
+        if getattr(self.mon, "battery_pct", -1) != bat or \
+                getattr(self.mon, "battery_raw", "") != raw:
+            self.mon.set_battery(bat, raw)
+        dropped = st.get("mcu_dropped")
+        if dropped is not None:
+            base += f" | 下位机丢包 {dropped}"
+        # 探测阶段把最近发出的查询命令也显示：现场能看到固件对哪条有反应。
+        last_q = str(st.get("last_query") or "").strip()
+        if last_q:
+            base += f" | 已问: {last_q}"
+        sraw = str(st.get("status_raw") or "").strip()
+        if sraw:
+            base += f" [状态回包: {sraw[:40]}]"
+        qerr = st.get("query_error")
+        if qerr:
+            base += f" | ⚠{qerr}"
         # 丢包归因分两层: 本机队列溢出(可见、可修: 关导出/减 UI 卡顿) 与
         # seq 缺口(网络或下位机丢, 见波形区丢包率)。内核缓冲不足时应用层看不到丢包,
         # 所以把实际生效的 rcvbuf 也打出来, 现场能核对是否真的设上了。
@@ -798,8 +823,20 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         from panels import FnirsMapPanel
         w = FnirsMapPanel(); w.show(); self._wins.append(w); return "映射图已打开"
     def read_battery(self):
-        if self.mon.battery_pct >= 0: return f"电量 {self.mon.battery_pct:.0f}%"
-        return "电量 --%(等固件字段下发)"
+        """请求一次 BAT READ。写串口只在接收线程做，UI 这里只改查询时间戳。"""
+        rx = getattr(self.source, "_rx", None)
+        if rx is None or not hasattr(rx, "_query_commands"):
+            pct = getattr(self.mon, "battery_pct", -1.0)
+            return (f"电量 {pct:.0f}%（离线源，未查下位机）" if pct >= 0
+                    else "电量 --%（离线源，未查下位机）")
+        st = rx.stats()
+        pct = st.get("battery_pct", -1.0)
+        raw = str(st.get("battery_raw") or "")
+        rx._last_query_t = 0.0        # 接收线程下一轮立即发，避免跨线程写串口
+        rx._force_battery = True      # 按钮是"读电量"，强制这一轮问 BAT READ
+        if isinstance(pct, (int, float)) and 0 <= pct <= 100:
+            return f"电量 {pct:.0f}%（{raw[:40]}）· 已重新查询"
+        return f"电量 --%（已发 BAT READ，回包: {raw[:40] or '等待中'}）"
     def show_devices(self):
         for i in (1, 2): self.devs.connect(i)
         return "在线: " + ",".join(str(d.device_id) for d in self.devs.online)

@@ -698,6 +698,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._hist_hbo = HistoryArchive(self.buf_hbo.shape[1])
         self._hist_hbr = HistoryArchive(self.buf_hbr.shape[1])
         self.battery_pct = -1.0
+        self.battery_raw = ""            # 固件回包原文(格式未确认, 用于现场诊断)
         self.eeg_quality = ["--"]*self.n_eeg; self.fnirs_quality = ["--"]*10
         self._fnirs_levels = []          # S3: 每通道(最小,中位,最大)光强，暗噪声基线显示用
         self._quality_error = ""         # 计算失败必须可见，不许静默 pass
@@ -1269,9 +1270,10 @@ class Monitor14(QtWidgets.QMainWindow):
     def _open_verify(self):
         from verify_center import VerifyCenter
         dlg = VerifyCenter(self); dlg.exec_()
-    def set_battery(self, pct: float):
-        """H6: 上位机读取电量百分比(固件经扩展字段下发后接入)."""
+    def set_battery(self, pct: float, raw: str = ""):
+        """H6: 电量百分比 + 固件回包原文(格式未确认, 原文用于现场诊断)."""
         self.battery_pct = float(pct)
+        self.battery_raw = str(raw or "")
     def _toggle_record(self, on: bool):
         import datetime
         from pathlib import Path
@@ -1759,6 +1761,10 @@ class Monitor14(QtWidgets.QMainWindow):
         rw = self._window_loss_rate()
         rw_s = "--" if rw is None else f"{rw:.1%}"
         bat = f"{self.battery_pct:.0f}%" if self.battery_pct >= 0 else "--%"
+        # 解析不出时把固件回包原文带上：现场一眼分清"没回包"和"回了但格式不认识"。
+        if self.battery_pct < 0:
+            raw = str(getattr(self, "battery_raw", "") or "").strip()
+            bat += f" [回包: {raw[:32]}]" if raw else " (等待 BAT READ 应答)"
         idle = 0.0 if self._t_rx is None else (time.time() - self._t_rx)
         if self._recv == 0:
             head = "等待数据"
