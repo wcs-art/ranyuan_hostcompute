@@ -105,6 +105,14 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         g2 = QtWidgets.QGroupBox("回放 (S6)"); f2 = QtWidgets.QVBoxLayout(g2)
         self.btn_replay = QtWidgets.QPushButton("打开回放…")
         self.btn_replay.clicked.connect(self.open_replay); f2.addWidget(self.btn_replay)
+        # 直接把 .txt 文本数据挂到主窗口波形区，用来测缩放/暂停/通道开关。
+        # 与上面的 CSV 回放不同：这个是离线文件源，全程不碰串口。
+        self.btn_text_replay = QtWidgets.QPushButton("导入文本回放(.txt)…")
+        self.btn_text_replay.setToolTip(
+            "选择文本数据文件，在主窗口波形区离线回放；不占串口、不连接真机。\n"
+            "若当前真机链路正在采集，会先询问再断开。")
+        self.btn_text_replay.clicked.connect(self.open_text_replay)
+        f2.addWidget(self.btn_text_replay)
         self.btn_old = QtWidgets.QPushButton("旧离线分析工具")
         self.btn_old.clicked.connect(self.open_old); f2.addWidget(self.btn_old)
         vl.addWidget(g2)
@@ -305,6 +313,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._say(f"串口列表: {', '.join(ports) if ports else '未发现（可手输口名）'}")
 
     def _toggle_link(self):
+        if getattr(self.source, "kind", "") == "text-file":
+            # 离线文本回放没有 cmb_src 对应项；点「断开」就断开。
+            # 这条分支只在 text-file 源存在时命中，真机链路行为完全不变。
+            self._disconnect()
+            return
         if self.source is None:
             self._connect()
         else:
@@ -726,6 +739,38 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
         return f"{len(w.plots)}图(外部开关联动)"
+    def open_text_replay(self):
+        """导入文本数据文件到主窗口波形区（离线，永不碰串口）。
+
+        与 open_replay 的区别：那个只把 CSV 送进独立分析窗；这个直接替换
+        当前数据源，于是主窗口的缩放/暂停/通道开关都能拿来测。真机链路若
+        正在采集，先弹确认，避免误点把现场链路掐掉。
+        """
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "选择文本回放文件", ".", "文本文件 (*.txt *.log *.dat);;所有文件 (*.*)")
+        if not path:
+            return "未选择文件"
+        if self.source is not None and getattr(self.source, "kind", "") != "text-file":
+            ans = QtWidgets.QMessageBox.question(
+                self, "切换到离线回放",
+                "导入文本回放会先断开当前链路（含真机串口/UDP）。确定继续？",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No)
+            if ans != QtWidgets.QMessageBox.Yes:
+                return "已取消"
+        try:
+            from source import make_source
+            src = make_source("text-file", path=path)
+            src.start()
+        except (SystemExit, Exception) as e:  # noqa: BLE001 - 文件错误要给界面一句话
+            self._say(f"[FAIL] 文本回放打开失败: {e}", False)
+            return str(e)
+        self._disconnect(silent=True)
+        self.mon.extra_cols = False
+        self._install_source(src)
+        self._say(f"[OK] 已导入离线文本回放（不占串口）: {path}")
+        return path
+
     def open_replay(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "选择已存CSV", ".", "*.csv")
         if not path: return "未选择文件"

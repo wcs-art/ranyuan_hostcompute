@@ -161,3 +161,102 @@ def test_tick_consumes_receiver(app, tmp_path):
         assert seg[:, -1][0] == pytest.approx(-11766.48)
     finally:
         w.close()
+
+
+def test_main_window_import_button_is_offline_and_disconnects_safely():
+    """[规格] 按钮导入的文本回放只换数据源，断开时不会误连真机。"""
+    QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
+    pytest.importorskip("pyqtgraph")
+    import numpy as np
+    from main_window import ClassicMainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    p = Path(__file__).resolve().parents[2] / "output" / "sim_curve_60s.txt"
+    if not p.exists():
+        pytest.skip("模拟回放文件未生成")
+    w = ClassicMainWindow()
+    try:
+        assert w.btn_text_replay is not None
+        src = TextFileSource(p)
+        src.start()
+        w._install_source(src)
+        for _ in range(20):
+            w._tick_proxy()
+        assert src.stats()["frames"] > 0
+        assert np.isfinite(w.mon.buf_eeg).any()
+        assert "文本原始值" in w.windowTitle()
+
+        def bad_connect():
+            raise AssertionError("断开回放时误连了真机")
+
+        w._connect = bad_connect
+        w._toggle_link()
+        assert w.source is None
+    finally:
+        w.close()
+
+
+def test_s1_four_controls_all_respond(app, tmp_path):
+    """[规格] 缩放/暂停/通道开关/幅度标尺：逐个操作都要有可见响应。"""
+    QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
+    QtCore = pytest.importorskip("PyQt5.QtCore")
+    QtGui = pytest.importorskip("PyQt5.QtGui")
+    pytest.importorskip("pyqtgraph")
+    from main_window import ClassicMainWindow
+
+    p = tmp_path / "s1.txt"
+    p.write_bytes(b"".join(b"10.0,-20.0,30.0,-40.0\r\n" for _ in range(4000)))
+    w = ClassicMainWindow()
+    try:
+        src = TextFileSource(p)
+        src.start()
+        w._install_source(src)
+        for _ in range(20):
+            w._tick_proxy()
+
+        # 1) 缩放：先下滚扩大，再上滚收回（0~10 时上滚按设计不动）
+        vb = w.mon.plots[0].getViewBox()
+
+        def wheel(dy):
+            ev = QtGui.QWheelEvent(
+                QtCore.QPointF(0, 0), QtCore.QPointF(0, 0),
+                QtCore.QPoint(0, 0), QtCore.QPoint(0, dy),
+                QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
+                QtCore.Qt.NoScrollPhase, False)
+            vb.wheelEvent(ev)
+
+        x0 = vb.viewRange()[0]
+        wheel(-120)
+        x1 = vb.viewRange()[0]
+        assert round(x1[1] - x1[0], 3) != round(x0[1] - x0[0], 3), "滚轮没有改变时间轴"
+
+        # 2) 暂停：点按钮后回放读取位置不再前进，恢复后继续
+        w.btn_pause.click()
+        assert w.mon.paused is True
+        pos0 = src.stats()["read"]
+        for _ in range(10):
+            w._tick_proxy()
+        assert src.stats()["read"] == pos0
+        w.btn_pause.click()
+        assert w.mon.paused is False
+        for _ in range(10):
+            w._tick_proxy()
+        assert src.stats()["read"] > pos0
+
+        # 3) 通道开关：外部复选框关掉 EEG1 再打开
+        w._chks[0].setChecked(False)
+        assert w.mon.ch_enable[0] is False
+        w._chks[0].setChecked(True)
+        assert w.mon.ch_enable[0] is True
+
+        # 4) 幅度标尺：切到固定 ±200μV，纵轴必须变成该量程
+        w.mon.cmb_scale.setCurrentIndex(2)
+        assert w.mon.eeg_scale == 200.0
+        w._tick_proxy()
+        ylo, yhi = w.mon.plots[0].getViewBox().viewRange()[1]
+        assert abs(ylo + 200.0) < 1e-6 and abs(yhi - 200.0) < 1e-6
+
+        print(f"\n[S1响应] 缩放 {round(x0[1]-x0[0],2)}→{round(x1[1]-x1[0],2)}s | "
+              f"暂停 读取位置 {pos0}→停→继续 | 通道 EEG1 关→开 | 幅度标尺 ±200μV 生效")
+    finally:
+        w.close()

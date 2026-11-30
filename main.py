@@ -151,6 +151,11 @@ def main() -> None:
     # 未指定控制串口时交给界面选实际设备，不再尝试旧机器上的固定 COM 编号。
     needs_com = (opts["source"] == "real" and opts["proto"] in ("serial", "uart", "com", "udp")) or \
                 opts["source"] in ("serial", "uart", "com", "text", "serial-text", "firewater")
+    # --replay 是离线文件回放，压根不开串口：不能因为没有 COM 号就跳过数据源创建，
+    # 否则界面拿不到回放帧，只剩"等待数据…"。text/dry/text-file 三种回放都走这条。
+    replay_file = str(opts.get("replay") or "").strip()
+    if replay_file and opts["source"] in ("text", "serial-text", "firewater", "text-file", "dry"):
+        needs_com = False
     no_control_port = needs_com and not str(opts.get("com") or "").strip()
     if no_control_port:
         log("未预设控制串口：请在界面刷新端口、选择实际 COM 口后点击连接并采集")
