@@ -35,6 +35,32 @@ def battery_status_text(raw: str, limit: int = 120) -> str:
     return raw if len(raw) <= limit else raw[:limit] + "…"
 
 
+def battery_conflict_text(raw: str, pct: float) -> str:
+    """低电量时的自洽性判读；电量正常返回空串。
+
+    2026-12-01 E3 实测（COM4，5 次采样）：`IP5356M CHARGE DISABLED vbus=5018mV
+    iin=152mA vbat=3800~3804mV ibat=188mA soc=1% chg=0`。也就是说这块电量计
+    把 **3.80V 就报成 1%**（此前 4.17V 报 94%）。所以：
+    - 4.0V 以上还报 0~5% 才是真矛盾（电池未接入/电量计未初始化/字段填错）。
+    - 3.7~3.9V 报 0~5% 是这台设备当前的真实映射，不算矛盾，只提示偏保守。
+    - 3.7V 以下报 0~5% 与电压自洽，电池确实接近耗尽。
+    判定阈值全部来自上面这条实测，不靠猜。
+    """
+    if pct > 5:
+        return ""
+    m = re.search(r"\bvbat\s*=\s*(\d+)\s*mV", str(raw or ""), re.I)
+    if not m:
+        return f"soc={pct:g}% 但回包里没有 vbat 字段，无法交叉校验"
+    mv = int(m.group(1))
+    if mv >= 4000:
+        return (f"矛盾: vbat={mv}mV 对应 soc={pct:g}%（4.17V 实测为 94%），"
+                f"疑似电池未接入或电量计未初始化")
+    if mv >= 3700:
+        return (f"低压: vbat={mv}mV / soc={pct:g}%（E3 实测 3804mV≈1%，"
+                f"该电量计偏保守，不能按百分比估续航）")
+    return f"vbat={mv}mV 与 soc={pct:g}% 自洽（电池接近耗尽）"
+
+
 # --------------------------------------------------------------------------
 # 唯一的帧形状
 # --------------------------------------------------------------------------
@@ -168,8 +194,10 @@ def frame_to_ui_dict(fr: Frame) -> dict:
         "eeg_uv": [float(v) for v in fr.eeg_uv],
         # 这一帧真实带了几路 EEG。界面只画这几路，其余不画（不留假平线）。
         "eeg_n": len(fr.eeg_uv),
-        "hbo": list(fr.hbo) if fr.hbo is not None else [0.0] * N_FNIRS,
-        "hbr": list(fr.hbr) if fr.hbr is not None else [0.0] * N_FNIRS,
+        # 浓度值：这一帧没算出来就交 NaN（界面不画、CSV 留空）。
+        # 以前填 0.0，波形上是一条贴 0 的平线，看着像"ΔHbO=0"，其实是没数据。
+        "hbo": list(fr.hbo) if fr.hbo is not None else [float("nan")] * N_FNIRS,
+        "hbr": list(fr.hbr) if fr.hbr is not None else [float("nan")] * N_FNIRS,
         "raw": raw,
         "fnirs_version": fr.fnirs_version,
         "fnirs_new": fr.fnirs_new,

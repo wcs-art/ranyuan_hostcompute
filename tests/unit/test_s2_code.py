@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
 
@@ -224,6 +225,45 @@ def test_s2_5c_probe_coordinates_delivered(tmp_path):
 
     probe = config_loader.probe_from_config()
     assert probe is not None, "S4 布局坐标表未冻结；SNIRF 不能算全部完成"
+
+
+def test_probe_config_accepts_filled_coordinates(tmp_path, monkeypatch):
+    """甲方填完 probe_coordinates.json 后，SNIRF 应拿到 1 光源 + 10 探测器。"""
+    import config_loader
+
+    probe_file = tmp_path / "probe_coordinates.json"
+    probe_file.write_text(json.dumps({
+        "schema_version": 1,
+        "probe": {
+            "confirmed": True,
+            "sourcePos3D": [[0.0, 0.0, 30.0]],
+            "detectorPos3D": [[i * 10.0, 0.0, 0.0] for i in range(10)],
+        },
+    }, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(config_loader, "PROBE_FILE", probe_file)
+
+    probe = config_loader.probe_from_config()
+    assert probe["source"] == [[0.0, 0.0, 30.0]]
+    assert len(probe["detector"]) == 10
+
+
+def test_probe_config_rejects_placeholder(tmp_path, monkeypatch):
+    """confirmed=true 但坐标还是 null 时必须显式报错，不能静默导出假布局。"""
+    import config_loader
+
+    probe_file = tmp_path / "probe_coordinates.json"
+    probe_file.write_text(json.dumps({
+        "schema_version": 1,
+        "probe": {
+            "confirmed": True,
+            "sourcePos3D": [[None, None, None]],
+            "detectorPos3D": [[None, None, None] for _ in range(10)],
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(config_loader, "PROBE_FILE", probe_file)
+
+    with pytest.raises(ValueError, match="null"):
+        config_loader.probe_from_config()
 
 
 # ---------------------------------------------------------------- ⑥ 多设备 XDF

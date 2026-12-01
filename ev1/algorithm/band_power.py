@@ -200,9 +200,14 @@ class StateMetrics:
         self.calibrated = False
 
     def push(self, eeg_ch1: float, hbo: float, hbr: float, ppg: float) -> None:
-        self.eeg_buf.append(eeg_ch1)
-        self.hbo_buf.append(hbo)
-        self.ppg_buf.append(ppg)
+        # 只收真实存在的样本：NaN 表示"这一路没有数据"，塞进去会让算法在
+        # 假值上算出看似正常的指标（旧实现给 ppg 补 1000.0，心率就是这么来的）。
+        if np.isfinite(eeg_ch1):
+            self.eeg_buf.append(float(eeg_ch1))
+        if np.isfinite(hbo):
+            self.hbo_buf.append(float(hbo))
+        if np.isfinite(ppg):
+            self.ppg_buf.append(float(ppg))
         n_e = int(self.fs_eeg * self.win)
         self.eeg_buf = self.eeg_buf[-n_e:]
         n_f = int(self.fs_fnirs * self.win)
@@ -216,7 +221,13 @@ class StateMetrics:
         return float(100 / (1 + np.exp(-z)))
 
     def compute(self) -> dict:
-        out = {"brain_active": 50.0, "brain_relax": 50.0, "focus": 50.0, "hr_bpm": 0.0}
+        """返回 4 个指标；**算不出来的给 None，不给 50.0 这样的占位值**。
+
+        旧实现用 50/50/50/0 兜底，界面和 CSV 都会把它当成真实读数 ——
+        数据不够时看起来"一切正常"，是伪数据而不是缺数据。
+        """
+        out: dict = {"brain_active": None, "brain_relax": None,
+                     "focus": None, "hr_bpm": None}
         if len(self.eeg_buf) >= int(self.fs_eeg * 2):
             a = compute_band_powers(np.asarray(self.eeg_buf), self.fs_eeg).result
             relax_raw = a.relative.get("alpha", 0) * 100

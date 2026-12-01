@@ -1,7 +1,9 @@
 """按当前 ESP8285 报文格式模拟握手、拼包和界面数据入口。"""
 import os
+import random
 import struct
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,7 +73,7 @@ class UdpEegSourceTest(unittest.TestCase):
 
     def test_handshake_batch_decode_and_crc(self):
         src = make_source("udp", target_ip="127.0.0.1", port=5000,
-                          protocol="fw100")
+                          protocol="fw100", udp_replay=False)
         try:
             feed_firmware_datagrams(src)
             frames = src.poll_frames()
@@ -94,6 +96,87 @@ class UdpEegSourceTest(unittest.TestCase):
             src.stop()
             self.assertIn((b"STOP", ("127.0.0.1", 5000)), sk.sent)
 
+    def test_nack_replay_restores_gap_in_order(self):
+        """固件穿插重传时，缺口应先发 NACK，补帧按 seq 插回且不算重复。"""
+        src = make_source("udp", target_ip="127.0.0.1", port=5000,
+                          protocol="fw100")
+        try:
+            # 这条用例只验"按序插回/去重"本身，把抖动缓冲压到 1 帧，
+            # 恒定延迟的行为由 test_jitter_buffer_keeps_steady_cadence 单独覆盖。
+            src._replay._latency = 1
+            feed_firmware_datagrams(src)  # seq10 故意 CRC 坏，等价于空中丢帧
+            rx = src._rx
+            origin = (rx.target_ip, rx.port + 1)
+            # 固件缓存里的 seq10 好帧，穿插在实时帧之后重发
+            replay = device_frame.pack_frame(
+                dev=1, seq=10, ts=2020,
+                eeg=[10010, -20000, 30000, -40000],
+                fnirs=[[0, 0] for _ in range(10)],
+                layout=device_frame.LAYOUT_FW100)
+            rx._handle_datagram(replay, origin)
+
+            frames = src.poll_frames()
+            self.assertEqual([f["seq"] for f in frames], list(range(30)))
+            self.assertTrue(any(data == b"NACK,10,10" for data, _ in rx._sk.sent),
+                            rx._sk.sent)
+            st = src.stats()
+            self.assertEqual(st["nack_sent"], 1)
+            self.assertEqual(st["nack_recovered"], 1)
+            self.assertEqual(st["nack_late"], 0)
+            self.assertEqual(st["nack_resets"], 0)
+        finally:
+            sk = src._rx._sk
+            src.stop()
+            self.assertIn((b"STOP", ("127.0.0.1", 5000)), sk.sent)
+
+    def test_stalled_stream_releases_buffered_frames(self):
+        """板子刚好停在缺口处时不能永久扣帧：停发超过 hold_s 必须把已收帧放出去。"""
+        from source import UdpReplayBuffer
+
+        buf = UdpReplayBuffer(send_nack=None, latency_frames=10 ** 6, hold_s=0.02)
+        self.assertEqual(buf.feed([{"seq": s} for s in range(10)]), [])
+        self.assertEqual(buf.feed([{"seq": s} for s in range(11, 30)]), [])
+        time.sleep(0.03)
+        out = buf.feed([])                     # 停发兜底：整段按序放行
+        self.assertEqual([f["seq"] for f in out],
+                         list(range(10)) + list(range(11, 30)))
+        self.assertEqual(buf.nack_timeout, 1)
+        self.assertEqual(buf.nack_giveup_frames, 1)
+
+    def test_jitter_buffer_keeps_steady_cadence(self):
+        """回归：500 SPS + 0.6% 丢帧 + 40 ms 取帧，不能出现"冻住再猛跳"。
+
+        旧实现一遇缺口就把后续帧全扣住，等 250 ms 超时才一次性放出：
+        实测 87% 的节拍拿到 0 帧、单拍最多灌 641 帧，现场就是"一卡一卡"。
+        现在要求：除启动第一拍外，每拍都出帧，且单拍不超过 2 拍的量。
+        """
+        from source import UdpReplayBuffer
+
+        clock = [1000.0]
+        with mock.patch("time.monotonic", lambda: clock[0]):
+            buf = UdpReplayBuffer(send_nack=None, latency_frames=30)
+            rng = random.Random(7)
+            seq = 0
+            arrive = []
+            for k in range(600):                # 600 个数据报 x 10 帧
+                frames = [{"seq": s} for s in range(seq, seq + 10)
+                          if rng.random() >= 0.006]
+                seq += 10
+                arrive.append((k * 20, frames))
+            cursor = 0
+            per_tick = []
+            for i in range(300):                # 300 拍 x 40 ms = 12 s
+                clock[0] += 0.04
+                batch = []
+                while cursor < len(arrive) and arrive[cursor][0] <= i * 40:
+                    batch.extend(arrive[cursor][1])
+                    cursor += 1
+                per_tick.append(len(buf.feed(batch)))
+        steady = per_tick[3:]
+        self.assertNotIn(0, steady, steady)
+        self.assertLessEqual(max(steady), 45, steady)
+        self.assertGreater(sum(steady) / len(steady), 18.0)
+
     def test_gui_udp_controls_and_live_labels(self):
         from PyQt5 import QtWidgets
         from main_window import ClassicMainWindow
@@ -114,7 +197,7 @@ class UdpEegSourceTest(unittest.TestCase):
             window.ed_udp_ip.setText("127.0.0.1")
             window.ed_udp_port.setText("5000")
             src = make_source("udp", target_ip="127.0.0.1", port=5000,
-                              protocol="fw100")
+                              protocol="fw100", udp_replay=False)
             src.start = lambda: None  # 只替换 socket I/O，解析与界面走真实代码。
             with mock.patch("main_window._ConnectionWorker.start",
                             lambda worker: worker.run()), \
@@ -132,10 +215,17 @@ class UdpEegSourceTest(unittest.TestCase):
             window._refresh_link()
             self.assertEqual(window.mon._recv, 29)
             self.assertGreater(len(window.mon.curves[0].getData()[0]), 0)
-            self.assertIn("收包 29", window.mon.lbl.text())
-            self.assertIn("测试包 10/10", window.lbl_link.text())
-            self.assertIn("解出 29 帧", window.lbl_link.text())
-            self.assertIn("CRC错 1", window.lbl_link.text())
+            self.assertIn("累计帧 29", window.mon.lbl.text())
+            # UDP 右下角只显示两项真机数值（丢包率+电量），诊断留在悬停提示里。
+            self.assertIn("丢包率 ", window.lbl_link.text())
+            self.assertIn("电量", window.lbl_link.text())
+            self.assertNotIn("测试包", window.lbl_link.text())
+            self.assertNotIn("解出帧", window.lbl_link.text())
+            self.assertNotIn("CRC错", window.lbl_link.text())
+            self.assertIn("测试包 10/10", window.lbl_link.toolTip())
+            self.assertIn("CRC错 1", window.lbl_link.toolTip())
+            # 瞬时丢包率只作诊断，不进右下角
+            self.assertIn("瞬时丢包", window.lbl_link.toolTip())
             window.mon.view_tabs.setCurrentIndex(1)
             window.mon._tick(force=True)
             self.assertGreater(len(window.mon._overlay_curves[0].getData()[0]), 0)

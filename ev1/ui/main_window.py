@@ -6,6 +6,11 @@ from PyQt5 import QtWidgets, QtCore, QtGui
 
 import contract  # 电量回包诊断文案唯一出处
 
+#: 右下角只显示「瞬时丢包率 | 电量」两字段的链路类型。串口(有线)与 UDP(无线)
+#: 同一个口径：这两个数是现场判断"现在还能不能采"的唯一凭据。
+#: 完整诊断在悬停提示与 [LINK] 日志里，不进这一行。
+COMPACT_LINK_LINKS = ("udp", "udp-eeg", "serial")
+
 
 class _ConnectionWorker(QtCore.QThread):
     ready = QtCore.pyqtSignal(object)
@@ -53,7 +58,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
-        self._base_title = "燃元科技数据采集显示上位机  [build 2026-11-30 battery-no-soc]"
+        self._base_title = "燃元科技数据采集显示上位机  [build 2026-12-01 link-two-fields]"
         self.protocol = protocol        # 来自 config/run.json，经 main() 传入；界面重连时沿用
         self.setWindowTitle(self._base_title)
         self.resize(1600, 950)
@@ -61,6 +66,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._connection_worker = None
         self._link_error = None     # 打开失败的原文: 定时刷新不许把它冲掉
         self._link_t0 = time.time()
+        self._loss_log_t = 0.0      # UDP 丢包归因日志上次写入时刻(monotonic)
         cw = QtWidgets.QWidget(); self.setCentralWidget(cw)
         # ---- 左: 波形区 ----
         from monitor_14ch import Monitor14
@@ -224,18 +230,31 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         rec_box = QtWidgets.QVBoxLayout()
         self.btn_record = QtWidgets.QPushButton("● 开始记录 (S2)")
         self.btn_record.setCheckable(True)
+        self.btn_record.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                                      QtWidgets.QSizePolicy.Fixed)
+        self.btn_record.setFixedWidth(190)
         self.btn_record.toggled.connect(self._on_record)
         self.lbl_store = QtWidgets.QLabel("未记录 (S2: CSV/EDF/SNIRF/XDF)")
+        # 导出后 lbl_store 会塞进长路径/跳过原因；不让它的 sizeHint 把同列按钮拉宽。
+        self.lbl_store.setWordWrap(True)
+        self.lbl_store.setMinimumWidth(300)
+        self.lbl_store.setMaximumWidth(380)
+        self.lbl_store.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                     QtWidgets.QSizePolicy.Preferred)
         self.btn_export = QtWidgets.QPushButton("导出EDF/SNIRF/XDF (S2)")
+        self.btn_export.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                                      QtWidgets.QSizePolicy.Fixed)
+        self.btn_export.setFixedWidth(240)
         self.btn_export.setEnabled(False); self.btn_export.clicked.connect(self._on_export)
         for w in (self.btn_record, self.lbl_store, self.btn_export): rec_box.addWidget(w)
-        bl.addLayout(rec_box, stretch=2)
+        bl.addLayout(rec_box, stretch=0)
         self.lbl_link = QtWidgets.QLabel("链路: 未连接")
         self.lbl_link.setToolTip(
+            "UDP 模式右下角只显示丢包率与电量；悬停可看完整诊断。\n"
             "链路包 = 每次串口 read() 或每个 UDP 数据报，一次可含多帧；\n"
             "解出帧 = CRC/帧头校验后真正送进波形的帧数。\n"
             "两者不同层，不能直接相减当丢包。\n"
-            "近500帧丢包/累计丢包 = seq 缺口率，与波形区状态栏同源。")
+            "丢包率 = seq 缺口率，与波形区状态栏同源。")
         self.lbl_link.setWordWrap(True)
         self.lbl_link.setMinimumWidth(300)
         self.lbl_link.setStyleSheet("color:#8a6d00;")
@@ -522,6 +541,86 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.ed_udp_ip.setText(str(target_ip))
             self.ed_udp_port.setText(str(getattr(getattr(src, "_rx", None), "port", 5000)))
 
+    def _log_link_diag(self, st: dict, loss: str) -> None:
+        """每 10 秒把链路计数按层拆开写到左侧日志，不占右下角两字段。
+
+        有线(串口)和无线(UDP)同一个口径：右下角只给瞬时丢包率 + 电量。但
+        「失败必须可见」，链路层、内核层、本机队列、CRC、下位机的计数必须在
+        别处留痕，否则现场只看到 2.0% 却不知道该改 WiFi、固件还是上位机。
+
+        只在非零时打印分层计数：每 10 秒一条已经够密，一串 0 会把真故障埋掉。
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_loss_log_t", 0.0) < 10.0:
+            return
+        self._loss_log_t = now
+
+        def num(key: str) -> int:
+            try:
+                return int(st.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        udp = str(st.get("link") or "").startswith("udp")
+        parts = [
+            loss,
+            # 累计平均会被历史一次性抖动长期污染，现场判断"现在还在不在丢"
+            # 必须看最近 500 帧(≈1 秒)的瞬时值，两个并排放。
+            (self.mon.recent_loss_text()
+             if hasattr(self.mon, "recent_loss_text") else "瞬时丢包 --"),
+            f"链路包 {num('packets')}",
+            f"解出帧 {num('frames')}",
+        ]
+        if udp:
+            # 这一层只有 UDP 有：内核接收缓冲 + 应用层队列。串口不刷这两个 0。
+            parts += [f"内核缓冲 {num('rcvbuf') // 1024}KB",
+                      f"本机队列溢出 {num('queue_dropped')}",
+                      f"队列积压 {num('queued')}"]
+        for key, fmt in (("queue_dropped", "本机队列溢出 {}"),
+                         ("invalid_packets", "UDP无效包 {}"),
+                         ("crc_bad", "CRC错 {}"),
+                         ("hdr_bad", "帧头不符 {}"),
+                         ("mcu_dropped", "下位机丢包 {}"),
+                         ("reconnects", "重连 {}")):
+            if key == "queue_dropped" and udp:
+                continue                     # 上面已打
+            val = st.get(key)
+            if val is None:
+                continue
+            try:
+                val = int(val)
+            except (TypeError, ValueError):
+                continue
+            # 下位机丢包 0 是有效读数（"固件没丢"），有字段就打印
+            if key == "mcu_dropped" or val:
+                parts.append(fmt.format(val))
+        if udp:
+            nack = {k: num(k) for k in ("nack_sent", "nack_send_fail", "nack_recovered",
+                                        "nack_late", "nack_timeout",
+                                        "nack_giveup_frames")}
+            if any(nack.values()):
+                parts.append(f"NACK发送 {nack['nack_sent']}")
+                parts.append(f"NACK失败 {nack['nack_send_fail']}")
+                parts.append(f"NACK补回 {nack['nack_recovered']}")
+                parts.append(f"NACK迟到 {nack['nack_late']}")
+                parts.append(f"NACK超时 {nack['nack_timeout']}")
+                parts.append(f"NACK放弃帧 {nack['nack_giveup_frames']}")
+            # 卡顿归因：正常一拍 = 帧率/25 ≈ 20 帧；扣帧最深 ≈ 延迟帧数(30) + 一拍 ≈ 50。
+            # 这两个数明显超标，说明又在"成批到、整段放"，波形就会一卡一卡。
+            parts.append(f"扣帧最深 {num('nack_depth_max')}")
+            parts.append(f"单拍最多 {int(getattr(self.mon, '_ui_max_batch', 0))} 帧")
+        try:
+            from device_frame import stream_stats
+            ss = stream_stats(getattr(self.source, "_buf", None)) if getattr(
+                self.source, "_buf", None) is not None else {}
+            # 0 次重同步是正常状态，不打；发生漂移才写，避免每 10 秒一个 0
+            resync = int(ss.get("resync_count", 0))
+            if resync:
+                parts.append(f"重同步 {resync}")
+        except Exception:  # noqa: BLE001 - 诊断不许影响采集
+            pass
+        self._say("[LINK] " + " | ".join(parts), True)
+
     def _refresh_link(self):
         """刷新链路行：区分「没有包」「有包但没帧」「有错误」三种情况。"""
         if self.source is None:
@@ -557,27 +656,38 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
                 f"解出帧 {frames} | {fps:.1f} Hz")
         # 右下角链路行同步波形区状态栏的丢包口径，现场不用上下来回找。
-        if hasattr(self.mon, "loss_text"):
-            base += " | " + self.mon.loss_text()
+        loss = self.mon.loss_text() if hasattr(self.mon, "loss_text") else "丢包率 --%"
+        base += " | " + loss
         # S3 电量与下位机丢包。固件回包字段格式没有文档(清单 Q3 仍待确认)，
         # 解析不出时把原文打在链路行，现场不用另开串口工具就能确认格式。
         bat = st.get("battery_pct", -1.0)
         raw = str(st.get("battery_raw") or "").strip()
         if isinstance(bat, (int, float)) and 0 <= bat <= 100:
-            base += f" | 电量 {bat:.0f}%"
+            bat_short = f"电量 {bat:.0f}%"
+            base += " | " + bat_short
         else:
-            base += " | 电量 --%" + (f" [{contract.battery_status_text(raw)}]" if raw else "")
+            bat_short = "电量 --%"
+            base += f" | {bat_short} [{contract.battery_status_text(raw)}]"
         # 波形区状态栏同步同一份数据(含回包原文), 现场不必切到链路行也能诊断。
         if getattr(self.mon, "battery_pct", -1) != bat or \
                 getattr(self.mon, "battery_raw", "") != raw:
             self.mon.set_battery(bat, raw)
+        # 电量变化慢，现场会怀疑“写死 96%”。原始 BAT READ 回包变化时在左侧留痕，
+        # 右下角仍然只显示两项；没有回包时不记，避免假日志。
+        # soc=0%/1% 这类低值是合法取值，不能吞；但 4.0V 以上还报 0% 才是真矛盾，
+        # 用 vbat 交叉校验后写 [BAT!]，现场一眼分清"电池真的空了"和"读数不对"。
+        conflict = ""
+        if raw and isinstance(bat, (int, float)):
+            conflict = contract.battery_conflict_text(raw, bat)
+        if raw and raw != getattr(self, "_last_bat_log_raw", ""):
+            self._last_bat_log_raw = raw
+            if "矛盾" in conflict:
+                self._say(f"[BAT!] {raw[:180]} → {conflict}", False)
+            else:
+                self._say("[BAT] " + raw[:200], True)
         dropped = st.get("mcu_dropped")
         if dropped is not None:
             base += f" | 下位机丢包 {dropped}"
-        # 探测阶段把最近发出的查询命令也显示：现场能看到固件对哪条有反应。
-        last_q = str(st.get("last_query") or "").strip()
-        if last_q:
-            base += f" | 已问: {last_q}"
         sraw = str(st.get("status_raw") or "").strip()
         if sraw:
             base += f" [状态回包: {sraw[:40]}]"
@@ -610,9 +720,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             base += f" | ⚠帧头不符 {hdr_bad}"
         if crc_bad:
             base += f" | CRC错 {crc_bad}"
-        if idle is not None:
-            base += f" | 最近 {idle:.1f}s 前"
-
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
@@ -655,6 +762,35 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 tip = "… 等待数据：检查模组工作模式、PC 防火墙、端口号"
             self.lbl_link.setText(base + "\n" + tip)
             self.lbl_link.setStyleSheet("color:#8a6d00;")
+
+        # 有线和无线同一个口径：右下角只要两个真机数值——丢包率 + BAT READ 电量。
+        # 串口那行原来把「链路包/解出帧/Hz/丢包率/电量/下位机丢包」十来项横着排，
+        # 现场得一行行找才看得到丢包率，和无线不一致。
+        # 这里的丢包率是开机以来的累计平均（2026-12-01 15:47 用户口径：判链路好坏
+        # 看平均，瞬时值只用来判断"现在还在不在丢"，放提示与 [LINK] 日志）。
+        # 上面拼好的完整诊断不丢：移到悬停提示里，另有 [LINK] 日志每 10 秒留痕。
+        if link in COMPACT_LINK_LINKS:
+            instant = (self.mon.recent_loss_text()
+                       if hasattr(self.mon, "recent_loss_text") else "瞬时丢包 --")
+            # 第一行是完整诊断，后面可能跟着一行告警/等待提示；分开处理
+            head, _, tail = (self.lbl_link.text() + "\n").partition("\n")
+            tail = tail.strip()
+            tip_text = (head
+                        + f"\n{instant}（最近 500 帧≈1 秒的 seq 缺口率，反映当下链路；"
+                          f"右下角第一行的「丢包率」是开机以来累计平均）")
+            if tail:
+                tip_text += f"\n{tail}"
+            if raw:
+                tip_text += f"\nBAT原文: {raw[:200]}"
+            if conflict:
+                tip_text += f"\n⚠ 电量自洽性: {conflict}"
+            self.lbl_link.setToolTip(tip_text)
+            # 告警/等待提示不能因为精简而消失：两字段放第一行，提示另起一行。
+            # 正常采集时没有第二行，就只剩干净的两个数。
+            self.lbl_link.setText(f"{loss} | {bat_short}"
+                                  + (f"\n{tail}" if tail else ""))
+            if frames > 0:
+                self._log_link_diag(st, loss)
 
     def _tick_proxy(self):
         self.mon._tick()
@@ -824,25 +960,34 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         from quality import eeg_contact, fnirs_flags
         a = eeg_contact(np.random.randn(4, 500) * 20); b = fnirs_flags(np.full((10, 50), 1000.0))
         assert set(a) == {"好"} and set(b) == {"正常"}, (a, b)
-        return "EEG好×4 fNIRS正常×10"
+        # 判据函数自检：输入是程序造的波形，不是实测通道质量。
+        return "判据函数自检通过 EEG好×4 fNIRS正常×10（输入为自造波形，非实测）"
     def open_map(self):
         from panels import FnirsMapPanel
         w = FnirsMapPanel(); w.show(); self._wins.append(w); return "映射图已打开"
     def read_battery(self):
-        """请求一次 BAT READ。写串口只在接收线程做，UI 这里只改查询时间戳。"""
+        """请求一次 BAT READ。串口/WiFi 都通过接收源自带的状态查询入口。"""
         rx = getattr(self.source, "_rx", None)
-        if rx is None or not hasattr(rx, "_query_commands"):
+        if rx is None:
             pct = getattr(self.mon, "battery_pct", -1.0)
             return (f"电量 {pct:.0f}%（离线源，未查下位机）" if pct >= 0
                     else "电量 --%（离线源，未查下位机）")
-        st = rx.stats()
-        pct = st.get("battery_pct", -1.0)
-        raw = str(st.get("battery_raw") or "")
-        rx._last_query_t = 0.0        # 接收线程下一轮立即发，避免跨线程写串口
-        rx._force_battery = True      # 按钮是"读电量"，强制这一轮问 BAT READ
-        if isinstance(pct, (int, float)) and 0 <= pct <= 100:
-            return f"电量 {pct:.0f}%（{raw[:80]}）· 已重新查询"
-        return f"电量 --%（已发 BAT READ，{contract.battery_status_text(raw)}）"
+        if hasattr(rx, "request_battery"):
+            ret = rx.request_battery()
+        elif hasattr(rx, "_query_commands"):
+            # 兼容旧 CustomReceiver：写串口只在接收线程做，UI 只改时间戳。
+            rx._last_query_t = 0.0
+            rx._force_battery = True
+            rx.battery_raw = ""
+            rx.battery_pct = -1.0
+            ret = "已发 BAT READ，等待新回包（旧诊断已清除）"
+        else:
+            pct = getattr(self.mon, "battery_pct", -1.0)
+            return (f"电量 {pct:.0f}%（离线源，未查下位机）" if pct >= 0
+                    else "电量 --%（离线源，未查下位机）")
+        # 重新读：先清掉上一次的回包/诊断，避免按钮点了还显示旧 read_result。
+        self.mon.set_battery(-1.0, "")
+        return ret
     def show_devices(self):
         for i in (1, 2): self.devs.connect(i)
         return "在线: " + ",".join(str(d.device_id) for d in self.devs.online)
@@ -863,13 +1008,18 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                     inlet = StreamInlet(s, max_buflen=5); inlet.open_stream(5.0)
                     time.sleep(1.0); got = inlet.pull_sample(timeout=8.0)
             assert got and got[0] is not None, "未收到采样"
-            return f"收到{list(got[0])}"
+            # 自环里推的是合成斜坡 0,1,2…，只是验证 LSL 通道能通，不是设备数据
+            return f"收到{list(got[0])}（自环发送的是合成斜坡值，非设备数据）"
         finally: flag["stop"] = True
     def check_sync(self):
         from lsl_sync import check_alignment
-        offs = [d.offset_ms for d in self.devs.online] or [0.2, 0.5, 0.9]
-        ok, gap = check_alignment(offs); assert ok, f"gap={gap}"
-        return f"gap={gap:.2f}ms≤1ms"
+        offs = [d.offset_ms for d in self.devs.online]
+        if not offs:
+            # 旧实现在无在线设备时拿 0.2/0.5/0.9 ms 兜底，界面会显示 "gap≤1ms"，
+            # 看上去像实测对齐 —— 那是编的，不许再出现。
+            raise RuntimeError("无在线设备，未取到设备时间戳，不能判定同步")
+        ok, gap = check_alignment(offs); assert ok, f"gap={gap:.2f}ms>1ms"
+        return f"gap={gap:.2f}ms≤1ms（{len(offs)}台在线设备的实测偏移）"
     def open_motion(self):
         from panels import MotionPanel
         w = MotionPanel(); w.show(); self._wins.append(w)
@@ -881,7 +1031,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def check_metrics(self):
         from band_power import brain_relax_0_100
         v = float(brain_relax_0_100(np.sin(2 * np.pi * 10 * np.arange(1000) / 500.0)))
-        assert v > 90, v; return f"脑放松={v:.1f}"
+        assert v > 90, v
+        # 算法自检：10Hz 正弦是程序造的，不是被测者的脑电。
+        return f"算法自检通过 脑放松={v:.1f}（输入为自造 10Hz 正弦，非实测）"
     def open_test(self):
         from test_panel import TestPanel
         w = QtWidgets.QWidget(); w.setWindowTitle("工程测试")

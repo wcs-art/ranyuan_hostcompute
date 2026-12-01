@@ -57,7 +57,7 @@ def test_recording_writes_rows_with_full_columns(app, tmp_path, monkeypatch):
 def test_quality_is_per_fnirs_channel_not_per_wavelength(app):
     """[规格, S3] 质量判定按 10 个 fNIRS 通道, 不是 20 个波长列。
 
-    buf_raw 有 20 行(10 通道 × 2 波长)。直接喂进 fnirs_flags 会得到 20 个状态,
+    原始光强有 20 列(10 通道 × 2 波长)。直接喂进 fnirs_flags 会得到 20 个状态,
     界面上的通道号就对不上实物, 甲方按 CH7 去找会找到别的地方。
     """
     w = _monitor(app)
@@ -71,6 +71,9 @@ def test_quality_is_per_fnirs_channel_not_per_wavelength(app):
     assert len(w.fnirs_quality) == contract.N_FNIRS == 10
     assert w.fnirs_quality[2] == "饱和"
     assert w.fnirs_quality[6] == "暗噪声"
+    # 质控只留最近 50 帧；旧实现每帧搬 20×3000 数组，拖慢 500 SPS 的 UDP 排空。
+    assert len(w.raw_tail) == 50
+    assert not hasattr(w, "buf_raw")
 
 
 # 3 -----------------------------------------------------------------------

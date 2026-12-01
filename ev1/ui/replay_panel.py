@@ -26,16 +26,28 @@ def open_replay_windows(path: str, parent=None):
     rp = CsvReplayer(path)
     def _on(row: dict):
         try:
-            eeg = [float(row[f"eeg{i+1}_uv"]) for i in range(4)]
-            hbo = [float(row.get("hbO", 0))]*10; hbr = [float(row.get("hbR", 0))]*10
+            def num(key):
+                """CSV 里没有这一列或为空 → NaN（无数据），不用 0/50/70 顶替。"""
+                v = row.get(key)
+                if v is None or str(v).strip() == "":
+                    return float("nan")
+                return float(v)
+
+            eeg = [num(f"eeg{i+1}_uv") for i in range(4)]
+            hbo = [num("hbO")] * 10; hbr = [num("hbR")] * 10
+            acc = [num(k) for k in ("accel_x", "accel_y", "accel_z")]
+            gyro = [num(k) for k in ("gyro_x", "gyro_y", "gyro_z")]
+            has_acc = all(np.isfinite(acc))
             mon.push_frame(int(float(row.get("seq", 0))), eeg, hbo, hbr,
-                           acc_xyz=[float(row.get(k, 0)) for k in ("accel_x","accel_y","accel_z")],
-                           gyro_xyz=[float(row.get(k, 0)) for k in ("gyro_x","gyro_y","gyro_z")])
-            mot.push(np.array([float(row.get(k, 0)) for k in ("accel_x","accel_y","accel_z")]),
-                     np.array([float(row.get(k, 0)) for k in ("gyro_x","gyro_y","gyro_z")]))
-            met.push(float(row.get("brain_active",50)), float(row.get("brain_relax",50)),
-                     float(row.get("focus",50)), float(row.get("hr_bpm",70))/100*100,
-                     float(row.get("hr_bpm",70)))
+                           acc_xyz=acc if has_acc else None,
+                           gyro_xyz=gyro if all(np.isfinite(gyro)) else None)
+            if has_acc:
+                mot.push(np.array(acc),
+                         np.array(gyro) if all(np.isfinite(gyro)) else None)
+            ba, br = num("brain_active"), num("brain_relax")
+            fo, hr = num("focus"), num("hr_bpm")
+            if all(np.isfinite(v) for v in (ba, br, fo, hr)):
+                met.push(ba, br, fo, hr / 220 * 100, hr)
         except Exception: pass
     rp.tick.connect(_on); rp.start()
     return [mon, mot, met, rp]

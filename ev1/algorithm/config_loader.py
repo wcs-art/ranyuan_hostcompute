@@ -1,7 +1,9 @@
-"""读取/写入唯一的光学配置入口：ev1/config/fnirs_calibration.json。
+"""读取/写入光学配置：系数与探头坐标分开，各自只有一个事实源。
+
+- ev1/config/fnirs_calibration.json：DPF / 消光系数 / 定标系数；
+- ev1/config/probe_coordinates.json：S4 源探 3D 坐标，供 SNIRF probe 使用。
 
 失败必须可见：配置缺失、格式错、数值非法都不静默回退到占位值。
-界面填写的 DPF / 消光系数 / 定标系数也只落到这里，代码里不再复制一份数值。
 """
 from __future__ import annotations
 
@@ -12,8 +14,9 @@ from typing import Optional
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 CALIBRATION_FILE = CONFIG_DIR / "fnirs_calibration.json"
+PROBE_FILE = CONFIG_DIR / "probe_coordinates.json"
 
-REQUIRED_SECTIONS = ("optical", "mbll", "probe")
+REQUIRED_SECTIONS = ("optical", "mbll")
 #: MBLL 需要甲方确认的物理系数；单一事实源在本文件，不在 derive/UI 复制。
 MBLL_KEYS = ("e_hbo_760", "e_hbr_760", "e_hbo_850", "e_hbr_850",
              "dpf_760", "dpf_850", "src_det_cm")
@@ -101,16 +104,50 @@ def save_coefficients(values: dict) -> dict:
     return cfg
 
 
+def _coords(value, name: str, expected_rows: int) -> list[list[float]]:
+    """把 probe 里的坐标段校验成 N×3 有限数字；甲方没填完就显式报错。"""
+    if not isinstance(value, (list, tuple)) or len(value) != expected_rows:
+        got = len(value) if isinstance(value, (list, tuple)) else type(value).__name__
+        raise ValueError(f"probe.{name} 必须是 {expected_rows} 行 [x,y,z]，实际 {got}")
+    out: list[list[float]] = []
+    for i, row in enumerate(value, 1):
+        if not isinstance(row, (list, tuple)) or len(row) != 3:
+            raise ValueError(f"probe.{name} 第{i}行必须是 [x,y,z]，实际 {row!r}")
+        try:
+            xyz = [float(v) for v in row]
+        except (TypeError, ValueError):
+            raise ValueError(f"probe.{name} 第{i}行含非数字；请把 null 替换为真实坐标") from None
+        if not all(math.isfinite(v) for v in xyz):
+            raise ValueError(f"probe.{name} 第{i}行必须是有限数字，实际 {xyz}")
+        out.append(xyz)
+    if not any(any(v != 0.0 for v in row) for row in out):
+        raise ValueError(f"probe.{name} 不能全为零；请用甲方 S4 真实坐标")
+    return out
+
+
+def load_probe_coordinates() -> dict:
+    """读取探头坐标配置文件；文件缺失比坐标未冻结更严重，直接抛错。"""
+    if not PROBE_FILE.exists():
+        raise FileNotFoundError(f"探头坐标配置缺失: {PROBE_FILE}")
+    with PROBE_FILE.open("r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("probe"), dict):
+        raise ValueError(f"探头坐标配置必须是含 probe 对象的 JSON: {PROBE_FILE}")
+    return cfg
+
+
 def probe_from_config() -> Optional[dict]:
     """返回可供 SNIRF 导出使用的源探坐标；未冻结时返回 None。
 
-    不用全零矩阵冒充坐标：S4 未给布局表时导出器必须显式报错。
+    坐标只从 probe_coordinates.json 读，不再从 fnirs_calibration.json 读，
+    避免两个文件各写一份导致口径不一致。confirmed=false 时明确返回 None，
+    由导出器报「S4 源探坐标未冻结」；一旦 confirmed=true 就必须给出
+    1 个光源 + 10 个探测器的有限非零坐标，错误要显示，不静默回退。
     """
-    probe = load_fnirs_calibration()["probe"]
+    probe = load_probe_coordinates()["probe"]
     if not probe.get("confirmed"):
         return None
-    src = probe.get("sourcePos3D") or []
-    det = probe.get("detectorPos3D") or []
-    if not src or not det:
-        return None
-    return {"source": src, "detector": det}
+    return {
+        "source": _coords(probe.get("sourcePos3D"), "sourcePos3D", 1),
+        "detector": _coords(probe.get("detectorPos3D"), "detectorPos3D", 10),
+    }

@@ -219,13 +219,13 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
     now = datetime.datetime.now()
 
     # S4 坐标未冻结时禁止写全零矩阵冒充真实布局。要导出就必须显式给
-    # probe={"source":..., "detector":...}，或填 ev1/config/fnirs_calibration.json。
+    # probe={"source":..., "detector":...}，或填写 ev1/config/probe_coordinates.json。
     if probe is None:
         probe = config_loader.probe_from_config()
     if not probe:
         raise ValueError(
-            "S4 源探坐标未冻结：请传 probe 或填写 ev1/config/fnirs_calibration.json；"
-            "不再写全零占位"
+            "S4 源探坐标未冻结：请填写 ev1/config/probe_coordinates.json，"
+            "把 confirmed 改为 true 并填好 1 光源 + 10 探测器坐标；不再写全零占位"
         )
     src_pos = np.asarray(probe["source"], dtype=np.float64)
     det_pos = np.asarray(probe["detector"], dtype=np.float64)

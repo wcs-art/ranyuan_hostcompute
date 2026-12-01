@@ -914,8 +914,8 @@ def test_fnirs_switch_after_rx_stale_keeps_history(mon):
         "切指标时不能因为停流把历史曲线清掉"
 
 
-def test_loss_status_separates_window_from_cumulative(mon):
-    """[规格] 当前传输看窗口丢包；累计丢包下降是历史均值，不代表丢帧补回。"""
+def test_loss_status_shows_single_cumulative_rate(mon):
+    """[规格] 状态栏只显示一个丢包率；累计口径，不显示近500帧窗口。"""
     def push(seq):
         mon.push_frame(seq=seq, eeg_uv=[0.0] * 4,
                        hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
@@ -926,14 +926,35 @@ def test_loss_status_separates_window_from_cumulative(mon):
         push(seq)
     mon._refresh_status()
     text = mon.lbl.text()
-    # 1000 帧、累计丢 2 帧 -> 2/(2+1000)=0.2%；最近 500 帧全是连号 -> 0.0%
+    # 1000 帧、累计丢 2 帧 -> 2/(2+1000)=0.2%
     assert "累计帧 1000" in text, text
-    assert "近500帧丢包 0.0%" in text, text
-    assert "累计丢包 0.2%" in text, text
+    assert "丢包率 0.2%" in text, text
+    assert "近500帧丢包" not in text, text
 
     mon.reset_buffers()
     assert mon._recv == 0 and len(mon._loss_window) == 0
     assert mon._loss_window_lost == 0
+
+
+def test_recent_loss_text_only_looks_at_last_second(mon):
+    """[规格] 瞬时丢包只看最近 500 帧(≈1s)，不能被几十秒前的一次抖动污染。
+
+    现场问题：累计 2.9% 是"开跑时丢过一次"留下的，之后链路已经干净，
+    但右下角一直挂 2.9%，没法判断当下还在不在丢。两个口径必须分开。
+    """
+    def push(seq):
+        mon.push_frame(seq=seq, eeg_uv=[0.0] * 4,
+                       hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
+
+    push(1)
+    push(52)                        # 一次性缺 50 帧（启动抖动）
+    for seq in range(53, 1053):     # 之后 1000 帧连号，把窗口里的旧缺口挤出去
+        push(seq)
+    assert mon.recent_loss_text() == "瞬时丢包 0.0%", mon.recent_loss_text()
+    assert mon.loss_text() != "丢包率 0.0%", mon.loss_text()   # 累计仍挂着旧账
+
+    push(1059)                      # 现在真丢 6 帧
+    assert mon.recent_loss_text() == "瞬时丢包 1.2%", mon.recent_loss_text()
 
 
 def test_time_axis_ticks_are_integers(mon):

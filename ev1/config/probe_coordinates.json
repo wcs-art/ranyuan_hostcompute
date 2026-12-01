@@ -1,0 +1,33 @@
+{
+  "_说明": [
+    "S4 fNIRS 源探坐标表：请甲方填写真实探头布局坐标。",
+    "单位：mm。坐标系原点与轴向由甲方 S4 坐标表定义。",
+    "sourcePos3D 必须且只能有 1 个光源；detectorPos3D 必须且只能有 10 个探测器。",
+    "每行格式为 [x, y, z]，必须把 null 全部替换为有限数字；不要填全零占位。",
+    "未拿到甲方坐标表时保持 confirmed=false；此时 SNIRF 导出会明确跳过，不会写假布局。",
+    "填写完成后把 confirmed 改为 true，保存本文件，回到上位机重新点 S2 导出即可，无需重启。"
+  ],
+  "schema_version": 1,
+  "probe": {
+    "confirmed": false,
+    "status": "pending_s4_layout",
+    "source": "S4 甲方探头布局坐标表（待填写）",
+    "contact": "",
+    "coordinate_system": "mm；原点与轴向由甲方 S4 坐标表定义",
+    "sourcePos3D": [
+      [null, null, null]
+    ],
+    "detectorPos3D": [
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null],
+      [null, null, null]
+    ]
+  }
+}

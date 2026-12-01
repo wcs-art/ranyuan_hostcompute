@@ -17,12 +17,5 @@
     "dpf_760": 6.0,
     "dpf_850": 5.5,
     "src_det_cm": 3.0
-  },
-  "probe": {
-    "confirmed": false,
-    "status": "pending_s4_layout",
-    "source": "S4 甲方探头布局坐标表未冻结",
-    "sourcePos3D": [],
-    "detectorPos3D": []
   }
 }

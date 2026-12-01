@@ -155,8 +155,9 @@ class TextDecoder:
             # 本帧真实带了几路 EEG。界面只画这几路，其余通道是补 0 的占位，
             # 画出来就是一条假平线（现场会误判成"信号一直是 0"）。
             "eeg_n": min(n, N_EEG),
-            "hbo": [0.0] * N_FNIRS,
-            "hbr": [0.0] * N_FNIRS,
+            # 文本链路没有 fNIRS：交 NaN（不画、CSV 留空），不交 0.0 假装"浓度=0"
+            "hbo": [float("nan")] * N_FNIRS,
+            "hbr": [float("nan")] * N_FNIRS,
             "raw": raw,
             "battery": -1.0,
             "acc_xyz": None,

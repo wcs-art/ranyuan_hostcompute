@@ -11,9 +11,10 @@ from ev1_paths import ev1_dirs
 for directory in ev1_dirs():
     sys.path.insert(0, str(directory))
 
-from receivers import (LinkError, SerialReceiver, request_eeg_udp_mode,
+from receivers import (LinkError, SerialReceiver, StatusSerialProbe,
+                       EspUdpReceiver, make_receiver, request_eeg_udp_mode,
                        parse_battery_reply, parse_status_reply, POLL_COMMANDS)
-from contract import battery_status_text
+from contract import battery_status_text, battery_conflict_text
 
 
 class FakeSerial:
@@ -121,6 +122,13 @@ class BatteryStatusQueryTest(unittest.TestCase):
         self.assertEqual(parse_battery_reply(b"IP5356M CHARGE pct=42.5%\r"),
                          (42.5, "IP5356M CHARGE pct=42.5%"))
 
+    def test_real_soc_reply_with_charge_fields_is_parsed(self):
+        # 2026-12-01 COM4 真机回包：有明确 soc=94% 才显示 94%。
+        line = (b"IP5356M CHARGE CHARGING vbus=4575mV iin=664mA vbat=4170mV "
+                b"ibat=687mA soc=94% chg=1 full=0 timeout=0 ntc=00 d0=AD e9=2A "
+                b"ext=1 request=1 applied=1")
+        self.assertEqual(parse_battery_reply(line), (94.0, line.decode()))
+
     def test_read_result_is_not_battery_percent(self):
         # 2026-11-30 现场更正：read_result=8 不是 8% 电量，不能显示成百分比。
         line = b"IP5356M CHARGE STANDBY read_result=8 int=0"
@@ -135,6 +143,30 @@ class BatteryStatusQueryTest(unittest.TestCase):
             pct, text = parse_battery_reply(raw)
             self.assertEqual(pct, -1.0, raw)
             self.assertIn("IP5356M CHARGE", text)
+
+    def test_soc_zero_is_a_valid_reading_not_a_failure(self):
+        """soc=0% 要当合法值解析出来，再由 vbat 交叉校验决定可不可信。
+
+        2026-12-01 E3 实测：3.80V 时这块电量计已经报 soc=1%。所以低电量的
+        0~5% 不能一律判成"读数错误"，只有 4.0V 以上还报 0% 才是真矛盾。
+        """
+        line = b"IP5356M CHARGE STANDBY vbat=4170mV soc=0% read_result=0"
+        self.assertEqual(parse_battery_reply(line)[0], 0.0)
+        self.assertIn("矛盾", battery_conflict_text(line.decode(), 0.0))
+        # E3 实测组合：3.80V / 1% 是这台设备的真实映射，不能算矛盾。
+        e3 = ("IP5356M CHARGE DISABLED vbus=5018mV iin=152mA vbat=3800mV "
+              "ibat=188mA soc=1% chg=0")
+        note = battery_conflict_text(e3, 1.0)
+        self.assertIn("低压", note)
+        self.assertNotIn("矛盾", note)
+        low = "IP5356M CHARGE STANDBY vbat=3050mV soc=0%"
+        self.assertIn("自洽", battery_conflict_text(low, 0.0))
+        self.assertEqual(battery_conflict_text("IP5356M CHARGE soc=94%", 94.0), "")
+
+    def test_soc_field_wins_over_earlier_percent_token(self):
+        """回包里先出现别的百分比时，仍然取 soc= 那一个。"""
+        line = b"IP5356M CHARGE duty=30% vbat=4170mV soc=88%"
+        self.assertEqual(parse_battery_reply(line)[0], 88.0)
 
     def test_status_dropped_is_parsed(self):
         # README:49/73 EEG STATUS 的 dropped 是链路累计丢样数。
@@ -207,6 +239,59 @@ class BatteryStatusQueryTest(unittest.TestCase):
         rx3._consume_bytes(b"\xaa\x55\x01\xff\x00\x0a\xff")
         self.assertEqual(rx3.battery_raw, "")
         self.assertEqual(rx3.battery_pct, -1.0)
+
+
+class UdpStatusProbeTest(unittest.TestCase):
+    """WiFi 收 EEG、串口只读电量：不能把 UDP 输出模式抢回 UART。"""
+
+    def test_status_probe_reads_battery_without_mode_switch(self):
+        class OneShotStatusSerial(FakeSerial):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.seen_reply = False
+
+            def read(self, size):
+                chunk = super().read(size)
+                if chunk:
+                    self.seen_reply = True
+                elif self.seen_reply:
+                    raise StopIteration
+                return chunk
+
+        probe = StatusSerialProbe("COM17")
+        probe.running = True
+        port = OneShotStatusSerial(replies={
+            b"BAT READ\r\n": b"IP5356M CHARGE CHARGING soc=94%\r\n",
+        })
+        with self.assertRaises(StopIteration):
+            probe._read_loop(port)
+        self.assertEqual(port.writes, [b"BAT READ\r\n"])
+        self.assertEqual(probe.battery_pct, 94.0)
+        self.assertIn("soc=94%", probe.battery_raw)
+
+    def test_udp_stats_merge_status_probe(self):
+        rx = EspUdpReceiver("127.0.0.1", port=5000, status_com="COM17")
+        rx.status_probe.battery_pct = 94.0
+        rx.status_probe.battery_raw = "IP5356M CHARGE CHARGING soc=94%"
+        rx.status_probe.mcu_dropped = 3
+        rx.last_dropped = None
+        st = rx.stats()
+        self.assertEqual(st["battery_pct"], 94.0)
+        self.assertEqual(st["mcu_dropped"], 3)
+        self.assertEqual(rx.battery_pct, 94.0)
+
+        ret = rx.request_battery()
+        self.assertIn("BAT READ", ret)
+        self.assertTrue(rx.status_probe._force_battery)
+        self.assertEqual(rx.status_probe.battery_pct, -1.0)
+
+    def test_make_receiver_passes_control_com_to_udp(self):
+        rx = make_receiver("udp", target_ip="127.0.0.1", port=5000,
+                           com="COM17", baud=921600)
+        self.assertIsInstance(rx, EspUdpReceiver)
+        self.assertIsNotNone(rx.status_probe)
+        self.assertEqual(rx.status_probe.com, "COM17")
+        self.assertEqual(rx.status_probe.baud, 921600)
 
 
 if __name__ == "__main__":

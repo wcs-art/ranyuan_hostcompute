@@ -318,6 +318,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 40 ms 定时器一拍取多帧时, 写盘时刻会挤在 1 ms 内, 采样率反推错 2~4.5 倍。
         # 优先用设备时间戳；没有设备时间就用"帧序号 / 当前采样率"合成等间隔时间。
         self._t_synth = 0.0
+        self._t_axis_synth = False   # True = 当前横轴是按帧数推算的, 不是设备时间戳
         self._t_sampling = 0.0
         self._t_sampling0 = None     # 本次记录的第 1 帧采样时刻, 写 CSV 时归零
         cw = QtWidgets.QWidget(); self.setCentralWidget(cw); lay = QtWidgets.QVBoxLayout(cw)
@@ -365,11 +366,10 @@ class Monitor14(QtWidgets.QMainWindow):
             "取消：固定 0~时间窗，刻度恒为 0~10，只有波形滚动")
         self.btn_clock.toggled.connect(self._set_clock)
         self.lbl = QtWidgets.QLabel(
-            f"累计帧 0 | 近{LOSS_WINDOW_FRAMES}帧丢包 -- | 累计丢包 0.0% | 电量 --%")
+            "累计帧 0 | 丢包率 0.0% | 电量 --%")
         self.lbl.setToolTip(
             "累计帧 = 解出的帧数，不是底层收包次数；一次串口读取/UDP 包可含多帧。\n"
-            f"近{LOSS_WINDOW_FRAMES}帧丢包 = 滑动窗口，用来判断当前传输质量。\n"
-            "累计丢包 = 本次连接以来 seq 跳号的历史平均值；启动期缺口会长期影响它，\n"
+            "丢包率 = 本次连接以来 seq 跳号的历史平均值；启动期缺口会长期影响它，\n"
             "后续无缺口帧会把它慢慢拉低，这是统计特性，不代表丢掉的帧已补回。\n"
             "底层收包次数见左下角链路行的“链路包”。")
         # S3: 各通道信号质量的实时显示(此前只在内存里算, 从没画到界面上)
@@ -690,8 +690,10 @@ class Monitor14(QtWidgets.QMainWindow):
         # 两条浓度缓存按样本序号环形写入，避免 500 SPS 时每帧搬移整段历史。
         self.buf_hbo = np.zeros((10, int(self.fs_eeg*30)))
         self.buf_hbr = np.zeros((10, int(self.fs_eeg*30)))
-        # 原始光强只用于最近 50 帧的质控，保留较短缓存即可。
-        self.buf_raw = np.zeros((20, 3000))
+        # 原始光强只用于最近 50 帧质控。旧版用 20×3000 数组每帧 np.roll，
+        # 500 SPS 下等于每秒白搬 3000 万个浮点数，UI 线程被占住会拖慢 UDP 队列排空；
+        # 这里改成只留 50 帧的 deque，语义不变但每帧只做 O(1) 追加。
+        self.raw_tail = deque(maxlen=50)
         # 全程历史归档：环形缓冲写满的旧块压进来，回看任意时间段时取用。
         # 容量与环形缓冲一致（self.buf_eeg.shape[1]），一块 = 30s。
         self._hist_eeg = HistoryArchive(self.buf_eeg.shape[1])
@@ -705,6 +707,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(); self.timer.timeout.connect(self._tick); self.timer.start(40)
         self._seq_last = -1; self._lost = 0; self._recv = 0; self._sim_seq = 0
         self._dups = 0; self._seq_resets = 0
+        self._ui_max_batch = 0          # 一拍最多推进多少帧（卡顿诊断，只读）
         # (seq, 该帧新增的丢帧数)。只为窗口丢包率服务，最多留 LOSS_WINDOW_FRAMES 项。
         self._loss_window = deque(maxlen=LOSS_WINDOW_FRAMES)
         self._loss_window_lost = 0
@@ -713,7 +716,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self._q_tick = 0
         self._st_tick = 0
         # 提前建默认值：push_frame 会读它，建晚了首帧就抛 AttributeError
-        self._metrics = {"brain_active": 50.0, "brain_relax": 50.0, "focus": 50.0, "hr_bpm": 0.0}
+        # 值一律 None = "还没算出来"。不许写 50.0 之类的占位值：它会被当成
+        # 真实读数画到面板上、写进 CSV 的 S9 列。
+        self._metrics = {"brain_active": None, "brain_relax": None,
+                         "focus": None, "hr_bpm": None}
 
     @property
     def buf_fn(self):
@@ -1467,7 +1473,9 @@ class Monitor14(QtWidgets.QMainWindow):
              else max(0.0, t_sample - self._t_sampling0))
         n_inten = contract.N_FNIRS*len(contract.FNIRS_WLS)
         raw20 = [float(v) for v in (raw or [])][:n_inten]
-        raw20 += [float("nan") if self.fnirs_version else 0.0] * (n_inten-len(raw20))
+        # 帧里没给的槽位写 NaN(CSV 空串)，不能补 0 —— 0 是合法码值，
+        # 补进去就成了"这一路测到 0"，看着像真数据。
+        raw20 += [float("nan")] * (n_inten-len(raw20))
         if self.fnirs_version == 1:
             raw20[12:] = [float("nan")] * 8  # 01 的后四槽不是物理采样
             for channel in range(6):
@@ -1493,7 +1501,10 @@ class Monitor14(QtWidgets.QMainWindow):
             t_host_s=t, t_abs_ms=int(ts_abs_ms or 0),
             eeg_uv=[float(v) for v in (eeg_uv or [])],
             fnirs_raw=contract.unnest_raw(raw20),
-            fnirs_intensity=(None if self.fnirs_version else
+            # 光强列只在"能换算成物理量"时才写：固件原始码(fnirs_version>0)、
+            # 或 lux_per_lsb 未定标时，一律留空 —— 拿占位系数乘出来的数不是实测光强。
+            fnirs_intensity=(None if (self.fnirs_version or
+                                      not getattr(self, "optical_calibrated", False)) else
                              [round(v*self.lux_per_lsb, 4) for v in raw20]),
             od=list(getattr(self, "_last_od", None) or []) or None,   # 已建基线即写真值
             hbo=_by_ch(hbo),
@@ -1618,11 +1629,16 @@ class Monitor14(QtWidgets.QMainWindow):
         # 设备复位会让单调毫秒跳变，回退到合成时间，绝不在 CSV 里留下倒退的时间轴。
         self._t_synth += 1.0 / max(1.0, float(self.fs_eeg))
         # t_dev_ms=0 是合法的设备上电第 0 ms，不能用真值判断当作"没提供"
+        device_time = (t_dev_ms is not None) or bool(ts_abs_ms and ts_abs_ms > 0)
         t_sample = (float(t_dev_ms) / 1000.0 if t_dev_ms is not None else
                     (float(ts_abs_ms) / 1000.0 if ts_abs_ms and ts_abs_ms > 0
                      else self._t_synth))
         if t_sample + 1.0 < getattr(self, "_t_sampling_prev", -1e18):
             t_sample = self._t_synth
+            device_time = False
+        # 横轴时刻来自设备还是本地按帧数推算，状态栏要标出来 ——
+        # 文本链路没有设备时间戳，那一列是推算的，不能当成实测时间。
+        self._t_axis_synth = not device_time
         self._t_sampling_prev = t_sample
         self._t_sampling = t_sample
         # eeg_n 是"本帧实际带了几路 EEG"。文本链路每行只有 1 个数时传 1,
@@ -1664,7 +1680,10 @@ class Monitor14(QtWidgets.QMainWindow):
         B_eeg = self.buf_eeg.shape[1]
         if self._n_eeg > B_eeg and (self._n_eeg - 1) % B_eeg == 0:
             self._hist_eeg.push_full(self.buf_eeg, 0)
-        self.buf_eeg = np.roll(self.buf_eeg, -1, axis=1); self.buf_eeg[:, -1] = eeg_uv
+        # 原地左移，不用 np.roll：roll 每帧新分配一份 4×15000 的数组，
+        # 500 SPS 下等于每秒 240 MB 垃圾、7% 单核，GC 一来界面就抖。
+        self.buf_eeg[:, :-1] = self.buf_eeg[:, 1:]
+        self.buf_eeg[:, -1] = eeg_uv
         # 有真实光强就用真实值算 ΔHbO/ΔHbR; 算不出来(基线未建完/坏道)沿用入参(通常为 0)
         _d = None if firmware_fnirs else self._derive_fnirs(raw)
         if _d is not None:
@@ -1681,32 +1700,40 @@ class Monitor14(QtWidgets.QMainWindow):
         self.buf_hbo[:, fn_col] = hbo
         self.buf_hbr[:, fn_col] = hbr
         if raw is not None:
-            self.buf_raw = np.roll(self.buf_raw, -1, axis=1); self.buf_raw[:, -1] = raw
+            # 只保留质控需要的最近 50 帧，避免每帧搬移 20×3000 的整块数组。
+            self.raw_tail.append(list(raw))
         if acc_xyz is not None or gyro_xyz is not None:
             if not hasattr(self, "buf_imu"):
-                self.buf_imu = np.zeros((6, int(100.0*30)))
+                self.buf_imu = np.full((6, int(100.0*30)), np.nan)
             self.buf_imu = np.roll(self.buf_imu, -1, axis=1)
-            ax = list(acc_xyz) if acc_xyz is not None else [0.0, 0.0, 1.0]
-            gx = list(gyro_xyz) if gyro_xyz is not None else [0.0, 0.0, 0.0]
+            # 缺哪一路就写 NaN。旧实现补 (0,0,1g)/(0,0,0)，姿态算法会把它
+            # 当成"静止"，等于凭空造出一个运动学结论。
+            ax = list(acc_xyz) if acc_xyz is not None else [np.nan] * 3
+            gx = list(gyro_xyz) if gyro_xyz is not None else [np.nan] * 3
             self.buf_imu[:, -1] = ax + gx
-            if hasattr(self, "motion_panel"):
-                try: self.motion_panel.push(np.array(ax), np.array(gx))
+            # 没有加速度就没有姿态可算，不推面板（面板会一直显示"等待姿态数据"）
+            if hasattr(self, "motion_panel") and acc_xyz is not None:
+                try:
+                    self.motion_panel.push(np.array(ax, dtype=float),
+                                           None if gyro_xyz is None else np.array(gx, dtype=float))
                 except Exception: pass
         self._rec_row(seq, eeg_uv, None if firmware_fnirs else hbo,
                       None if firmware_fnirs else hbr, acc_xyz, gyro_xyz,
                       raw=raw, battery=battery,
                       ts_abs_ms=ts_abs_ms, event_type=event_type, event_ts=event_ts,
                       t_sample=t_sample)
-        # S9: 全部由现有EEG/fNIRS算出, ≥1Hz刷新 (每25帧≈1Hz), 推面板+存CSV/XDF
+        # S9: 全部由真实 EEG/fNIRS 算出, ≥1Hz刷新 (每25帧≈1Hz), 推面板+存CSV/XDF
         try:
             if not hasattr(self, "_sm"):
                 from band_power import StateMetrics
                 self._sm = StateMetrics()
-                self._metrics = {"brain_active": 50.0, "brain_relax": 50.0,
-                                 "focus": 50.0, "hr_bpm": 70.0}
-                self.buf_met = np.zeros((4, 600))
+                self._metrics = {"brain_active": None, "brain_relax": None,
+                                 "focus": None, "hr_bpm": None}
+                self.buf_met = np.full((4, 600), np.nan)   # NaN=未算出, 不是 0
             import numpy as _np
-            ppg = float(_np.mean(raw)) if raw is not None else 1000.0
+            # 没有真实原始光强就没有 PPG: 传 NaN 让算法跳过这一路，
+            # 不再补 1000.0 的假值 —— 旧写法的心率是在假 PPG 上算出来的。
+            ppg = float(_np.mean(raw)) if raw is not None else float("nan")
             if not getattr(self, "unit_unknown", False):
                 self._sm.push(float(list(eeg_uv)[0]), float(_np.mean(hbo)),
                               float(_np.mean(hbr)), ppg)
@@ -1716,13 +1743,17 @@ class Monitor14(QtWidgets.QMainWindow):
             try:
                 self._metrics.update(self._sm.compute())
                 self.buf_met = _np.roll(self.buf_met, -1, axis=1)
-                self.buf_met[:, -1] = [self._metrics["brain_active"], self._metrics["brain_relax"],
-                                        self._metrics["focus"], self._metrics["hr_bpm"]]
+                keys = ("brain_active", "brain_relax", "focus", "hr_bpm")
+                self.buf_met[:, -1] = [_np.nan if self._metrics[k] is None
+                                       else float(self._metrics[k]) for k in keys]
                 if hasattr(self, "metrics_panel"):
                     try:
                         m = self._metrics
+                        hr = m["hr_bpm"]
                         self.metrics_panel.push(m["brain_active"], m["brain_relax"],
-                                                m["focus"], m["hr_bpm"] / 220 * 100, m["hr_bpm"])
+                                                m["focus"],
+                                                None if hr is None else hr / 220 * 100,
+                                                hr)
                     except Exception:
                         pass
             except Exception:
@@ -1730,13 +1761,31 @@ class Monitor14(QtWidgets.QMainWindow):
         if self._recv % 25 == 0:
             from quality import eeg_contact, fnirs_flags, fnirs_levels
             try:
-                self.eeg_quality = eeg_contact(self.buf_eeg[:, -500:])
+                # 只拿真实采到的样本算接触质量：缓冲区开头的 0 是没数据时的填充，
+                # 把它们算进 RMS 会把"还没采到"误判成"接触差"（假阴性）。
+                n_real = int(min(max(0, self._recv), 500))
+                if n_real <= 0:
+                    self.eeg_quality = ["--"] * self.n_eeg
+                else:
+                    q = eeg_contact(self.buf_eeg[:, -n_real:])
+                    # 本帧没带这一路 EEG（文本链路只传 1 路）就写 "--"，
+                    # 不能拿补 0 的通道去判质量。
+                    self.eeg_quality = [q[i] if self._ch_ok[i] else "--"
+                                        for i in range(self.n_eeg)]
                 if firmware_fnirs:
                     self.fnirs_quality = ["未标定"] * 10
                     self._fnirs_levels = []
+                elif not self.raw_tail:
+                    self.fnirs_quality = ["--"] * 10      # 没有原始光强就不判
+                    self._fnirs_levels = []
                 else:
                     # 质控按十个通道计算，两个波长先取均值。
-                    r = self.buf_raw[:, -50:]
+                    # 用 50 帧零基线补齐，保持旧 buf_raw[:, -50:] 的口径。
+                    n_raw = contract.N_FNIRS * len(contract.FNIRS_WLS)
+                    r = np.zeros((n_raw, 50), dtype=float)
+                    vals = np.asarray(self.raw_tail, dtype=float).T
+                    take = min(vals.shape[1], r.shape[1])
+                    r[:, -take:] = vals[:, -take:]
                     if r.shape[0] == contract.N_FNIRS * len(contract.FNIRS_WLS):
                         r = r.reshape(contract.N_FNIRS, len(contract.FNIRS_WLS), -1).mean(axis=1)
                     self.fnirs_quality = fnirs_flags(r)
@@ -1756,14 +1805,22 @@ class Monitor14(QtWidgets.QMainWindow):
         return self._loss_window_lost / (self._loss_window_lost + n)
 
     def loss_text(self) -> str:
-        """丢包率文案唯一出处：波形区状态栏和主窗口链路行共用。"""
-        rw = self._window_loss_rate()
-        rw_s = "--" if rw is None else f"{rw:.1%}"
+        """丢包率文案唯一出处：只显示累计 seq 缺口率。"""
         cumulative = self._lost / max(1, self._lost + self._recv)
-        return f"近{LOSS_WINDOW_FRAMES}帧丢包 {rw_s} | 累计丢包 {cumulative:.1%}"
+        return f"丢包率 {cumulative:.1%}"
+
+    def recent_loss_text(self) -> str:
+        """瞬时丢帧率：最近 LOSS_WINDOW_FRAMES 帧(500 SPS ≈ 1 秒)的 seq 缺口率。
+
+        必须和 loss_text() 的累计平均分开看：累计值一旦被一次启动抖动污染，
+        之后几十秒都会挂着那个数，现场没法判断"现在还在不在丢"。这个窗口值
+        只反映最近 1 秒，为 0 就说明当下链路是干净的。
+        """
+        w = self._window_loss_rate()
+        return "瞬时丢包 --" if w is None else f"瞬时丢包 {w:.1%}"
 
     def _refresh_status(self):
-        """状态栏：累计帧、窗口/累计丢包率、fNIRS 状态、电量。"""
+        """状态栏：累计帧、丢包率、fNIRS 状态、电量。"""
         loss_s = self.loss_text()
         bat = f"{self.battery_pct:.0f}%" if self.battery_pct >= 0 else "--%"
         # 解析不出时把固件回包原文带上：现场一眼分清"没回包"和"回了但格式不认识"。
@@ -1783,6 +1840,9 @@ class Monitor14(QtWidgets.QMainWindow):
             head = (f"帧率 {fps_s} | 累计帧 {self._recv} | {loss_s}"
                     f" | 量程±{self.eeg_scale:.0f}{unit}")
         self.lbl.setText(f"{head} | fNIRS {self.fnirs_state()} | 电量 {bat}")
+        # 横轴时刻是推算的就说清楚：文本链路没有设备时间戳，不能让人当成实测时间
+        if getattr(self, "_t_axis_synth", False):
+            self.lbl.setText(self.lbl.text() + " | 时间轴 本机推算(无设备时间戳)")
         self._refresh_quality()
 
     _Q_COLOR = {"好": "#2e7d32", "接触差": "#e08a00", "坏道": "#c62828",
@@ -1803,12 +1863,16 @@ class Monitor14(QtWidgets.QMainWindow):
         eeg = " ".join(seg(self.eeg_names[i] if i < len(self.eeg_names) else f"EEG{i+1}", s)
                        for i, s in enumerate(self.eeg_quality))
         # fNIRS 通道多, 只把非"正常"的点名, 正常的给个计数
-        bad = [(i + 1, s) for i, s in enumerate(self.fnirs_quality) if s != "正常"]
-        if bad:
-            fs = " ".join(seg(f"CH{n}", s) for n, s in bad)
-            fs = f"正常 {len(self.fnirs_quality) - len(bad)}/{len(self.fnirs_quality)} | {fs}"
+        if set(self.fnirs_quality) <= {"--", "未标定"}:
+            # 全是"--/未标定"就是还没有判据结果，不能说成"正常 0/10"
+            fs = seg("未判定", self.fnirs_quality[0] if self.fnirs_quality else "--")
         else:
-            fs = f'<span style="color:{c["正常"]}">全部正常 {len(self.fnirs_quality)}/{len(self.fnirs_quality)}</span>'
+            bad = [(i + 1, s) for i, s in enumerate(self.fnirs_quality) if s != "正常"]
+            if bad:
+                fs = " ".join(seg(f"CH{n}", s) for n, s in bad)
+                fs = f"正常 {len(self.fnirs_quality) - len(bad)}/{len(self.fnirs_quality)} | {fs}"
+            else:
+                fs = f'<span style="color:{c["正常"]}">全部正常 {len(self.fnirs_quality)}/{len(self.fnirs_quality)}</span>'
         line = f"<b>EEG</b> {eeg} &nbsp;|&nbsp; <b>fNIRS</b> {fs}"
         if self._quality_error:
             self.lbl_quality.setText(line + f"<br><span style='color:#c62828'>{self._quality_error}</span>")
@@ -1833,7 +1897,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self.buf_eeg[:] = 0.0
         self.buf_hbo[:] = 0.0
         self.buf_hbr[:] = 0.0
-        self.buf_raw[:] = 0.0
+        self.raw_tail.clear()
         self._hist_eeg.clear()
         self._hist_hbo.clear()
         self._hist_hbr.clear()
@@ -1852,6 +1916,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._seq_resets = 0
         self._loss_window.clear()
         self._loss_window_lost = 0
+        self._ui_max_batch = 0
         self._n_eeg = 0               # 换源后绝对时间从 0 重新算
         self._n_fn = 0
         self._x_left = 0.0
@@ -1864,6 +1929,14 @@ class Monitor14(QtWidgets.QMainWindow):
         self.eeg_quality = ["--"] * self.n_eeg
         self.fnirs_quality = ["--"] * 10
         self._fnirs_levels = []
+        self._t_axis_synth = False
+        # 换源后指标一并清空: 上一台设备/上一段数据的 50 分不能留在面板上
+        self._metrics = {"brain_active": None, "brain_relax": None,
+                         "focus": None, "hr_bpm": None}
+        if hasattr(self, "_sm"):
+            del self._sm
+        if hasattr(self, "buf_met"):
+            self.buf_met[:] = np.nan
 
     def detach_receiver(self):
         """断开数据源：之后不再产生任何数据（不造数）。"""
@@ -1926,8 +1999,13 @@ class Monitor14(QtWidgets.QMainWindow):
         if not frozen and self._receiver is not None:
             # 实机/录播: 每节拍取帧并push, 解析(帧头/seq/μV折算/事件)在receivers+device_frame里做
             try:
-                for fr in self._receiver.poll_frames():
+                batch = self._receiver.poll_frames()
+                for fr in batch:
                     self.push_frame(*fr) if isinstance(fr, tuple) else self.push_frame(**fr)
+                # 一拍最多推进多少帧：正常应≈帧率/25。远大于它说明数据是成批到的，
+                # 波形就会"停一下再猛跳"，这是区分链路成批和绘制太慢的直接证据。
+                if len(batch) > self._ui_max_batch:
+                    self._ui_max_batch = len(batch)
             except Exception as e:
                 # 以前这里是 except: pass —— 帧处理一抛异常就整条链静默停摆,
                 # 界面上还是"在跑", 实际一帧没进、一行没存。现在至少报出来。

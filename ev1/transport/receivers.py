@@ -44,9 +44,15 @@ def parse_battery_reply(line: bytes) -> tuple[float, str]:
     但文档未给出百分比字段名。2026-11-30 现场更正：`read_result=8` **不是**
     电量信息，不能当 8%。这里只认明确带 `%` 的数值（如 soc=76% / 76%）；
     `read_result`、mV、裸数字一律返回 -1 并保留原文，绝不猜数值。
+
+    字段优先级固定为 `soc=` → `pct=` → 行内第一个带 % 的数。2026-12-01 现场
+    出现 `soc=0%`：0 是合法取值，不能当解析失败吞掉，但也不能盲信 —— 是否
+    可信由 `contract.battery_conflict_text()` 用 vbat 交叉校验后交给现场判断。
     """
     text = line.decode("ascii", "replace").strip()
-    m = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
+    m = (re.search(r"\bsoc\s*=\s*(\d+(?:\.\d+)?)\s*%", text, re.I)
+         or re.search(r"\bpct\s*=\s*(\d+(?:\.\d+)?)\s*%", text, re.I)
+         or re.search(r"(\d+(?:\.\d+)?)\s*%", text))
     if not m:
         return -1.0, text
     v = float(m.group(1))
@@ -246,7 +252,8 @@ class EspUdpReceiver(_ByteReceiver):
 
     kind = "udp-eeg"
 
-    def __init__(self, target_ip: str, port: int = 5000, bufsize: int = MAX_DGRAM):
+    def __init__(self, target_ip: str, port: int = 5000, bufsize: int = MAX_DGRAM,
+                 status_com: Optional[str] = None, status_baud: int = 921600):
         super().__init__(bufsize)
         try:
             self.target_ip = str(ipaddress.IPv4Address(target_ip))
@@ -265,6 +272,9 @@ class EspUdpReceiver(_ByteReceiver):
         self.foreign_packets = 0
         self.port_unreachable = 0
         self.reconnects = 0
+        #: UDP 定点续传：发/收统计均由这里唯一计数，界面只读。
+        self.nack_sent = 0
+        self.nack_send_fail = 0
         self.last_send_fail = None
         self.last_dropped = None
         self._last_hello = 0.0
@@ -274,6 +284,47 @@ class EspUdpReceiver(_ByteReceiver):
         self._streaming = False
         #: 内核实际给的接收缓冲字节数; start() 后回读。
         self.rcvbuf = 0
+        #: UDP 只传 EEG；电量/下位机丢包仍走 USART1，这里挂一个只读状态串口。
+        self.status_probe = (StatusSerialProbe(status_com, status_baud)
+                             if status_com else None)
+
+    @property
+    def battery_pct(self) -> float:
+        return self.status_probe.battery_pct if self.status_probe else -1.0
+
+    @property
+    def battery_raw(self) -> str:
+        return self.status_probe.battery_raw if self.status_probe else ""
+
+    @property
+    def query_error(self) -> str:
+        return self.status_probe.query_error if self.status_probe else ""
+
+    def request_replay(self, start_seq: int, end_seq: int) -> bool:
+        """发 `NACK,start,end` 请求固件按帧序号补传，返回是否真的发出。
+
+        格式依据《燃元PCB上下位机通信20261123》V00R01:279-281 与
+        esp_communication_test.py:360：ASCII、无行结束符、发到 HELLO 同一目标。
+        失败必须计数，不静默吞掉。
+        """
+        if not self.running or self._sk is None:
+            self.nack_send_fail += 1
+            return False
+        payload = f"NACK,{int(start_seq) & 0xFFFFFFFF},{int(end_seq) & 0xFFFFFFFF}".encode("ascii")
+        before = self.error
+        self._send(payload)
+        if self.error is not None and self.error != before:
+            self.nack_send_fail += 1
+            return False
+        self.nack_sent += 1
+        return True
+
+    def request_battery(self) -> str:
+        """右下角链路行与串口口径一致：通过控制串口发 BAT READ。"""
+        if self.status_probe is None:
+            return "电量 --%（UDP 模式未指定控制串口，无法查下位机）"
+        self.status_probe.request_battery()
+        return "已发 BAT READ，等待新回包（旧诊断已清除）"
 
     def _wireless_ip(self) -> str:
         """只选与 ESP 同网段、已连接的无线 IPv4，避免双网卡时走有线。"""
@@ -352,6 +403,8 @@ class EspUdpReceiver(_ByteReceiver):
         self.error = None
         self._hello(reset_tests=True)
         threading.Thread(target=self._loop, daemon=True, name="esp-udp-rx").start()
+        if self.status_probe is not None:
+            self.status_probe.start()
 
     def _loop(self) -> None:
         sk = self._sk
@@ -422,15 +475,26 @@ class EspUdpReceiver(_ByteReceiver):
                      "foreign_packets": self.foreign_packets,
                      "port_unreachable": self.port_unreachable,
                      "reconnects": self.reconnects,
+                     "nack_sent": self.nack_sent,
+                     "nack_send_fail": self.nack_send_fail,
                      "rcvbuf": self.rcvbuf,
                      "mcu_send_fail": self.last_send_fail,
                      "mcu_dropped": self.last_dropped})
+        if self.status_probe is not None:
+            # 状态串口的字段覆盖 UDP 测试包里的顺带值；与串口模式同一口径。
+            probe = self.status_probe.stats()
+            probe_dropped = probe.pop("mcu_dropped", None)
+            info.update(probe)
+            if probe_dropped is not None:
+                info["mcu_dropped"] = probe_dropped
         return info
 
     def stop(self) -> None:
         if self.running and self._sk is not None and self.test_sequences:
             self._send(b"STOP")
         super().stop()
+        if self.status_probe is not None:
+            self.status_probe.stop()
         self.phase = "已断开"
 
 
@@ -570,6 +634,64 @@ class TcpClientReceiver(_ByteReceiver):
         return d
 
 
+def _extract_status_fields(data: bytes, tail: bytes):
+    """从混有二进制帧的字节流里摘 ASCII 状态回包。
+
+    串口链路和 UDP 模式的“只读状态串口”共用这里，避免两处复制前缀/校验规则。
+    返回 ``(新tail, bat_raw, pct, status_raw, dropped)``；后四项为 None 表示本块
+    没有对应回包，调用方不要覆盖上一次状态。
+    """
+    buf = tail + data
+    lines = buf.split(b"\n")
+    new_tail = lines[-1][-256:]
+    bat_raw = None
+    pct = None
+    status_raw = None
+    dropped = None
+    for line in lines[:-1]:
+        line = line.strip(b"\r")
+        # 回包常紧贴在上一帧二进制尾巴后，不能在行首死等命令前缀。
+        for prefix in (BAT_REPLY_PREFIX, EEG_REPLY_PREFIX):
+            i = line.find(prefix)
+            if i < 0:
+                continue
+            chunk = line[i:]
+            if any(c < 0x20 or c > 0x7E for c in chunk):
+                continue
+            text = chunk.decode("ascii", "replace").strip()
+            if prefix == BAT_REPLY_PREFIX:
+                pct, _ = parse_battery_reply(chunk)
+                bat_raw = text
+            else:
+                dropped, _ = parse_status_reply(chunk)
+                status_raw = text
+    return new_tail, bat_raw, pct, status_raw, dropped
+
+
+def _open_serial_handle(com: str, baud: int):
+    """只打开串口句柄，不改下位机输出模式。失败抛中文 LinkError。"""
+    try:
+        import serial  # 延迟导入: 没装 pyserial 也不影响 WiFi 链路
+    except ImportError as e:
+        raise LinkError("缺少 pyserial, 无法使用 Type-C 串口链路: pip install pyserial") from e
+    try:
+        return serial.Serial(com, baud, timeout=0.2, write_timeout=2)
+    except Exception as e:  # noqa: BLE001 - pyserial 抛的异常类型很杂
+        raw = str(e)
+        # Windows 串口是独占的: 别的程序正开着这个口时报的是 PermissionError,
+        # 现场最常见的元凶就是 VOFA+ / 串口助手 / 另一个上位机实例。
+        if "PermissionError" in raw or "拒绝访问" in raw:
+            why = (f"串口 {com} 被占用（拒绝访问）。"
+                   f"同一个口只能被一个程序打开：请关掉 VOFA+/串口助手/"
+                   f"或另一个上位机实例后重试。")
+        elif "FileNotFoundError" in raw or "找不到" in raw:
+            why = (f"串口 {com} 不存在。线没插好，或口名不是这个"
+                   f"（在设备管理器 → 端口(COM 和 LPT) 里看实际编号）。")
+        else:
+            why = f"串口 {com} 打不开。"
+        raise LinkError(f"{why} 原始错误: {raw}") from e
+
+
 class SerialReceiver(_ByteReceiver):
     """Type-C(USB转串口) 有线链路。需 pyserial。"""
 
@@ -598,28 +720,8 @@ class SerialReceiver(_ByteReceiver):
         self._query_idx = 0          # 探测阶段轮换 POLL_COMMANDS，避免连发同一条
 
     def _open(self):
-        """打开串口。失败抛 LinkError(中文原因); 重连路径自行吞掉并重试。"""
-        try:
-            import serial  # 延迟导入: 没装 pyserial 也不影响 WiFi 链路
-        except ImportError as e:
-            raise LinkError("缺少 pyserial, 无法使用 Type-C 串口链路: pip install pyserial") from e
-        try:
-            ser = serial.Serial(self.com, self.baud, timeout=0.2, write_timeout=2)
-        except Exception as e:  # noqa: BLE001 - pyserial 抛的异常类型很杂
-            raw = str(e)
-            # Windows 串口是独占的: 别的程序正开着这个口时报的是 PermissionError,
-            # 现场最常见的元凶就是 VOFA+ / 串口助手 / 另一个上位机实例。
-            # 只说"拒绝访问"没人猜得到要去关 VOFA, 所以按 errno 给下一步。
-            if "PermissionError" in raw or "拒绝访问" in raw:
-                why = (f"串口 {self.com} 被占用（拒绝访问）。"
-                       f"同一个口只能被一个程序打开：请关掉 VOFA+/串口助手/"
-                       f"或另一个上位机实例后重试。")
-            elif "FileNotFoundError" in raw or "找不到" in raw:
-                why = (f"串口 {self.com} 不存在。线没插好，或口名不是这个"
-                       f"（在设备管理器 → 端口(COM 和 LPT) 里看实际编号）。")
-            else:
-                why = f"串口 {self.com} 打不开。"
-            raise LinkError(f"{why} 原始错误: {raw}") from e
+        """打开串口并切到 EEG UART 输出。失败抛 LinkError(中文原因)。"""
+        ser = _open_serial_handle(self.com, self.baud)
         try:
             _send_eeg_command(ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0", 3.0)
             _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON", 3.0)
@@ -641,39 +743,17 @@ class SerialReceiver(_ByteReceiver):
                          daemon=True, name="serial-rx").start()
 
     def _consume_bytes(self, d: bytes) -> None:
-        """从混有 AA55 帧的字节流里摘出 ASCII 状态回包。
-
-        协议允许帧间夹控制文本；只认可打印 ASCII 诊断行，跨 read() 的半行留在
-        tail 里等下一块。二进制采样值里也可能有 0x0A，所以整行必须是可打印
-        ASCII 才收，避免把 EEG 数据当回包。回包常贴在上一帧二进制尾后，故用
-        find() 在行内定位命令前缀，不死等行首。
-        """
-        buf = self._ascii_tail + d
-        lines = buf.split(b"\n")
-        self._ascii_tail = lines[-1][-256:]
-        for line in lines[:-1]:
-            line = line.strip(b"\r")
-            # 回包常紧贴在上一帧的二进制尾巴后，不能在行首死等命令前缀，
-            # 也不能因行首有二进制残片就整行丢掉。按命令前缀切出片段，
-            # 只校验片段本身是可打印 ASCII —— 避免把 EEG 数据当回包。
-            for prefix in (BAT_REPLY_PREFIX, EEG_REPLY_PREFIX):
-                i = line.find(prefix)
-                if i < 0:
-                    continue
-                chunk = line[i:]
-                if any(c < 0x20 or c > 0x7E for c in chunk):
-                    continue
-                text = chunk.decode("ascii", "replace").strip()
-                if prefix == BAT_REPLY_PREFIX:
-                    # BAT READ 回包：取明确带 % 的电量；无 % 时保留原文给现场核对。
-                    pct, _ = parse_battery_reply(chunk)
-                    self.battery_raw = text
-                    self.battery_pct = pct
-                else:  # EEG STATUS 回包：dropped=链路丢样数
-                    dropped, _ = parse_status_reply(chunk)
-                    self.status_raw = text
-                    if dropped is not None:
-                        self.mcu_dropped = dropped
+        """从混有 AA55 帧的字节流里摘出 ASCII 状态回包。"""
+        tail, bat_raw, pct, status_raw, dropped = _extract_status_fields(
+            d, self._ascii_tail)
+        self._ascii_tail = tail
+        if bat_raw is not None:
+            self.battery_raw = bat_raw
+            self.battery_pct = pct
+        if status_raw is not None:
+            self.status_raw = status_raw
+            if dropped is not None:
+                self.mcu_dropped = dropped
 
     def _query_commands(self, ser, force_battery: bool = False) -> None:
         """在同一句柄上轮换发 BAT READ / EEG STATUS；回包由 _consume_bytes 解析。
@@ -752,6 +832,13 @@ class SerialReceiver(_ByteReceiver):
                 self.error = None
                 break
 
+    def request_battery(self) -> None:
+        """UI 点“读电量”：下一轮轮询立刻发 BAT READ，并清掉旧回包。"""
+        self._last_query_t = 0.0
+        self._force_battery = True
+        self.battery_raw = ""
+        self.battery_pct = -1.0
+
     def stats(self) -> dict:
         d = super().stats()
         d.update({
@@ -774,6 +861,127 @@ class SerialReceiver(_ByteReceiver):
                 pass
 
 
+class StatusSerialProbe(_ByteReceiver):
+    """UDP/WiFi 模式下的只读状态串口。
+
+    `BAT READ` / `EEG STATUS` 是 USART1 命令；ESP8285 的 UDP 端口只传 EEG 数据，
+    不接这些命令。这里额外打开“控制串口”，但**绝不发** `EEG OUTPUT UART/ON`，
+    所以不会把已经切到 UDP 的输出模式抢回串口。
+    """
+
+    kind = "serial-status"
+
+    def __init__(self, com: str, baud: int = 921600, bufsize: int = MAX_DGRAM,
+                 retry_s: float = 2.0):
+        super().__init__(bufsize)
+        self.com = str(com or "").strip()
+        self.baud = int(baud)
+        self.retry_s = float(retry_s)
+        self._ascii_tail = b""
+        self.battery_pct = -1.0
+        self.battery_raw = ""
+        self.mcu_dropped = None
+        self.status_raw = ""
+        self.query_error = ""
+        self.last_query = ""
+        self._force_battery = False
+        self._last_query_t = 0.0
+        self._query_idx = 0
+
+    def start(self) -> None:
+        if self.running or not self.com:
+            return
+        self.running = True
+        self.error = None
+        threading.Thread(target=self._supervise, daemon=True,
+                         name="serial-status").start()
+
+    def _supervise(self) -> None:
+        while self.running:
+            try:
+                ser = _open_serial_handle(self.com, self.baud)
+            except LinkError as exc:
+                # 没有这个串口也不许影响 UDP EEG：错误写进状态，界面可见。
+                self.query_error = str(exc)
+                deadline = time.monotonic() + self.retry_s
+                while self.running and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                continue
+            self.query_error = ""
+            try:
+                self._read_loop(ser)
+            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+                if self.running:
+                    self.query_error = f"状态串口读取中断: {exc}"
+            finally:
+                try:
+                    ser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if not self.running:
+                return
+            deadline = time.monotonic() + self.retry_s
+            while self.running and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+    def _read_loop(self, ser) -> None:
+        self._last_query_t = 0.0
+        while self.running:
+            now = time.monotonic()
+            if (now - self._last_query_t >= STATUS_QUERY_INTERVAL_S or
+                    self._force_battery):
+                self._last_query_t = now
+                force = self._force_battery
+                self._force_battery = False
+                self._query_commands(ser, force_battery=force)
+            n = ser.in_waiting or 1
+            d = ser.read(min(n, self.bufsize))
+            if not d:
+                continue
+            tail, bat_raw, pct, status_raw, dropped = _extract_status_fields(
+                d, self._ascii_tail)
+            self._ascii_tail = tail
+            if bat_raw is not None:
+                self.battery_raw = bat_raw
+                self.battery_pct = pct
+            if status_raw is not None:
+                self.status_raw = status_raw
+                if dropped is not None:
+                    self.mcu_dropped = dropped
+
+    def _query_commands(self, ser, force_battery: bool = False) -> None:
+        cmd = (b"BAT READ\r\n" if force_battery else
+               POLL_COMMANDS[self._query_idx % len(POLL_COMMANDS)])
+        if not force_battery:
+            self._query_idx += 1
+        try:
+            ser.write(cmd)
+            ser.flush()
+            self.query_error = ""
+            self.last_query = cmd.decode("ascii", "replace").strip()
+        except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+            self.query_error = f"{cmd.decode().strip()} 发送失败: {exc}"
+
+    def request_battery(self) -> None:
+        self._last_query_t = 0.0
+        self._force_battery = True
+        self.battery_raw = ""
+        self.battery_pct = -1.0
+
+    def stats(self) -> dict:
+        return {
+            "battery_pct": self.battery_pct,
+            "battery_raw": self.battery_raw,
+            "mcu_dropped": self.mcu_dropped,
+            "status_raw": self.status_raw,
+            "query_error": self.query_error,
+            "last_query": self.last_query,
+        }
+
+    def stop(self) -> None:
+        super().stop()
+
+
 def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",
                   com: str = "COM3", baud: int = 921600,
                   target_ip: Optional[str] = None) -> _ByteReceiver:
@@ -781,7 +989,9 @@ def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",
     p = (proto or "udp").lower()
     if p == "udp":
         if target_ip:
-            return EspUdpReceiver(target_ip=target_ip, port=port)
+            # com/baud 只用于状态查询(BAT READ/EEG STATUS)，不会切走 UDP 输出。
+            return EspUdpReceiver(target_ip=target_ip, port=port,
+                                  status_com=com, status_baud=baud)
         return UdpReceiver(port=port, host=host)
     if p == "tcp":
         return TcpReceiver(port=port, host=host)
