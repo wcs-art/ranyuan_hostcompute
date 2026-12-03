@@ -17,7 +17,10 @@ def _chunk(tag: int, stream_id: Optional[int], payload: bytes) -> bytes:
 
 _HDR = '<?xml version="1.0"?><info><version>1.0</version></info>'
 
-def _stream_xml(name: str, stype: str, nch: int, fs: float, fmt: str, labels: list[str]) -> bytes:
+def _stream_xml(name: str, stype: str, nch: int, fs: float, fmt: str,
+                labels: Optional[list[str]] = None) -> bytes:
+    if labels is None:
+        labels = [f"ch{i+1}" for i in range(nch)]
     chs = "".join(f"<channel><label>{l}</label></channel>" for l in labels)
     return (f'<?xml version="1.0"?><info><name>{name}</name><type>{stype}</type>'
             f"<channel_count>{nch}</channel_count><nominal_srate>{fs}</nominal_srate>"
@@ -40,7 +43,7 @@ def write_xdf(path: Union[str, Path], streams: dict, clock_offsets: Optional[dic
         ts_arr = val[4] if len(val) > 4 else None
         data = np.asarray(data, dtype=np.float32)
         nch, n = data.shape
-        labels = [f"ch{i+1}" for i in range(nch)]
+        labels = val[5] if len(val) > 5 and val[5] else [f"ch{i+1}" for i in range(nch)]
         buf += _chunk(2, sid, _stream_xml(name, stype, nch, fs, "float32", labels))
         step = 1.0/fs if fs > 0 else 0.02
         samp = bytearray(_varlen(n))

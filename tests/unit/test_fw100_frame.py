@@ -73,7 +73,7 @@ class FirmwareFrameTest(unittest.TestCase):
     def test_default_settings_match_firmware(self):
         options = parse_argv([])
         self.assertEqual((options["source"], options["proto"], options["protocol"],
-                          options["baud"]), ("real", "serial", "fw100", 921600))
+                          options["baud"]), ("real", "serial", "fw100", 3000000))
 
     def test_dark_and_optical_versions_share_eeg_layout(self):
         dark = device_frame.pack_frame(

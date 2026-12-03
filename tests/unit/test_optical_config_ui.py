@@ -120,3 +120,83 @@ def test_invalid_coefficient_is_visible_not_silently_dropped(app, isolated_cfg):
     with pytest.raises(ValueError, match="dpf_760"):
         w._save_optical_config(fields, cks)
     assert isolated_cfg.read_text(encoding="utf-8") == before, "非法值不得落盘"
+
+
+def test_dialog_shows_dpf_formula_from_config(app, isolated_cfg):
+    """[规格] 用户打开「光学系数设置」必须能看到公式、系数、出处与启用状态。"""
+    w = monitor_14ch.Monitor14()
+    dlg, fields, cks = w._optical_config_dialog()
+    cfg = config_loader.load_fnirs_calibration()
+    info = dlg.findChild(QtWidgets.QLabel, "dpf_model_info")
+    assert info is not None, "界面里没有 DPF 公式信息区"
+    text = info.text()
+    # 界面把公式在运算符处折成两行以便排版；还原后必须与配置里的公式逐字一致。
+    assert cfg["dpf_model"]["formula"] in text.replace("\n         ", " ")
+    for token in ("223.3", "A^0.8493", "5.723e-7", "0.001245", "0.9025"):
+        assert token in text
+    assert "0.8493" in text and "出处：" in text
+    assert "未启用" in text and "年龄未录入" in text
+    assert cfg["dpf_model"]["source"] in info.toolTip(), "完整出处要能悬停查看"
+    # 展示控件不许混进 fields：保存时会把 fields 里的文本当数值写坏配置。
+    assert set(fields) == set(config_loader.MBLL_KEYS) | {"lux_per_lsb"}
+    dlg.close()
+
+
+def test_formula_button_fills_dpf_and_leaves_trace(app, isolated_cfg):
+    """[E2 离屏] 显式填年龄→按公式填入 DPF→点 OK 才落盘，且留来源痕迹。"""
+    w = monitor_14ch.Monitor14()
+    dlg, fields, cks = w._optical_config_dialog()
+    age = dlg.findChild(QtWidgets.QLineEdit, "dpf_age_edit")
+    btn = dlg.findChild(QtWidgets.QPushButton, "dpf_apply_formula_btn")
+    assert age is not None and btn is not None
+    age.setText("25")
+    btn.click()
+    assert float(fields["dpf_760"].text()) == pytest.approx(6.1516, abs=1e-3)
+    assert float(fields["dpf_850"].text()) == pytest.approx(5.0894, abs=1e-3)
+    trace = dlg._dpf_formula_trace
+    assert trace["age_years"] == 25.0
+    assert trace["wavelengths_nm"] == [760.0, 850.0]
+
+    cfg = w._save_optical_config(fields, cks, trace)
+    mb = cfg["mbll"]
+    assert mb["dpf_760"] == pytest.approx(6.1516, abs=1e-3)
+    assert "Scholkmann" in mb["dpf_source"]
+    assert mb["dpf_age_years"] == 25.0
+    assert mb["dpf_wavelengths_nm"] == [760.0, 850.0]
+    assert mb["status"] != "confirmed_by_partner", "公式标定不等于甲方确认"
+    # 年龄是受试者个体参数，绝不写进设备级配置。
+    assert cfg["dpf_model"]["age_years"] is None
+    assert derive.default_params().dpf_760 == pytest.approx(6.1516, abs=1e-3)
+    on_disk = json.loads(isolated_cfg.read_text(encoding="utf-8"))
+    assert on_disk["mbll"]["dpf_source"] == mb["dpf_source"]
+    dlg.close()
+
+
+def test_formula_button_without_age_shows_error(app, isolated_cfg, monkeypatch):
+    """[规格] 缺年龄必须可见报错，不改 DPF 输入框、不产生留痕。"""
+    w = monitor_14ch.Monitor14()
+    dlg, fields, cks = w._optical_config_dialog()
+    before = (fields["dpf_760"].text(), fields["dpf_850"].text())
+    warnings = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning",
+                        lambda *a, **k: warnings.append(a[2] if len(a) > 2 else ""))
+    dlg.findChild(QtWidgets.QLineEdit, "dpf_age_edit").setText("")
+    dlg.findChild(QtWidgets.QPushButton, "dpf_apply_formula_btn").click()
+    assert warnings, "缺年龄必须弹出可见错误"
+    assert (fields["dpf_760"].text(), fields["dpf_850"].text()) == before
+    assert dlg._dpf_formula_trace is None
+    res = dlg.findChild(QtWidgets.QLabel, "dpf_formula_result")
+    assert "计算失败" in res.text()
+    dlg.close()
+
+
+def test_missing_dpf_model_is_shown_not_silent(app, isolated_cfg):
+    """[规格] 公式段读不到要显示原因，不能让整个配置对话框静默退化。"""
+    cfg = json.loads(isolated_cfg.read_text(encoding="utf-8"))
+    cfg.pop("dpf_model")
+    isolated_cfg.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    w = monitor_14ch.Monitor14()
+    dlg, fields, cks = w._optical_config_dialog()   # 不许抛异常
+    err = dlg.findChild(QtWidgets.QLabel, "dpf_model_error")
+    assert err is not None and "dpf_model" in err.text()
+    dlg.close()

@@ -10,6 +10,7 @@ from typing import Optional, Union
 from device_frame import pack_frame, parse_stream
 import device_frame
 import contract
+from receivers import DEFAULT_BAUD
 
 
 # --------------------------------------------------------------------------
@@ -368,7 +369,7 @@ class RealSource(Source):
     kind = "real"
 
     def __init__(self, port: int = 5000, proto: str = "udp", host: str = "0.0.0.0",
-                 com: str = "COM3", baud: int = 921600,
+                 com: str = "COM3", baud: int = DEFAULT_BAUD,
                  raw_dump: Optional[Union[str, Path]] = None,
                  target_ip: Optional[str] = None,
                  udp_replay: bool = True):
@@ -542,7 +543,7 @@ def make_source(kind: str = "real", **kw) -> Source:
             from text_source import TextFileSource
             return TextFileSource(kw["path"])
         from text_source import TextSource
-        return TextSource(com=kw.get("com") or "COM3", baud=kw.get("baud") or 921600,
+        return TextSource(com=kw.get("com") or "COM3", baud=kw.get("baud") or DEFAULT_BAUD,
                           raw_dump=kw.get("raw_dump"))
     if kind in ("text-file", "textfile"):
         from text_source import TextFileSource
@@ -563,7 +564,7 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
     # 避免现场"看到波形在动就以为板子通了"。(2026-11-12)
     out = {"source": "real", "port": 5000, "proto": "serial", "replay": None,
            "extra_cols": False, "headless": False,
-           "host": "0.0.0.0", "target_ip": "", "com": "COM3", "baud": 921600,
+           "host": "0.0.0.0", "target_ip": "", "com": "COM3", "baud": DEFAULT_BAUD,
            "raw_dump": None,
            # 帧布局与 ADS1299 增益: 合同 F2 要求折算系数随增益联动, 所以增益必须是配置项
            "protocol": "fw100", "eeg_gain": 24.0, "eeg_vref": 4.5,

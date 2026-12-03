@@ -5,11 +5,27 @@ import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
 import contract  # 电量回包诊断文案唯一出处
+from monitor_14ch import REC_IDLE, REC_RUNNING, REC_DONE  # 记录三态唯一出处
 
 #: 右下角只显示「瞬时丢包率 | 电量」两字段的链路类型。串口(有线)与 UDP(无线)
 #: 同一个口径：这两个数是现场判断"现在还能不能采"的唯一凭据。
 #: 完整诊断在悬停提示与 [LINK] 日志里，不进这一行。
 COMPACT_LINK_LINKS = ("udp", "udp-eeg", "serial")
+
+#: 初版只交付 14 通道（4 EEG + 10 fNIRS），64 通道入口先隐藏。
+#: 只隐藏按钮、不删 open_64() 与底层 E5 支持：后续要开放时把这里改成 True，
+#: 界面/CSV/帧长仍由 config/run.json 的 eeg_channels 单一决定。
+SHOW_64_BUTTON = False
+
+#: 自动充电策略。
+#: 2026-12-03 E3 现场确认：本版固件「连接即 CHARGE ON」会触发 CHARGE LOCK
+#: 停发 EEG（波形全空），而 BAT READ 回包无 soc=xx% 时自动停充永远不触发，
+#: 上位机侧无解。用户当日改选「关掉自动充电」：连接后不再下发任何 CHARGE
+#: 命令，充电交给硬件 VBUS/PMIC 自己管（插上即充、满电自停）。
+#: 相关链路 _maybe_auto_charge_on/off、_resume_eeg_uart 全部停用但保留代码，
+#: 以后若下位机改成充电不锁 EEG，把这里改回 True 即可。
+AUTO_CHARGE_ON_CONNECT = False
+AUTO_CHARGE_OFF_PCT = 95.0
 
 
 class _ConnectionWorker(QtCore.QThread):
@@ -54,12 +70,24 @@ class _ConnectionWorker(QtCore.QThread):
 
 
 class ClassicMainWindow(QtWidgets.QMainWindow):
-    def __init__(self, protocol=None):
+    def __init__(self, protocol=None, baud=None):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
-        self._base_title = "燃元科技数据采集显示上位机  [build 2026-12-01 link-two-fields]"
+        self._base_title = ("燃元科技数据采集显示上位机"
+                            "  [build 2026-12-03 doc-cmds-fnirs-check]")
+        # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
+        # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
+        if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
+            self._base_title += (f"  [E5 {contract.N_EEG}EEG+{contract.N_FNIRS}fNIRS"
+                                 f" 来自 {contract.EEG_CHANNELS_SOURCE}]")
         self.protocol = protocol        # 来自 config/run.json，经 main() 传入；界面重连时沿用
+        # 波特率也走同一条链：config/run.json -> main() -> 这里。没传时退回
+        # parse_argv 的缺省（receivers.DEFAULT_BAUD），界面不许自带第二份常量。
+        if baud is None:
+            from source import parse_argv
+            baud = parse_argv([])["baud"]
+        self.baud_default = int(baud)
         self.setWindowTitle(self._base_title)
         self.resize(1600, 950)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
@@ -67,6 +95,16 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._link_error = None     # 打开失败的原文: 定时刷新不许把它冲掉
         self._link_t0 = time.time()
         self._loss_log_t = 0.0      # UDP 丢包归因日志上次写入时刻(monotonic)
+        # 充电按钮状态：BAT READ 每 30s 才查一次，命令成功后不能拿旧原文当
+        # "没应用"，否则点完 CHARGE ON 按钮仍写"开启充电"，现场会重复点。
+        self._charge_override = None       # None/True/False = 最近一次已确认的 CHARGE 状态
+        self._charge_override_raw = None   # 下命令时的 BAT 原文；原文变了就以设备新状态为准
+        # 自动充电：一次连接只自动开一次；满电自动关后本次连接不再自动开，
+        # 防止电量掉下来又自动充，变成用户没要求的循环。
+        self._auto_charge_enabled = AUTO_CHARGE_ON_CONNECT
+        self._auto_charge_sent = False
+        self._auto_charge_stopped = False
+        self._auto_charge_conflict_logged = False
         cw = QtWidgets.QWidget(); self.setCentralWidget(cw)
         # ---- 左: 波形区 ----
         from monitor_14ch import Monitor14
@@ -77,7 +115,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.lbl_store.hide()  # S2: 记录状态统一看底部lbl_store
         if hasattr(self.mon, "ch_scroll"):
             self.mon.ch_scroll.hide()  # S1: 通道开关只留外部一条, 内嵌条隐藏
-        left_box = QtWidgets.QGroupBox("14通道同步显示 · 默认 EEG1-EEG4 / 滚轮翻页 (S1)")
+        left_box = QtWidgets.QGroupBox(
+            f"{self.mon.n_total}通道同步显示 · {self.mon.n_eeg}EEG+{contract.N_FNIRS}fNIRS"
+            f" · 每页 4 图滚轮翻页 (S1/E5)")
         left_lay = QtWidgets.QVBoxLayout(left_box)
         left_lay.addWidget(self.mon.centralWidget())
         # 通道开关条 (S1/E5)
@@ -116,6 +156,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         f1.addWidget(self.btn_pause)
         self.btn_64 = QtWidgets.QPushButton("打开64通道 (E5)")
         self.btn_64.clicked.connect(self.open_64); f1.addWidget(self.btn_64)
+        self.btn_64.setVisible(SHOW_64_BUTTON)
         vl.addWidget(g1)
 
         # 离线/回放 S6
@@ -196,7 +237,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.cmb_com = QtWidgets.QComboBox(); self.cmb_com.setEditable(True)
         self.cmb_com.setMinimumWidth(90)
         self.cmb_baud = QtWidgets.QComboBox(); self.cmb_baud.setEditable(True)
-        self.cmb_baud.addItems(["921600", "460800", "230400", "115200"])
+        self.cmb_baud.addItems([str(self.baud_default), "921600",
+                                "460800", "230400", "115200"])
         self.lbl_com = QtWidgets.QLabel("控制串口")
         self.lbl_udp_ip = QtWidgets.QLabel("ESP IP")
         self.ed_udp_ip = QtWidgets.QLineEdit()
@@ -235,6 +277,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.btn_record.setFixedWidth(190)
         self.btn_record.toggled.connect(self._on_record)
         self.lbl_store = QtWidgets.QLabel("未记录 (S2: CSV/EDF/SNIRF/XDF)")
+        # 外层按钮与内层 Monitor14 按钮必须同步三态；状态源在 mon，
+        # 这里只做镜像，避免两处各自 setText 出现"按钮说开始、标签说记录中"。
+        self.mon.recordStateChanged.connect(self._apply_record_state)
+        self.mon.recordStatusChanged.connect(self.lbl_store.setText)
+        self._apply_record_state(REC_IDLE)
         # 导出后 lbl_store 会塞进长路径/跳过原因；不让它的 sizeHint 把同列按钮拉宽。
         self.lbl_store.setWordWrap(True)
         self.lbl_store.setMinimumWidth(300)
@@ -246,7 +293,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                                       QtWidgets.QSizePolicy.Fixed)
         self.btn_export.setFixedWidth(240)
         self.btn_export.setEnabled(False); self.btn_export.clicked.connect(self._on_export)
-        for w in (self.btn_record, self.lbl_store, self.btn_export): rec_box.addWidget(w)
+        # 电源：按用户 2026-12-03 要求，充电全由上位机自动下发，
+        # 界面不再提供「开启/关闭充电」按钮。btn_charge 置 None 只是兼容
+        # 旧调用 getattr(w, "btn_charge", None)，_update_charge_button 会直接返回。
+        self.btn_charge = None
+        for w in (self.btn_record, self.lbl_store, self.btn_export):
+            rec_box.addWidget(w)
         bl.addLayout(rec_box, stretch=0)
         self.lbl_link = QtWidgets.QLabel("链路: 未连接")
         self.lbl_link.setToolTip(
@@ -377,7 +429,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         """按界面选项建链路并开采集。失败原因直接显示在链路行，不让窗口空着。"""
         kind = self.cmb_src.currentData()
         com = self.cmb_com.currentText().strip()
-        baud = 921600
+        baud = self.baud_default
         target_ip = None
         port = 5000
         if kind in ("udp", "serial", "text"):
@@ -385,7 +437,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self.show_link_error("请先选择设备的控制串口 COM 口")
                 return
             try:
-                baud = int(self.cmb_baud.currentText().strip() or 921600)
+                baud = int(self.cmb_baud.currentText().strip() or self.baud_default)
             except ValueError:
                 self.show_link_error("波特率必须是整数")
                 return
@@ -417,6 +469,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _connection_ready(self, result):
         src, kind, com, baud, target_ip, port = result
         self._install_source(src)
+        # 自动充电要按链路选通路：串口复用当前句柄，无线临时占控制串口。
+        self._link_kind, self._link_com, self._link_baud = kind, com, baud
+        self._update_charge_button()
+        self._maybe_auto_charge_on()
         where = (f"{com} @{baud}" if kind in ("text", "serial") else
                  f"{target_ip}:{port}" if kind == "udp" else kind)
         self._say(f"[OK] 已连接: {self.cmb_src.currentText()} — {where}")
@@ -448,7 +504,14 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             except Exception as e:  # noqa: BLE001
                 self._say(f"[WARN] 关闭链路异常: {e}", False)
         self.source = None
+        self._link_kind = self._link_com = ""
         self._link_error = None
+        self._charge_override = None     # 换链路后旧命令状态不能带过去
+        self._charge_override_raw = None
+        self._auto_charge_sent = False
+        self._auto_charge_stopped = False
+        self._auto_charge_conflict_logged = False
+        self._update_charge_button()
         self.mon.detach_receiver()
         self.setWindowTitle(self._base_title)
         for i, p in enumerate(self.mon.plots[:self.mon.n_eeg]):
@@ -782,6 +845,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 tip_text += f"\n{tail}"
             if raw:
                 tip_text += f"\nBAT原文: {raw[:200]}"
+            qerr = str(st.get("query_error") or "").strip()
+            last_q = str(st.get("last_query") or "").strip()
+            if qerr:
+                tip_text += f"\n⚠ 状态查询失败: {qerr}"
+            elif last_q:
+                tip_text += (f"\n最近状态查询: {last_q}"
+                             "（自动在 BAT READ / EEG STATUS 间轮换，手动读电量强制 BAT READ）")
             if conflict:
                 tip_text += f"\n⚠ 电量自洽性: {conflict}"
             self.lbl_link.setToolTip(tip_text)
@@ -794,6 +864,15 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
     def _tick_proxy(self):
         self.mon._tick()
+        # 充电按钮已按用户要求移除；这里保留 getattr 只为兼容旧实例，
+        # 自动充电状态由 _maybe_auto_charge_off() 按 BAT READ 判断。
+        btn = getattr(self, "btn_charge", None)
+        if btn is not None and btn.isEnabled():
+            text = ("开启充电 (CHARGE ON)" if self._charge_next_on()
+                    else "关闭充电 (CHARGE OFF)")
+            if btn.text() != text:
+                btn.setText(text)
+        self._maybe_auto_charge_off()
         if self.cmb_fnirs.itemText(0) != self.mon.cmb_fnirs.itemText(0):
             for i in (0, 1):
                 self.cmb_fnirs.setItemText(i, self.mon.cmb_fnirs.itemText(i))
@@ -839,6 +918,35 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.cmb_win.blockSignals(True)
             self.cmb_win.setCurrentIndex(outer)
             self.cmb_win.blockSignals(False)
+
+    def _apply_record_state(self, state):
+        """外层记录按钮镜像 mon 的三态，不自己判定状态。"""
+        b = self.btn_record
+        b.blockSignals(True)
+        try:
+            if state == REC_RUNNING:
+                b.setText("● 记录中")
+                b.setChecked(True)
+                b.setToolTip("正在记录；再次点击 = 结束记录并保存 CSV")
+                b.setStyleSheet(
+                    "QPushButton{color:#ffffff;background:#c62828;"
+                    "border:1px solid #8e0000;border-radius:3px;"
+                    "padding:3px 8px;font-weight:bold;}")
+            elif state == REC_DONE:
+                b.setText("✓ 已结束记录")
+                b.setChecked(False)
+                b.setToolTip("记录已结束并保存；可再次点击开始新记录")
+                b.setStyleSheet(
+                    "QPushButton{color:#ffffff;background:#2e7d32;"
+                    "border:1px solid #1b5e20;border-radius:3px;"
+                    "padding:3px 8px;font-weight:bold;}")
+            else:
+                b.setText("● 开始记录")
+                b.setChecked(False)
+                b.setToolTip("点击开始记录；开始到停止的整段时间都会写进文件")
+                b.setStyleSheet("")
+        finally:
+            b.blockSignals(False)
 
     def _on_record(self, on):
         self.mon._toggle_record(on)
@@ -903,7 +1011,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                         cb.blockSignals(False)
             except Exception:
                 pass
-
     def open_64(self):
         from monitor_14ch import Monitor14
         w = Monitor14(eeg_names=[f"EEG{i+1}" for i in range(64)])
@@ -963,8 +1070,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 判据函数自检：输入是程序造的波形，不是实测通道质量。
         return "判据函数自检通过 EEG好×4 fNIRS正常×10（输入为自造波形，非实测）"
     def open_map(self):
+        """S4 通道映射图：位置取自甲方坐标表，质量列跟着当前采集走。"""
         from panels import FnirsMapPanel
-        w = FnirsMapPanel(); w.show(); self._wins.append(w); return "映射图已打开"
+        w = FnirsMapPanel(quality_fn=lambda: getattr(self.mon, "fnirs_quality", []))
+        w.show(); self._wins.append(w)
+        return "映射图已打开（坐标待甲方填写时只显示通道口径，不画假布局）"
     def read_battery(self):
         """请求一次 BAT READ。串口/WiFi 都通过接收源自带的状态查询入口。"""
         rx = getattr(self.source, "_rx", None)
@@ -985,9 +1095,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             pct = getattr(self.mon, "battery_pct", -1.0)
             return (f"电量 {pct:.0f}%（离线源，未查下位机）" if pct >= 0
                     else "电量 --%（离线源，未查下位机）")
-        # 重新读：先清掉上一次的回包/诊断，避免按钮点了还显示旧 read_result。
-        self.mon.set_battery(-1.0, "")
+        # 只有在真正可查询时，接收器自己会清掉旧回包。这里不再无条件清：
+        # UDP 没给控制串口时 request_battery 只返回“不能查”，
+        # 旧读数被清掉会让现场误以为电量功能坏了。
         return ret
+
     def show_devices(self):
         for i in (1, 2): self.devs.connect(i)
         return "在线: " + ",".join(str(d.device_id) for d in self.devs.online)
@@ -1034,14 +1146,214 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         assert v > 90, v
         # 算法自检：10Hz 正弦是程序造的，不是被测者的脑电。
         return f"算法自检通过 脑放松={v:.1f}（输入为自造 10Hz 正弦，非实测）"
+    def _charge_next_on(self) -> bool:
+        """按最近一次 BAT READ 原文决定按钮下一个动作；没有真实状态就默认开启。
+
+        命令 result=0 是比旧 BAT READ 更新的事实：在下一份 BAT 原文到达前，
+        用最近一次已确认的命令状态覆盖旧原文，防止按钮文字倒退。
+        """
+        raw = str(getattr(self.mon, "battery_raw", "") or "")
+        if self._charge_override is not None and raw == self._charge_override_raw:
+            return not bool(self._charge_override)
+        self._charge_override = None
+        raw = raw.upper()
+        if "DISABLED" in raw:
+            return True
+        if "CHARGING" in raw or "STANDBY" in raw:
+            return False
+        return True
+
+    def _charge_control_available(self) -> bool:
+        """是否存在可发 CHARGE 命令的通路。唯一判据，手动/自动共用。"""
+        if not getattr(self, "source", None):
+            return False
+        kind = getattr(self, "_link_kind", "")
+        com = getattr(self, "_link_com", "")
+        rx = getattr(self.source, "_rx", None)
+        if kind == "serial" and hasattr(rx, "send_charge"):
+            return True
+        if kind in ("udp", "udp-eeg", "tcp-client") and com:
+            return True
+        return False
+
+    def _update_charge_button(self):
+        """按钮在所有链路都可见；不可用时 tooltip 写明原因，不许点了没反应。"""
+        btn = getattr(self, "btn_charge", None)
+        if btn is None:
+            return
+        kind = getattr(self, "_link_kind", "")
+        com = getattr(self, "_link_com", "")
+        baud = getattr(self, "_link_baud", self.baud_default)
+        if not self._charge_control_available():
+            btn.setEnabled(False)
+            btn.setText("充电 ON/OFF")
+            btn.setToolTip(
+                "未连接设备；先点「连接并采集」或「接收 EEG」"
+                if not getattr(self, "source", None) else
+                "当前链路没有可用的控制串口（离线回放/TCP 未给 COM 口）")
+            return
+        rx = getattr(self.source, "_rx", None)
+        if kind == "serial" and hasattr(rx, "send_charge"):
+            tip = (f"串口 {com} @{baud}：复用当前句柄发 CHARGE 命令，等 result=0 确认。\n")
+        else:
+            tip = (f"无线链路：临时占用控制串口 {com} @{baud} 发 CHARGE 命令后释放。\n")
+        btn.setEnabled(True)
+        if not str(getattr(self.mon, "battery_raw", "") or ""):
+            tip += "尚未收到 BAT READ 原文，当前充电状态未知；按钮默认发 CHARGE ON。\n"
+        tip += ("命令格式来自下位机 README_UART_COMMANDS.md:43-44；"
+                "result=0 才算应用成功，result=8 是请求已记录但未应用。\n"
+                "开启充电会触发 CHARGE LOCK，固件停止 EEG 采集与发送；"
+                "关闭充电不会主动放电。")
+        btn.setToolTip(tip)
+        text = ("开启充电 (CHARGE ON)" if self._charge_next_on()
+                else "关闭充电 (CHARGE OFF)")
+        if btn.text() != text:
+            btn.setText(text)
+
+    def _send_charge_command(self, on: bool, tag: str = "CHARGE") -> bool:
+        """手动与自动共用的唯一命令出口；result=0 才认作已应用。"""
+        kind = getattr(self, "_link_kind", "")
+        com = getattr(self, "_link_com", "")
+        baud = getattr(self, "_link_baud", self.baud_default)
+        try:
+            if kind == "serial" and hasattr(getattr(self.source, "_rx", None), "send_charge"):
+                ok, msg = self.source._rx.send_charge(on)
+            elif kind in ("udp", "udp-eeg", "tcp-client") and com:
+                from receivers import request_charge
+                ok, msg = request_charge(com, baud, on)
+            else:
+                raise RuntimeError("当前链路没有可用的控制串口，充电命令未发送")
+            self._say(f"[{tag}] " + msg, ok)
+            if ok:
+                # result=0 已应用：先按命令状态改按钮，不等 30s 后的 BAT READ。
+                self._charge_override = on
+                self._charge_override_raw = str(getattr(self.mon, "battery_raw", "") or "")
+        except Exception as e:  # noqa: BLE001 - 串口异常类型不固定
+            self._say(f"[{tag}!] {e}", False)
+            ok = False
+        self._update_charge_button()
+        return bool(ok)
+
+    def _on_charge(self):
+        """充电开关：只发下位机已确认的 CHARGE ON/OFF，回包不确认就报错。"""
+        com = getattr(self, "_link_com", "")
+        kind = getattr(self, "_link_kind", "")
+        on = self._charge_next_on()
+        name = "ON" if on else "OFF"
+        warn = ("开启充电会触发 CHARGE LOCK，固件停止 EEG 采集与发送；"
+                "要恢复采集需再点本按钮关闭充电。"
+                if on else "关闭充电后仍需 EEG UART ON 才恢复数据帧；固件不会主动放电。")
+        ret = QtWidgets.QMessageBox.question(
+            self, f"确认发送 CHARGE {name}",
+            f"目标: {com or kind}\n命令: CHARGE {name}\n{warn}\n\n确认继续？",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No)
+        if ret != QtWidgets.QMessageBox.Yes:
+            return
+        self._send_charge_command(on)
+
+    def _maybe_auto_charge_on(self):
+        """连接成功即默认充电。执行一次并留痕，失败也留痕，不静默。"""
+        if not self._auto_charge_enabled or self._auto_charge_sent or self._auto_charge_stopped:
+            return
+        if not self._charge_control_available():
+            return
+        self._auto_charge_sent = True
+        self._say("[CHARGE-AUTO] 连接成功，自动发 CHARGE ON；"
+                  "按当前固件设计充电期间会触发 CHARGE LOCK、停止 EEG 发送。", True)
+        ok = self._send_charge_command(True, tag="CHARGE-AUTO")
+        if not ok:
+            self._say("[CHARGE-AUTO!] 自动充电未应用；请检查控制串口后重新连接重试。", False)
+
+    def _maybe_auto_charge_off(self):
+        """电量达到阈值自动 CHARGE OFF；本次连接只停一次，不循环充。"""
+        if (not self._auto_charge_enabled or self._auto_charge_stopped
+                or not self._auto_charge_sent):
+            return
+        if not self._charge_control_available():
+            return
+        pct = getattr(self.mon, "battery_pct", -1.0)
+        if not isinstance(pct, (int, float)) or pct < AUTO_CHARGE_OFF_PCT:
+            return
+        raw = str(getattr(self.mon, "battery_raw", "") or "")
+        conflict = contract.battery_conflict_text(raw, pct)
+        if "矛盾" in conflict:
+            # 电量计自洽性存疑时不能贸然停充，留日志交给现场判断。
+            if not getattr(self, "_auto_charge_conflict_logged", False):
+                self._auto_charge_conflict_logged = True
+                self._say(f"[CHARGE-AUTO!] soc={pct:.0f}% 但 {conflict}；未自动停止充电。", False)
+            return
+        self._auto_charge_stopped = True
+        self._say(f"[CHARGE-AUTO] soc={pct:.0f}% ≥ {AUTO_CHARGE_OFF_PCT:.0f}%，"
+                  "自动发 CHARGE OFF 解除充电禁传。", True)
+        ok = self._send_charge_command(False, tag="CHARGE-AUTO")
+        if not ok:
+            self._say("[CHARGE-AUTO!] 自动停止充电未应用；请检查下位机或重新连接重试。", False)
+            return
+        # 停充后固件不会主动恢复 EEG UART 输出（README_UART_COMMANDS），必须补发。
+        self._resume_eeg_uart(tag="EEG-RESUME")
+
+    def _resume_eeg_uart(self, tag: str = "EEG-RESUME") -> bool:
+        """解除充电禁传后补发 EEG 启动命令，恢复波形。失败必须可见。"""
+        kind = getattr(self, "_link_kind", "")
+        com = getattr(self, "_link_com", "")
+        baud = getattr(self, "_link_baud", self.baud_default)
+        try:
+            rx = getattr(self.source, "_rx", None)
+            if kind == "serial" and hasattr(rx, "resume_eeg_uart"):
+                ok, msg = rx.resume_eeg_uart()
+            elif kind in ("udp", "udp-eeg", "tcp-client") and com:
+                from receivers import request_eeg_udp_mode
+                # 无线链路的 EEG 走 UDP，固件要的是 OUTPUT UDP 不是 UART ON；
+                # request_eeg_udp_mode 内部已带充电锁解锁。
+                request_eeg_udp_mode(com, baud)
+                ok, msg = True, f"控制串口 {com} 已重发 EEG OUTPUT UDP"
+            else:
+                raise RuntimeError("当前链路没有可用的控制串口，EEG 恢复命令未发送")
+            self._say(f"[{tag if ok else tag + '!'}] " + msg, ok)
+            return bool(ok)
+        except Exception as e:  # noqa: BLE001 - 串口异常类型不固定
+            self._say(f"[{tag}!] {e}", False)
+            return False
+
+    def send_command(self, frame: bytes, what: str = "下行命令") -> str:
+        """下行命令的唯一出口：走**当前会话**这条链路。
+
+        原实现有两处断链：`TestPanel()` 不传 send（按钮点了等于空转），
+        `soft_mark()` 走 `tx.default_sender()`（固定 127.0.0.1:5000 → COM6），
+        真机上要么没反应、要么发到不存在的目标。合同 F4/F5/F8 的工程测试、
+        参数设置、软标记都得有一条能真正到达板子的通路。
+        """
+        if self.source is None:
+            raise RuntimeError("未连接：没有可用的下行通路，命令未发送")
+        from api import CommandSender, Ev1Error
+        if getattr(self, "_cmd_src", None) is not self.source:
+            self._cmd = CommandSender(self.source)
+            self._cmd_src = self.source
+        try:
+            n = self._cmd.send(bytes(frame), what)
+        except Ev1Error as e:
+            self._say(f"[CMD!] {e}", False)
+            raise
+        self._say(f"[CMD] {what} {n}B → {self._cmd.route}", True)
+        return f"{what} 已发送 {n}B（{self._cmd.route}）"
+
     def open_test(self):
         from test_panel import TestPanel
+
+        def _send(b):
+            # 按钮回调里抛异常会被 Qt 吞掉（现场=点了没反应），所以这里自己兜住并留痕。
+            try:
+                self.send_command(b, "工程测试")
+            except Exception as e:  # noqa: BLE001
+                self._say(f"[FAIL] 工程测试命令: {e}", False)
+                self.statusBar().showMessage(f"工程测试命令失败: {e}")
+
         w = QtWidgets.QWidget(); w.setWindowTitle("工程测试")
-        lay = QtWidgets.QVBoxLayout(w); lay.addWidget(TestPanel()); w.show()
-        self._wins.append(w); return "工程测试已打开"
+        lay = QtWidgets.QVBoxLayout(w); lay.addWidget(TestPanel(send=_send)); w.show()
+        self._wins.append(w); return "工程测试已打开（命令走当前链路）"
     def soft_mark(self):
         t, ts = self.events.soft_mark(); self.outlet.push_event(t)
-        from tx import CMD_SOFT_MARK, send as tx_send
         # 协议 §6.3：SOFT_MARKER 的载荷是 **1 字节事件类型(1~255)**，不是时间戳。
         # 时间戳由设备自己打（event_ts_ms 用上电毫秒），上位机发 4 字节会被固件按 len 拒收。
         try:
@@ -1049,8 +1361,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         except (TypeError, ValueError):
             code = 1
         code = code if 1 <= code <= 255 else 1
-        r = tx_send(CMD_SOFT_MARK, bytes([code]))  # 失败原因留在 r.reason, 不吞
-        return f"软标记已入流 type={t} 下行={r.describe()}"
+        from commands import soft_marker
+        try:
+            sent = self.send_command(soft_marker(1, code), f"软标记 type={code}")
+        except Exception as e:  # noqa: BLE001 - 本地事件已入流, 下行失败要说清楚
+            return f"软标记已入 LSL type={t}；下行失败: {e}"
+        return f"软标记已入流 type={t} 下行={sent}"
     def sync_pulse(self):
         now = time.time()
         fired = self.syncgen.poll(now) or self.syncgen.poll(now + 1.1)
@@ -1076,7 +1392,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 MainWindow = ClassicMainWindow
 
 
-def main(source=None, extra_cols: bool = False, start_error=None, protocol=None):
+def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
+         baud=None):
     """source 为 None 时不产生任何数据；接上后按名字传参推给界面。
 
     start_error: 启动时链路打不开的原因。此时窗口照常打开、参数预填好，
@@ -1085,7 +1402,7 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None)
               否则启动用 fw100、重连又变回 v1，现场 CRC 全错。
     """
     app = QtWidgets.QApplication(sys.argv)
-    w = ClassicMainWindow(protocol=protocol)
+    w = ClassicMainWindow(protocol=protocol, baud=baud)
     w.mon.extra_cols = bool(extra_cols)
     if source is not None:
         w._sync_ui_to_source(source)     # 先把参数填进下拉框, 失败时也能一键重试

@@ -186,7 +186,11 @@ def test_monitor_blanks_bad_channel_in_csv(tmp_path, monkeypatch):
 
     import csv
     rows = list(csv.DictReader(open(m._csv_path, encoding="utf-8-sig")))
-    last = rows[-1]
+    # 墙钟补行(seq=-1)是"无数据占位", 所有测量列本来就空。本测试要查的是
+    # 质控对真实采样行的处理, 必须取最后一行真实帧, 否则结果取决于跑多快。
+    measured = [r for r in rows if r["seq"] != "-1"]
+    assert measured, "没有真实采样行, 无法判断质控写空行为"
+    last = measured[-1]
     assert last["hbo_3"] == "", "异常通道不能写 0 冒充结果"
     assert last["hbo_1"] != ""
     assert m.n_mbll_masked > 0

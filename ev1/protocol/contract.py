@@ -1,9 +1,13 @@
 """数据契约：一帧数据的唯一形状与转换。"""
 from __future__ import annotations
 
+import json
 import math
+import os
 import re
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 # --------------------------------------------------------------------------
@@ -12,10 +16,79 @@ from typing import Any, Optional
 #             fNIRS 10ch × 2 波长 × 24bit"、"LED 双波长时序"
 #   因此 4/10/2 波长是**合同值**, 不是临时占位; 改这三个数等于改合同。
 #   device_frame 的默认帧布局从这个文件取值, 保证"帧里几路"与"CSV 几列"同源。
+#   E5 要求"通道数可配置、改到 64 通道后界面正常", 所以生效通道数由配置决定,
+#   合同基准值 CONTRACT_N_EEG 仍固定为 4 —— 配置只能选档位, 不能改合同。
 # --------------------------------------------------------------------------
-N_EEG = 4
+CONTRACT_N_EEG = 4
 N_FNIRS = 10
 FNIRS_WLS = (760, 850)
+
+#: E5 允许的通道档位：首版 4、EV2 6、64 通道扩展（合同 E1~E5）。
+#: 别的数字一律报错：既不是合同档位，也没有对应的帧布局，静默接受只会
+#: 让"改配置文件"看起来生效、实际按错误帧长切帧（现场表现：解出帧 0、CRC 全错）。
+EEG_CHANNEL_CHOICES = (4, 6, 64)
+
+
+def _run_config_candidates() -> list[Path]:
+    """config/run.json 的查找顺序：打包内 → 源码树 → exe 旁边。
+
+    与 main.py 的 `_load_run_config()` 同序（那里是 exe 旁边优先，因为要允许
+    现场改参数；这里只读通道数，先看随包的默认值，找不到再退回源码树）。
+    """
+    out: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        out.append(Path(meipass) / "config" / "run.json")
+    here = Path(__file__).resolve()
+    if len(here.parents) >= 3:
+        out.append(here.parents[2] / "config" / "run.json")
+    try:
+        out.append(Path(sys.argv[0]).resolve().parent / "config" / "run.json")
+    except Exception:  # noqa: BLE001 - 取不到 argv[0] 时只少了这一路候选
+        pass
+    return out
+
+
+def _eeg_channels_from_config() -> tuple[int, str]:
+    """E5「通道数可配置，改为 64 通道后界面正常」的唯一读点。
+
+    返回 ``(通道数, 来源说明)``。优先级：
+      1. 环境变量 ``EV1_EEG_CHANNELS``（现场试档位/单测用，不落盘）
+      2. ``config/run.json`` 的 ``eeg_channels``
+      3. 合同基准 4
+
+    配置里写了非法档位就抛 ``ValueError``，不静默回退成 4：回退会让
+    "改了配置"与"没改"看起来一样，正是这类验收项最容易漏的地方。
+    """
+    raw = os.environ.get("EV1_EEG_CHANNELS")
+    source = "环境变量 EV1_EEG_CHANNELS"
+    if raw is None or not str(raw).strip():
+        raw, source = None, ""
+        for p in _run_config_candidates():
+            try:
+                if not p.is_file():
+                    continue
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - 配置坏了不该让 import 直接炸
+                continue
+            if isinstance(data, dict) and data.get("eeg_channels") is not None:
+                raw, source = data.get("eeg_channels"), f"{p}"
+                break
+    if raw is None or not str(raw).strip():
+        return CONTRACT_N_EEG, "默认(合同基准 4)"
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"eeg_channels 必须是整数通道数，收到 {raw!r}（{source}）") from None
+    if n not in EEG_CHANNEL_CHOICES:
+        raise ValueError(
+            f"eeg_channels={n} 不在合同档位 {EEG_CHANNEL_CHOICES} 内（{source}）。"
+            f"首版 4、EV2 6、64 通道扩展；别的值没有对应帧布局，不能猜。")
+    return n, source
+
+
+N_EEG, EEG_CHANNELS_SOURCE = _eeg_channels_from_config()
 
 
 def battery_status_text(raw: str, limit: int = 120) -> str:

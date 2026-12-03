@@ -82,25 +82,33 @@ class FrameLayout:
         return self.frame_len - 4
 
 
-def _default_layout() -> FrameLayout:
-    """默认布局从 contract 的通道常量取，保证"帧里几路"和"CSV 几列"永远同源。"""
+def _counts() -> dict:
+    """通道数从 contract 取（E5: 由 config/run.json 的 eeg_channels 决定）。
+
+    帧里几路、CSV 几列、界面几个框必须同一个来源：这里返回空字典时
+    FrameLayout 用自己的默认值（4/10/2），只在脱离 contract 单独用本模块时发生。
+    """
     try:
         import contract
 
-        return FrameLayout(
-            "v1",
-            n_eeg=int(contract.N_EEG),
-            n_fnirs=int(contract.N_FNIRS),
-            n_wl=len(contract.FNIRS_WLS),
-        )
+        return {"n_eeg": int(contract.N_EEG), "n_fnirs": int(contract.N_FNIRS),
+                "n_wl": len(contract.FNIRS_WLS)}
     except Exception:  # noqa: BLE001 - 独立使用本模块时不强依赖 contract
-        return FrameLayout("v1")
+        return {}
+
+
+def _default_layout() -> FrameLayout:
+    """默认布局从 contract 的通道常量取，保证"帧里几路"和"CSV 几列"永远同源。"""
+    return FrameLayout("v1", **_counts())
 
 
 LAYOUT_V1 = _default_layout()
+#: 当前固件的 100 字节短帧头布局。通道数同样取自 contract —— 固件换成 64 通道时，
+#: 帧长必须跟着变（280 B），不能在解析器里留一个写死的 4。
 LAYOUT_FW100 = FrameLayout("fw100", has_counts=False, has_abs_ts=True,
-                           has_short_header=True)
-LAYOUT_COMPAT90 = FrameLayout("compat90", has_counts=False, has_abs_ts=False)
+                           has_short_header=True, **_counts())
+LAYOUT_COMPAT90 = FrameLayout("compat90", has_counts=False, has_abs_ts=False,
+                              **_counts())
 
 
 def _with_ratio(base: FrameLayout, ratio: int, name: str) -> FrameLayout:

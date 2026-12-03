@@ -174,6 +174,7 @@ def test_serial_link_line_is_loss_and_battery(win):
                     "battery_pct": 3.0,
                     "battery_raw": ("IP5356M CHARGE DISABLED vbus=5015mV "
                                     "vbat=3781mV soc=3%"),
+                    "last_query": "BAT READ", "query_error": "",
                     "mcu_dropped": 0, "crc_bad": 0, "hdr_bad": 0}
 
     win.source = _Fake()
@@ -186,6 +187,7 @@ def test_serial_link_line_is_loss_and_battery(win):
     # 瞬时值与回包原文都在提示里，现场能自证这两个数从哪来
     assert "瞬时丢包 1.0%" in tip, tip
     assert "BAT原文: IP5356M CHARGE DISABLED" in tip, tip
+    assert "最近状态查询: BAT READ" in tip, tip
     # 有线也要留诊断日志（10 秒一条），只是不占右下角
     log = [win.log.item(i).text() for i in range(win.log.count())]
     diag = [t for t in log if t.startswith("[LINK]")]

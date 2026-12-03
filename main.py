@@ -6,9 +6,9 @@
   python main.py --source=real --proto=tcp --port=5000     # 模组 TCP Client, 主动连本机
   python main.py --source=real --proto=tcp-client --host=192.168.4.1 --port=8080
                                                           # 模组 TCP Server, 本机主动连
-  python main.py --source=real --proto=serial --com=COM3 --baud=921600 --protocol=fw100
-                                                          # 默认: USART1 有线(100B AA55 二进制帧)
-  python main.py --source=text --com=COM3 --baud=921600    # Type-C 有线(ASCII 文本行, 如 FireWater)
+  python main.py --source=real --proto=serial --com=COM3 --baud=3000000 --protocol=fw100
+                                                          # 默认: USART1 有线(100B AA55 二进制帧, 3M baud)
+  python main.py --source=text --com=COM3 --baud=3000000    # Type-C 有线(ASCII 文本行, 如 FireWater)
   python main.py --source=text --replay=t.txt              # 文本文件回放(不碰串口)
   python main.py --source=real --raw-dump=capture/x.bin    # 同时把原始字节落盘, 供帧格式比对
   python main.py --source=dry --replay=f.bin --headless    # dry: 录制字节回放(B1 脱机门禁)
@@ -43,7 +43,6 @@ def _load_run_config() -> dict:
     打包后先找 exe 旁边的 config/, 再退回包内自带的那份。
     """
     import json
-
     candidates = [ROOT / "config" / "run.json"]
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
@@ -191,13 +190,14 @@ def main() -> None:
             start_err = str(e)
             log(f"[WARN] 链路启动失败: {e} —— 窗口照常打开, 可在界面改端口/类型后重新连接")
         else:
-            log(f"链路已就绪: {type(src).__name__}")
+            note = getattr(getattr(src, "_rx", None), "mode_note", "")
+            log(f"链路已就绪: {type(src).__name__}" + (f"；{note}" if note else ""))
             if opts["source"] == "sim":
                 log("[WARN] 当前为合成数据(source=sim), 波形不是真机数据 —— 仅用于自检")
 
     from main_window import main as new_main
     new_main(source=src, extra_cols=opts["extra_cols"], start_error=start_err,
-             protocol=opts.get("protocol"))
+             protocol=opts.get("protocol"), baud=opts["baud"])
 
 
 if __name__ == "__main__":

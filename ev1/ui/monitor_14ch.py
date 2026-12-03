@@ -1,4 +1,4 @@
-"""14 通道实时波形：4 路 EEG + 10 通道 fNIRS，可缩放、暂停、导出。"""
+"""多通道实时波形：EEG(N 路由配置) + 10 通道 fNIRS，可缩放、暂停、导出。"""
 from __future__ import annotations
 import sys, time, math, numpy as np
 from collections import deque
@@ -11,7 +11,11 @@ import config_loader  # 光学系数唯一配置入口(读写); 界面只收集�
 import derive         # reload_params: 界面保存后当前进程立即生效
 from derive import default_params as _derive_default_params  # 光学系数唯一出处
 
-N_EEG = 4; N_FNIRS = 10
+#: 通道数只有一个来源：contract（E5: 由 config/run.json 的 eeg_channels 决定）。
+#: 这里绝不能再写 `N_EEG = 4` —— 那份副本会让"改配置切 64 通道"在界面上不生效，
+#: 而 CSV/帧解析已经跟着变了，现场表现是"界面 4 路、文件 64 列"。
+N_EEG = contract.N_EEG
+N_FNIRS = contract.N_FNIRS
 #: 默认一屏 4 路、2×2 铺满；其余通道分页，滚轮/左右滑动/按钮翻页。
 PAGE_SIZE = 4
 PAGE_COLS = 2
@@ -41,6 +45,12 @@ AUTO_HYST = 1.15
 #: 丢包率观察窗口(帧)。累计丢包看历史均值，启动期几个 seq 缺口会长期抬高它；
 #: 判断“此刻传输是否正常”必须看窗口值。按帧不按秒，避免帧率变化时窗口长度漂移。
 LOSS_WINDOW_FRAMES = 500
+#: 记录按钮三态。文字/样式只由 _set_record_state() 改，禁止散落在别处 setText：
+#: 现场曾因为 toggle 里各写一次文字，出现按钮和 lbl_store 状态对不上。
+REC_IDLE = "idle"           # ● 开始记录
+REC_RUNNING = "recording"   # ● 记录中（再点一次=结束记录）
+REC_DONE = "done"           # ✓ 已结束记录（短暂确认后回到 idle）
+REC_DONE_MS = 1800
 
 class _MinZoomViewBox(pg.ViewBox):
     """滚轮只缩放 X 轴时间；上滚/下滚每格都生效，不再有最小窗拦截。
@@ -258,6 +268,10 @@ class _IntegerTimeAxis(pg.AxisItem):
 
 
 class Monitor14(QtWidgets.QMainWindow):
+    #: 记录三态同步给外层主窗口（主窗口也有一个记录按钮，不能各说各话）
+    recordStateChanged = QtCore.pyqtSignal(str)
+    recordStatusChanged = QtCore.pyqtSignal(str)
+
     def __init__(self, eeg_names=None, sim=False):
         super().__init__()
         # sim 仅为兼容旧调用保留，界面不造数：没有数据就是平线
@@ -385,7 +399,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 主界面顶部信息区：第一项沿用 14 宫格，第二项显示同轴叠加波形。
         view_row = QtWidgets.QHBoxLayout()
         self.view_tabs = QtWidgets.QTabBar()
-        self.view_tabs.addTab("14 通道分图")
+        self.view_tabs.addTab(f"{self.n_total} 通道分图")
         self.view_tabs.addTab("多通道叠加")
         self.view_tabs.setExpanding(False)
         view_row.addWidget(self.view_tabs)
@@ -653,7 +667,9 @@ class Monitor14(QtWidgets.QMainWindow):
         )
         self._overlay_curves = []
         for i, name in enumerate(names):
-            curve = pg.PlotDataItem(pen=pg.mkPen(colors[i], width=1.5))
+            # E5: 64 通道时调色板必然不够用，取模循环而不是 IndexError。
+            # 分图页每格一条曲线，颜色重复不会看混；叠加页靠图例区分。
+            curve = pg.PlotDataItem(pen=pg.mkPen(colors[i % len(colors)], width=1.5))
             if i < self.n_eeg:
                 self._overlay.addItem(curve)
             else:
@@ -713,6 +729,12 @@ class Monitor14(QtWidgets.QMainWindow):
         self._loss_window_lost = 0
         self._writer = None; self._csv_path = None; self._n_saved = 0
         self._t0 = time.time()
+        self._rec_state = REC_IDLE
+        self._rec_pad_n = 0
+        self._rec_status_error = False
+        self._rec_status_timer = QtCore.QTimer()
+        self._rec_status_timer.timeout.connect(self._refresh_record_status)
+        self._rec_status_timer.start(1000)
         self._q_tick = 0
         self._st_tick = 0
         # 提前建默认值：push_frame 会读它，建晚了首帧就抛 AttributeError
@@ -1280,6 +1302,69 @@ class Monitor14(QtWidgets.QMainWindow):
         """H6: 电量百分比 + 固件回包原文(格式未确认, 原文用于现场诊断)."""
         self.battery_pct = float(pct)
         self.battery_raw = str(raw or "")
+    def _set_record_state(self, state: str):
+        """记录按钮三态的唯一入口：文字、颜色、提示、可选列锁定一起改。
+
+        历史上 toggle 的 if/else 各写一次 setText，状态散在两处，容易出现
+        "按钮说开始、标签说记录中"。这里统一成一处，状态变量也是唯一事实源。
+        """
+        self._rec_state = state
+        b = self.btn_record
+        b.blockSignals(True)   # setChecked 可能回发 toggled，导致重复开/停
+        try:
+            if state == REC_RUNNING:
+                b.setText("● 记录中")
+                b.setChecked(True)
+                b.setToolTip("正在记录；再次点击 = 结束记录并保存 CSV")
+                b.setStyleSheet(
+                    "QPushButton{color:#ffffff;background:#c62828;"
+                    "border:1px solid #8e0000;border-radius:3px;"
+                    "padding:3px 8px;font-weight:bold;}")
+            elif state == REC_DONE:
+                b.setText("✓ 已结束记录")
+                b.setChecked(False)
+                b.setToolTip("记录已结束并保存；可再次点击开始新记录")
+                b.setStyleSheet(
+                    "QPushButton{color:#ffffff;background:#2e7d32;"
+                    "border:1px solid #1b5e20;border-radius:3px;"
+                    "padding:3px 8px;font-weight:bold;}")
+            else:
+                b.setText("● 开始记录")
+                b.setChecked(False)
+                b.setToolTip("点击开始记录；开始到停止的整段时间都会写进文件")
+                b.setStyleSheet("")
+        finally:
+            b.blockSignals(False)
+        self.chk_optional_cols.setEnabled(state != REC_RUNNING)
+        self.recordStateChanged.emit(state)
+        self._refresh_record_status()
+
+    def _refresh_record_status(self):
+        """记录中的标签每 1s 刷新，显示真实墙钟时长和已写行数。"""
+        if getattr(self, "_rec_status_error", False):
+            return   # 异常提示优先，不能被定时刷新冲掉
+        if self._rec_state == REC_RUNNING:
+            el = max(0.0, time.time() - self._t0)
+            h, rem = divmod(int(el), 3600)
+            m, s = divmod(rem, 60)
+            name = self._csv_path.name if self._csv_path else "-"
+            self.lbl_store.setText(
+                f"● 记录中 {h:02d}:{m:02d}:{s:02d} · {self._n_saved} 行 → {name}"
+                "（再次点击结束记录）")
+        elif self._rec_state == REC_DONE:
+            note = f" +{self._rec_pad_n}占位行(非实测)" if self._rec_pad_n else ""
+            name = self._csv_path.name if self._csv_path else "-"
+            self.lbl_store.setText(
+                f"✓ 已结束记录 · {self._n_saved} 行{note} → {name}")
+        else:
+            return   # idle 时保留上一次的汇总文字，不覆盖
+        self.recordStatusChanged.emit(self.lbl_store.text())
+
+    def _rec_done_to_idle(self):
+        """短暂确认后回到可点击状态；期间若已重新开录则不能回退。"""
+        if self._rec_state == REC_DONE:
+            self._set_record_state(REC_IDLE)
+
     def _toggle_record(self, on: bool):
         import datetime
         from pathlib import Path
@@ -1302,23 +1387,44 @@ class Monitor14(QtWidgets.QMainWindow):
                                            extra=self.extra_cols),
             )
             self._n_saved = 0; self._t0 = time.time(); self._t_sampling0 = None
-            self.btn_record.setText("■ 停止记录")
+            self._rec_pad_n = 0
+            self._rec_status_error = False
             self.btn_export.setEnabled(False)
-            self.lbl_store.setText(f"● 记录中: records/{self._csv_path.name}")
+            self._set_record_state(REC_RUNNING)
         else:
+            # 表头要先留一份: writer.close() 之后不再可靠。补占位行必须列数完全一致。
+            header = list(getattr(self._writer, "header", [])) if self._writer else None
             if self._writer: self._writer.close(); self._writer = None
             el = time.time()-self._t0
-            self.btn_record.setText("● 开始记录")
-            self.chk_optional_cols.setEnabled(True)
+            # 文件时长 = 点开始到点停止的墙钟时长。设备停发(充电锁/链路断)时
+            # 没有帧就没有行, 原本文件会在最后一帧处截断; 这里按实测采样率把
+            # 空缺段补成空值行(测量列留空、seq=-1, 绝不写 0 冒充实测)。
+            pad_n = 0
+            if self._n_saved > 0 and self._csv_path is not None:
+                try:
+                    from exporters import pad_csv_to_wall
+                    pad_n, _ = pad_csv_to_wall(
+                        self._csv_path, el, max(1.0, self.fs_eeg),
+                        header=header, device_id=self._device_id)
+                except Exception as e:
+                    # 失败必须可见: 文件时长会短于墙钟, 明确报出来而不是静默
+                    self._rec_status_error = True
+                    self.lbl_store.setText(f"● 补占位行失败: {type(e).__name__}: {e}")
+                    print(f"[记录] 补占位行失败: {type(e).__name__}: {e}")
+            self._rec_pad_n = pad_n
             if self._n_saved <= 0 and self._csv_path is not None:
                 try: self._csv_path.unlink(missing_ok=True)
                 except Exception: pass
                 self._csv_path = None
                 self.btn_export.setEnabled(False)
+                self._rec_status_error = True
                 self.lbl_store.setText("空记录已丢弃, 未生成文件")
+                self._set_record_state(REC_DONE)
+                QtCore.QTimer.singleShot(REC_DONE_MS, self._rec_done_to_idle)
                 return
             self.btn_export.setEnabled(self._n_saved > 0)
-            self.lbl_store.setText(f"已保存 {self._n_saved} 行 ({el:.0f}s) → {self._csv_path.name}")
+            self._set_record_state(REC_DONE)
+            QtCore.QTimer.singleShot(REC_DONE_MS, self._rec_done_to_idle)
     # ---- 光学系数配置接口（S1：DPF/消光系数写入软件并经甲方确认）----
     def _optical_config_dialog(self):
         """构造填写对话框；拆出来让测试能填值，不必真的弹出模态窗口。"""
@@ -1352,6 +1458,104 @@ class Monitor14(QtWidgets.QMainWindow):
         add("dpf_850", "DPF @850nm", mb["dpf_850"], "微分路径因子，无量纲")
         add("src_det_cm", "源检距 L (cm)", mb["src_det_cm"], "光源到探测器距离")
         vbox.addLayout(form)
+
+        # DPF 经验公式（配置 dpf_model 段）必须在这个界面里看得见。
+        # 关键：下面这些控件**不进 fields** —— _save_optical_config 会把 fields
+        # 里每个 QLineEdit 当数值提交给 save_coefficients，混进文本会写坏配置。
+        dlg._dpf_formula_trace = None
+        dlg.setMinimumWidth(460)
+        try:
+            model = config_loader.load_dpf_model()
+        except Exception as e:  # noqa: BLE001 - 读取失败要显示, 不许静默
+            model = None
+            err_lbl = QtWidgets.QLabel(f"DPF 公式配置读取失败：{e}")
+            err_lbl.setObjectName("dpf_model_error")
+            err_lbl.setWordWrap(True)
+            vbox.addWidget(err_lbl)
+        if model is not None:
+            # 与顶部说明标签同级、不套 QGroupBox：嵌套布局离屏实测会把多行
+            # 文字和年龄输入框压成重叠。这里用一个 wordWrap QLabel 承载全部。
+            # 公式文本与系数全部来自配置，界面里不抄任何数字。
+            c = model["coefficients"]
+            age_txt = ("年龄未录入（age_years=null）" if model["age_years"] is None
+                       else f"年龄 A={model['age_years']:g} 岁")
+            f = model["formula"]
+            cut = f.find(" - ", 40)
+            f_display = (f[:cut] + "\n         " + f[cut + 1:]) if cut > 0 else f
+            src = model["source"]
+            src_short = src if len(src) <= 60 else src[:60] + "…"
+            info = QtWidgets.QLabel()
+            info.setObjectName("dpf_model_info")
+            info.setWordWrap(True)
+            # QLabel 多行在 QVBoxLayout 里的 heightForWidth 会少算一行，离屏
+            # 实测末行被下面的年龄输入框盖住；给足最小高度兜底。
+            info.setMinimumHeight(9 * info.fontMetrics().lineSpacing() + 12)
+            info.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            info.setText(
+                "DPF 经验公式（dpf_model 段 · 离线标定 · 运行期不启用）\n"
+                + f_display + "\n"
+                + "系数：{c0:g}, {age_coeff:g}, {age_exp:g}, {lambda3:g}, "
+                  "{lambda2:g}, {lambda1:g}\n".format(**c)
+                + "出处：" + src_short + "\n"
+                + f"状态：{'已启用' if model['active'] else '未启用（active=false）'}"
+                  f" · {age_txt}；运行期只用上方两个 DPF 固定值，不求解此公式。")
+            info.setToolTip(
+                "完整出处：" + src + "\n适用：" + model["applies_to"]
+                + f"\nλ 范围 {model['wavelength_nm_range']} nm；"
+                  f"A 范围 {model['age_years_range']} 岁")
+            vbox.addWidget(info)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("受试者年龄 A (岁)"))
+        age_edit = QtWidgets.QLineEdit(
+            "" if model is None or model["age_years"] is None
+            else str(model["age_years"]))
+        age_edit.setObjectName("dpf_age_edit")
+        age_edit.setPlaceholderText("留空=未录入")
+        row.addWidget(age_edit)
+        btn_formula = QtWidgets.QPushButton("按公式填入 DPF")
+        btn_formula.setObjectName("dpf_apply_formula_btn")
+        row.addWidget(btn_formula)
+        vbox.addLayout(row)
+        result_lbl = QtWidgets.QLabel("")
+        result_lbl.setObjectName("dpf_formula_result")
+        result_lbl.setWordWrap(True)
+        vbox.addWidget(result_lbl)
+
+        def _fill_dpf_from_formula():
+            try:
+                if model is None:
+                    raise ValueError("DPF 公式配置不可用，见上方错误")
+                raw = age_edit.text().strip()
+                if not raw:
+                    raise ValueError("未填受试者年龄 A；年龄是个体参数，程序不代填默认值")
+                age = float(raw)
+                import dpf_calibration
+                # 波长从字段名 dpf_<nm> 解析，不在这里复制 760/850 常量。
+                dpf_keys = [k for k in fields
+                            if k.startswith("dpf_") and k[4:].isdigit()]
+                wls = [float(k[4:]) for k in dpf_keys]
+                if len(wls) != 2:
+                    raise ValueError(f"DPF 字段解析异常：{dpf_keys}")
+                vals = dpf_calibration.calibrate_dpf(age, wls)
+                for k in dpf_keys:
+                    fields[k].setText(f"{vals[float(k[4:])]:.4f}")
+                dlg._dpf_formula_trace = {
+                    "age_years": age,
+                    "wavelengths_nm": sorted(wls),
+                    "formula": model["formula"],
+                }
+                result_lbl.setText(
+                    f"已按 A={age:g} 岁填入 DPF（尚未保存，点 OK 才写入配置）；"
+                    "年龄不写入配置。若采用公式值，请勿勾选下方「甲方确认」，"
+                    "除非甲方已确认该方法与取值。")
+            except Exception as e:  # noqa: BLE001 - 失败必须可见
+                dlg._dpf_formula_trace = None
+                result_lbl.setText(f"计算失败：{e}")
+                QtWidgets.QMessageBox.warning(dlg, "DPF 公式计算失败", str(e))
+
+        btn_formula.clicked.connect(_fill_dpf_from_formula)
+
         cks = {
             "optical": QtWidgets.QCheckBox("lux_per_lsb 已经甲方定标确认"),
             "mbll": QtWidgets.QCheckBox("DPF / 消光系数取值已经甲方确认"),
@@ -1367,12 +1571,24 @@ class Monitor14(QtWidgets.QMainWindow):
         vbox.addWidget(bb)
         return dlg, fields, cks
 
-    def _save_optical_config(self, fields, cks):
-        """保存字段 → 唯一配置 JSON → 重载默认系数；异常由调用方显示。"""
+    def _save_optical_config(self, fields, cks, formula_trace=None):
+        """保存字段 → 唯一配置 JSON → 重载默认系数；异常由调用方显示。
+
+        formula_trace：仅当用户显式点过「按公式算并填入」才有值；此时给 mbll
+        加来源留痕，但状态仍由填写人勾选决定，程序不擅自标成甲方确认。
+        """
         values = {k: le.text().strip() for k, le in fields.items()}
         values["optical_confirmed"] = cks["optical"].isChecked()
         values["mbll_confirmed"] = cks["mbll"].isChecked()
         cfg = config_loader.save_coefficients(values)
+        if formula_trace:
+            from datetime import datetime
+            mb = cfg["mbll"]
+            mb["dpf_source"] = "Scholkmann & Wolf 2013: " + formula_trace["formula"]
+            mb["dpf_age_years"] = float(formula_trace["age_years"])
+            mb["dpf_wavelengths_nm"] = list(formula_trace["wavelengths_nm"])
+            mb["dpf_calibrated_at"] = datetime.now().isoformat(timespec="seconds")
+            config_loader.save_fnirs_calibration(cfg)
         p = derive.reload_params()
         self.lux_per_lsb = float(p.lux_per_lsb)
         self.optical_calibrated = bool(p.optical_calibrated)
@@ -1389,14 +1605,15 @@ class Monitor14(QtWidgets.QMainWindow):
         if dlg.exec_() != QtWidgets.QDialog.Accepted:
             return
         try:
-            self._save_optical_config(fields, cks)
+            self._save_optical_config(
+                fields, cks, getattr(dlg, "_dpf_formula_trace", None))
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "光学系数保存失败", str(e))
 
     def _export_all(self, only=None, out_dir=None, _checked=False):
         from pathlib import Path
         from exporters import (export_edf, export_bdf, export_snirf,
-                               export_xdf_from_csv)
+                               export_xdf_from_csv, processed_columns_summary)
         if self._csv_path is None:
             self.lbl_store.setText("请先记录CSV再导出")
             return
@@ -1436,28 +1653,33 @@ class Monitor14(QtWidgets.QMainWindow):
             out_dir = le_dir.text() or "."
         base = str((Path(out_dir) / self._csv_path.stem) if out_dir else self._csv_path.with_suffix(""))
         want = set(only) if only else {"EDF", "SNIRF", "XDF"}
+        # S2 截图(2026-12-02)：通用格式也要带 ΔOD/ΔHbO/ΔHbR。
+        # 界面上明确显示实际带了几路，没带就写 0，不让用户误以为已经导全。
+        cnt = processed_columns_summary(self._csv_path)
+        note = (f"+{sum(cnt.values())}结果列(dOD{cnt['dOD']}/HbO{cnt['HbO']}/HbR{cnt['HbR']})"
+                if sum(cnt.values()) else "+0结果列(CSV无有效OD/Hb列)")
         parts = [f"{self._csv_path.name}(CSV已有)"]
         if "EDF" in want:
             try:
                 export_edf(self._csv_path, base + ".edf", fs_eeg=self.fs_eeg)
-                parts.append("EDF[OK]")
+                parts.append(f"EDF[OK{note}]")
             except Exception as e: parts.append(f"EDF跳过({e})")
         if "BDF" in want:
             try:
                 export_bdf(self._csv_path, base + ".bdf", fs_eeg=self.fs_eeg)
-                parts.append("BDF[OK]")
+                parts.append(f"BDF[OK{note}]")
             except Exception as e: parts.append(f"BDF跳过({e})")
         if "SNIRF" in want:
             try:
                 export_snirf(self._csv_path, base + ".snirf", fs_eeg=self.fs_eeg)
-                parts.append("SNIRF[OK]")
+                parts.append(f"SNIRF[OK{note}]")
             except Exception as e: parts.append(f"SNIRF跳过({e})")
         if "XDF" in want:
             try:
                 # 必须从已记录的 CSV 导出：旧代码拿界面缓冲的最后 2000 点，
                 # 导出的 XDF 与这份 CSV 不是同一段数据，甲方对不上。
                 export_xdf_from_csv(self._csv_path, base + ".xdf", fs_eeg=self.fs_eeg)
-                parts.append("XDF[OK]")
+                parts.append(f"XDF[OK{note}]")
             except Exception as e: parts.append(f"XDF跳过({e})")
         self.lbl_store.setText(" ".join(parts))
     def _rec_row(self, seq, eeg_uv, hbo, hbr, acc_xyz=None, gyro_xyz=None,
@@ -1525,12 +1747,13 @@ class Monitor14(QtWidgets.QMainWindow):
             # 宁可不写这一行, 也不写出一份列错位、看起来正常的 CSV
             self._csv_shape_bad = getattr(self, "_csv_shape_bad", 0)+1
             if self._csv_shape_bad == 1:
+                self._rec_status_error = True
                 try: self.lbl_store.setText(f"● 记录异常: 行{len(row)}列≠表头{expect}列, 已停写")
                 except Exception: pass
             return
         self._writer.write_row(row); self._n_saved += 1
         if self._n_saved % 100 == 0:
-            self.lbl_store.setText(f"● 记录中: {self._csv_path.name} ({self._n_saved}行)")
+            self._refresh_record_status()
     def _derive_fnirs(self, raw):
         """20 路码值 -> (ΔHbO[10], ΔHbR[10], ΔOD[20])；基线未建完时返回 None。
 

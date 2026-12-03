@@ -139,7 +139,12 @@ def test_s2_2b_optional_switch_in_ui(tmp_path):
     optional = [c for c in header if c.endswith("_od") or c.startswith("hbo_")
                 or c.startswith("hbr_")]
     assert optional == [], f"取消可选开关后仍写入列: {optional[:5]}"
-    assert len(rows) == 2
+    # 2026-12-03: 停止记录时会按墙钟补空值占位行(seq=-1), 真实帧数仍为 2。
+    # 本用例验证的是"可选列不落盘", 不是总行数；占位行同样不能有可选列。
+    real = [r for r in rows if int(r["seq"]) != -1]
+    pad = [r for r in rows if int(r["seq"]) == -1]
+    assert len(real) == 2
+    assert all(r["eeg1_uv"] == "" for r in pad), "占位行不得带测量值"
     path.unlink(missing_ok=True)
 
 
@@ -181,7 +186,15 @@ def test_s2_4_edf_bdf_code_readback(tmp_path):
         out = tmp_path / name
         fn(csv_path, out, fs_eeg=999.0)  # 故意传错，验证以时间戳为准
         sig, hdr, _ = highlevel.read_edf(str(out))
-        assert len(sig) == 4, f"{name} 通道数 {len(sig)}≠4"
+        # 旧断言 len(sig)==4 作废（2026-12-02 ②）。依据：用户在 S2 截图明确要求
+        # 「通用格式保存」且「保存数据：原始数据、ΔOD、ΔHbO、ΔHbR」，
+        # EDF/BDF 不能只装 4 路 EEG。编号与函数名保留，不删号。
+        labels = [h["label"] for h in hdr]
+        assert labels[:4] == ["EEG1", "EEG2", "EEG3", "EEG4"], f"{name} EEG 前 4 路被改动"
+        assert any(x.startswith("dOD") for x in labels), f"{name} 缺 ΔOD 通道"
+        assert any(x.startswith("HbO") for x in labels), f"{name} 缺 ΔHbO 通道"
+        assert any(x.startswith("HbR") for x in labels), f"{name} 缺 ΔHbR 通道"
+        assert len(sig) == 44, f"{name} 通道数 {len(sig)}≠4EEG+40结果列"
         assert hdr[0]["sample_frequency"] == pytest.approx(100.0, abs=0.5)
         assert len(sig[0]) == 500, f"{name} 时长被补点: {len(sig[0])}≠500"
 

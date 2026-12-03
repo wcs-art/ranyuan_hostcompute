@@ -26,16 +26,141 @@ class CsvWriter:
     def close(self):
         self.f.close()
 
-def _read_csv_columns(csv_path: Union[str, Path]) -> dict[str, list[float]]:
-    """CSV -> 列字典。空串(未标定/未对时)记为 0.0, 只用于数值导出。"""
+def _read_csv_rows(csv_path: Union[str, Path]):
+    """CSV -> (列字典, 空值标记字典)。
+
+    空串在 cols 里仍是 0.0（兼容既有 EEG/raw 导出），但在 blanks 里记为 True。
+    S2 新增的 ΔOD/ΔHbO/ΔHbR 属于"算出来才有"的结果，不能拿这个 0.0 冒充实测值。
+    """
     import csv as _csv
 
     cols: dict[str, list[float]] = {}
+    blanks: dict[str, list[bool]] = {}
     with open(csv_path, encoding="utf-8-sig") as f:
         for row in _csv.DictReader(f):
             for k, v in row.items():
-                cols.setdefault(k, []).append(float(v) if v not in ("", None) else 0.0)
+                empty = v in ("", None)
+                cols.setdefault(k, []).append(0.0 if empty else float(v))
+                blanks.setdefault(k, []).append(empty)
+    return cols, blanks
+
+
+def _read_csv_columns(csv_path: Union[str, Path]) -> dict[str, list[float]]:
+    """CSV -> 列字典。空串(未标定/未对时)记为 0.0, 只用于数值导出。"""
+    cols, _ = _read_csv_rows(csv_path)
     return cols
+
+
+def _cols_nan(cols: dict, blanks: dict) -> dict:
+    """把空串位置还原为 NaN, 供通用格式导出使用。
+
+    `_read_csv_rows` 为兼容历史 EEG/raw 导出把空串记成 0.0, 但 0 是合法测量值:
+    设备停发后按墙钟补出的占位行若以 0 落进 EDF/XDF, 查看器会画成一条"实测 0 µV"
+    的平线, 与"无数据"完全无法区分。所有通用格式必须用这份 NaN 版本。
+    """
+    out: dict = {}
+    for name, vals in cols.items():
+        marks = blanks.get(name)
+        if marks:
+            out[name] = [float("nan") if empty else float(v)
+                         for v, empty in zip(vals, marks)]
+        else:
+            out[name] = list(vals)
+    return out
+
+
+def pad_csv_to_wall(csv_path: Union[str, Path], target_t: float, fs: float,
+                    header: Optional[list] = None, device_id: int = 1) -> tuple:
+    """把 CSV 尾部补空值行, 使 timestamp_s 跨度覆盖 [开始, 停止] 整段墙钟时间。
+
+    背景: 记录按"收到一帧写一行"工作。设备停发(充电锁/链路断)后到用户点停止
+    之间的时间原本不进文件, EDF 打开只有前一段。补的行**不带任何测量值**:
+    EEG/fNIRS/OD/HbO/HbR 全留空, seq=-1 标记为占位, battery_pct=-1 表示未上报。
+    绝不写 0 —— 0 是合法码值, 下游会当成真实采样。
+
+    返回 ``(补行数, 补后总行数)``。fs 用记录时的实测采样率, 保持导出后的时间轴
+    与真实采样段同一口径, 不引入第二种节奏。
+    """
+    cols, _ = _read_csv_rows(csv_path)
+    t = cols.get("timestamp_s") or []
+    if not t:
+        return 0, 0
+    last_t = float(t[-1])
+    fs = float(fs) if fs and float(fs) > 0 else 500.0
+    n = max(0, int(round((float(target_t) - last_t) * fs)))
+    if n <= 0:
+        return 0, len(t)
+
+    hdr = list(header) if header else list(CSV_HEADER)
+    optional = any(c.endswith("_od") or c.startswith("hbo_") or c.startswith("hbr_")
+                   for c in hdr)
+    extra = any(c in contract.EXTRA_COLUMNS for c in hdr)
+    nan = float("nan")
+    with open(csv_path, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        for i in range(1, n + 1):
+            tt = last_t + i / fs
+            fr = contract.Frame(
+                device_id=int(device_id), seq=-1,
+                t_device_ms=int(round(tt * 1000.0)), t_host_s=tt,
+                eeg_uv=[], fnirs_raw=[[nan, nan] for _ in range(contract.N_FNIRS)],
+                battery_pct=-1.0,
+            )
+            row = contract.frame_to_row(fr, optional=optional, extra=extra)
+            if len(row) != len(hdr):
+                raise ValueError(
+                    f"补占位行列数不一致: 行{len(row)}列, 表头{len(hdr)}列")
+            w.writerow(row)
+    return n, len(t) + n
+
+
+#: S2 截图(2026-12-02)要求通用格式也保存 ΔOD/ΔHbO/ΔHbR。
+#: 列定义只从契约层取，不在此复制列名/列数（单一事实源）。
+def _processed_column_specs() -> list[tuple[str, str, int]]:
+    """返回 [(CSV列名, SNIRF dataTypeLabel, 源探通道号), ...]，顺序固定。"""
+    #: 列名只从契约层取，不在本文件复制一份（单一事实源）。
+    header = contract.csv_header(optional=True)
+    wl_n = len(contract.FNIRS_WLS)
+    specs: list[tuple[str, str, int]] = []
+    for i, name in enumerate(c for c in header if c.endswith("_od")):
+        specs.append((name, "dOD", (i // wl_n) + 1))
+    for label, prefix in (("HbO", "hbo_"), ("HbR", "hbr_")):
+        for i, name in enumerate(c for c in header if c.startswith(prefix)):
+            specs.append((name, label, i + 1))
+    return specs
+
+
+def _usable_processed(cols: dict, blanks: dict, where: str, quiet: bool = False):
+    """只返回全段有值的结果列；有空值就跳过并打印，绝不写 0 冒充实测。"""
+    usable = []
+    for name, label, ch in _processed_column_specs():
+        if name not in cols:
+            continue
+        if not cols[name]:
+            continue
+        n_blank = sum(1 for b in blanks.get(name, []) if b)
+        if n_blank:
+            if not quiet:
+                print(f"[{where}] {name} 有 {n_blank} 个空值，未写入通用格式（不写 0 冒充实测）")
+            continue
+        usable.append((name, label, ch))
+    return usable
+
+
+def _channel_label(name: str, label: str, ch: int) -> str:
+    """EDF/XDF 的通道名：ΔOD 带波长，跳过某列时也不会和后一列撞名。"""
+    if label == "dOD":
+        return f"dOD_{name.split('_')[1]}_ch{ch}"   # fnirs{c}_{w}_od -> w
+    return f"{label}_ch{ch}"
+
+
+def processed_columns_summary(csv_path: Union[str, Path]) -> dict[str, int]:
+    """给界面显示用：CSV 里能进通用格式的 dOD/HbO/HbR 各几路。"""
+    cols, blanks = _read_csv_rows(csv_path)
+    counts = {"dOD": 0, "HbO": 0, "HbR": 0}
+    for name, label, ch in _usable_processed(cols, blanks, "S2", quiet=True):
+        counts[label] = counts.get(label, 0) + 1
+    return counts
 
 
 def _fs_from_time(cols: dict, fs_eeg: Optional[float] = None) -> float:
@@ -90,6 +215,16 @@ def _time_from_cols(cols: dict, fs: float):
     return t - t[0]
 
 
+def _safe_peak(s) -> float:
+    """量程峰值：忽略 NaN 占位点；整列无数据时返回 0，避免 NaN 污染量程。"""
+    import numpy as np
+    a = np.asarray(s, dtype=float)
+    if a.size == 0:
+        return 0.0
+    finite = np.abs(a[np.isfinite(a)])
+    return float(finite.max()) if finite.size else 0.0
+
+
 def _eeg_signals(cols: dict, fs_eeg: Optional[float]):
     """CSV -> (4 路信号, 采样率, 信号头)。EDF/BDF 共用，避免两份格式参数走偏。"""
     import math
@@ -113,7 +248,7 @@ def _eeg_signals(cols: dict, fs_eeg: Optional[float]):
 
     chs = []
     for i, s in enumerate(sigs):
-        peak = float(np.max(np.abs(s))) if s.size else 0.0
+        peak = _safe_peak(s)
         # 留 10% 余量, 下限 ±100 µV; 这样 16bit 量化在 ±100µV 时约 0.003 µV/LSB
         lim = max(100.0, math.ceil(peak * 1.1))
         chs.append(highlevel.make_signal_header(
@@ -122,6 +257,33 @@ def _eeg_signals(cols: dict, fs_eeg: Optional[float]):
             digital_min=-32768, digital_max=32767,
         ))
     return sigs, fs, chs
+
+
+def _fnirs_edf_signals(cols: dict, blanks: dict, fs: float, where: str):
+    """S2 截图(2026-12-02)：ΔOD/ΔHbO/ΔHbR 也要进通用格式，不只留在 CSV。
+
+    EEG 仍排在前 4 路，保持既有第三方配置可用；fNIRS 结果列附在后面。
+    列全空或含空值时不写该通道（不写 0 冒充实测），并打印跳过原因。
+    """
+    import math
+
+    import numpy as np
+    from pyedflib import highlevel
+
+    sigs = []
+    chs = []
+    for name, label, ch in _usable_processed(cols, blanks, where):
+        s = np.asarray(cols[name], dtype=float)
+        peak = _safe_peak(s)
+        lim = max(1e-3, math.ceil(peak * 1.1 * 1000) / 1000.0)
+        unit = "a.u." if label == "dOD" else "uM"
+        chs.append(highlevel.make_signal_header(
+            _channel_label(name, label, ch), dimension=unit, sample_frequency=fs,
+            physical_min=-lim, physical_max=lim,
+            digital_min=-32768, digital_max=32767,
+        ))
+        sigs.append(s)
+    return sigs, chs
 
 
 def _write_edf_family(csv_path, out_path, fs_eeg, file_type: int):
@@ -135,15 +297,33 @@ def _write_edf_family(csv_path, out_path, fs_eeg, file_type: int):
     import pyedflib
     from pyedflib import highlevel
 
-    cols = _read_csv_columns(csv_path)
-    sigs, fs, chs = _eeg_signals(cols, fs_eeg)
+    cols, blanks = _read_csv_rows(csv_path)
+    fs = _fs_from_time(cols, fs_eeg)
+    if fs <= 0:
+        fs = float(fs_eeg or 500.0)
+    eeg_cols = [f"eeg{i+1}_uv" for i in range(4)]
+    n_blank = sum(1 for c in eeg_cols
+                  for b in blanks.get(c, []) if b)
+    sigs, fs, chs = _eeg_signals(_cols_nan(cols, blanks), fs_eeg)
+    extra_sigs, extra_chs = _fnirs_edf_signals(
+        cols, blanks, fs, "EDF/BDF" if file_type == pyedflib.FILETYPE_EDF else "BDF")
+    sigs = sigs + extra_sigs
+    chs = chs + extra_chs
     n = len(sigs[0])
     spr = math.gcd(n, max(1, round(fs)))
+    if n_blank:
+        # EDF/BDF 没有 NaN 通道值: pyedflib 把 NaN 写成 physical_min, 查看器里
+        # 是一条贴底平线。pyedflib 0.1.42 的普通 EDF/BDF 不保留自由文本头字段
+        # (只有 EDF+ 保留), 所以不在这里假装写了标注 —— 占位事实由 CSV 的
+        # seq=-1 和界面日志承载, 对照 CSV 就能确认哪一段是非实测。
+        print(f"[EDF/BDF] 含 {n_blank} 点无数据占位段(贴底平线, 非实测 0 uV); "
+              f"CSV 中以 seq=-1 标记")
+    header = highlevel.make_header(patientname="aidsleep")
     with pyedflib.EdfWriter(str(out_path), n_channels=len(sigs),
                             file_type=file_type) as w:
         w.setDatarecordDuration(float(spr) / fs)
         w.setSignalHeaders(chs)
-        w.setHeader(highlevel.make_header(patientname="aidsleep"))
+        w.setHeader(header)
         w.writeSamples(sigs)
     return out_path
 
@@ -207,10 +387,11 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
     import h5py
     import numpy as np
 
-    cols = _read_csv_columns(csv_path)
+    cols, blanks = _read_csv_rows(csv_path)
 
+    nan_cols = _cols_nan(cols, blanks)
     names = _resolve_fnirs_columns(cols)
-    data = np.array([cols[c] for c in names], dtype=np.float64).T      # (time, 20)
+    data = np.array([nan_cols[c] for c in names], dtype=np.float64).T   # (time, 20)
     # 规范: time 相对原点。旧记录的时间戳是"写盘时刻"，批量写盘时呈台阶，
     # 直接 t-t[0] 会让 Homer3 读到一串几乎重复的采样点；这里统一走台阶检测。
     t = _time_from_cols(cols, _fs_from_time(cols, fs_eeg))
@@ -255,6 +436,30 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
             g.create_dataset("dataType", data=np.int32(1))           # 1 = CW 原始幅度
             g.create_dataset("dataTypeIndex", data=np.int32(1))      # 规范必填
 
+        # S2 截图(2026-12-02)：processed 的 ΔOD/ΔHbO/ΔHbR 也要进通用格式。
+        # SNIRF 1.0 规定 dataType=99999 时 dataTypeLabel 必填，且
+        # sourceIndex/detectorIndex/wavelengthIndex 仍是 required（无例外）。
+        # processed 结果没有波长语义，wavelengthIndex 固定写 1，仅满足结构要求，
+        # 不代表该浓度值属于 760 nm。
+        usable = _usable_processed(cols, blanks, "SNIRF")
+        if usable:
+            d2 = nirs.create_group("data2")
+            d2.create_dataset("dataTimeSeries",
+                              data=np.array([cols[n] for n, _, _ in usable], dtype=np.float64).T)
+            d2.create_dataset("time", data=t)
+            d2.create_dataset("name", data="S2 derived: dOD / HbO / HbR from recorded CSV")
+            seen = {}
+            for k, (name, label, ch) in enumerate(usable, start=1):
+                idx = seen.get(label, 0) + 1
+                seen[label] = idx
+                g = d2.create_group(f"measurementList{k}")
+                g.create_dataset("sourceIndex", data=np.int32(1))
+                g.create_dataset("detectorIndex", data=np.int32(ch))
+                g.create_dataset("wavelengthIndex", data=np.int32(1))
+                g.create_dataset("dataType", data=np.int32(99999))
+                g.create_dataset("dataTypeIndex", data=np.int32(idx))
+                g.create_dataset("dataTypeLabel", data=label)
+
         pr = nirs.create_group("probe")
         pr.create_dataset("wavelengths", data=wl)
         pr.create_dataset("sourcePos3D", data=src_pos)
@@ -289,6 +494,10 @@ def export_xdf(sessions: dict, out_path: Union[str, Path],
         item = (val[0], float(val[1]), val[2] if len(val) > 2 else "EEG")
         if len(val) > 3:
             item += (float(val[3]),)          # 真实起始时间戳（秒）
+        if len(val) > 4:
+            item += (val[4],)                 # 逐样本真实时间戳（无则 None）
+        if len(val) > 5:
+            item += (val[5],)                 # 通道标签（无则 ch1..chN）
         norm[name] = item
     return write_xdf(out_path, norm, clock_offsets=clock_offsets)
 
@@ -306,20 +515,29 @@ def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
 
     import numpy as np
 
-    cols = _read_csv_columns(csv_path)
+    cols, blanks = _read_csv_rows(csv_path)
     fs = _fs_from_time(cols, fs_eeg)
     if fs <= 0:
         fs = float(fs_eeg or 500.0)
     t = _time_from_cols(cols, fs)
+    nan_cols = _cols_nan(cols, blanks)
     eeg_cols = [f"eeg{i+1}_uv" for i in range(4)]
-    eeg = np.asarray([cols[c] for c in eeg_cols if c in cols], dtype=np.float64)
+    eeg = np.asarray([nan_cols[c] for c in eeg_cols if c in nan_cols], dtype=np.float64)
     if eeg.size == 0:
         raise ValueError("CSV 里没有 EEG 列，无法导出 XDF")
     streams = {"Aidsleep_EEG_1": (eeg, fs, "EEG", float(t[0]) if t.size else 0.0)}
     intensity_cols = _resolve_fnirs_columns(cols)
-    fn = np.asarray([cols[c] for c in intensity_cols], dtype=np.float64)
+    fn = np.asarray([nan_cols[c] for c in intensity_cols], dtype=np.float64)
     if fn.size:
         streams["Aidsleep_fNIRS_1"] = (fn, fs, "fNIRS", float(t[0]))
+    # S2 截图(2026-12-02)：ΔOD/ΔHbO/ΔHbR 也要进通用格式，单独一条 stream，
+    # 通道标签写清来源，避免下游把原始光强和浓度混为一谈。
+    usable = _usable_processed(cols, blanks, "XDF")
+    if usable:
+        derived = np.asarray([cols[n] for n, _, _ in usable], dtype=np.float64)
+        labels = [_channel_label(name, label, ch) for name, label, ch in usable]
+        streams["Aidsleep_fnirs_derived_1"] = (
+            derived, fs, "fNIRS", float(t[0]) if t.size else 0.0, None, labels)
     abs_ms = [v for v in cols.get("time_abs_ms", []) if v > 0]
     offsets = None
     if abs_ms and t.size == len(cols.get("time_abs_ms", [])):

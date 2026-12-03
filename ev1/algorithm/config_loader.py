@@ -21,6 +21,11 @@ REQUIRED_SECTIONS = ("optical", "mbll")
 MBLL_KEYS = ("e_hbo_760", "e_hbr_760", "e_hbo_850", "e_hbr_850",
              "dpf_760", "dpf_850", "src_det_cm")
 
+#: DPF 文献经验公式系数，事实源是 fnirs_calibration.json 的 dpf_model 段。
+#: 代码里不许再写一份公式系数常量；改数值只改 JSON 那一段。
+DPF_MODEL_KEYS = ("c0", "age_coeff", "age_exp",
+                  "lambda3", "lambda2", "lambda1")
+
 
 def load_fnirs_calibration() -> dict:
     if not CALIBRATION_FILE.exists():
@@ -45,6 +50,71 @@ def _positive(value, name: str) -> float:
     return v
 
 
+def _finite(value, name: str) -> float:
+    """有限数字校验（DPF 公式里有负系数，不能用 _positive）。"""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} 必须是数字，收到 {value!r}") from None
+    if not math.isfinite(v):
+        raise ValueError(f"{name} 必须是有限数，收到 {value!r}")
+    return v
+
+
+def _validate_dpf_model(cfg: dict) -> dict:
+    """校验 dpf_model 段并返回规范化结果；缺段/系数被改坏都显式报错。
+
+    不回退到代码里的默认系数——那会让配置写了却没生效，现场最难查。
+    """
+    m = cfg.get("dpf_model")
+    if not isinstance(m, dict):
+        raise ValueError(f"光学配置缺 dpf_model 段: {CALIBRATION_FILE}")
+    c = m.get("coefficients")
+    if not isinstance(c, dict):
+        raise ValueError("dpf_model.coefficients 必须是对象")
+    coeffs = {}
+    for k in DPF_MODEL_KEYS:
+        if k not in c:
+            raise ValueError(f"dpf_model.coefficients 缺字段 {k}")
+        coeffs[k] = _finite(c[k], f"dpf_model.coefficients.{k}")
+
+    def _range(key: str):
+        v = m.get(key)
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            raise ValueError(f"dpf_model.{key} 必须是 [下限, 上限]")
+        lo = _finite(v[0], f"dpf_model.{key}[0]")
+        hi = _finite(v[1], f"dpf_model.{key}[1]")
+        if not lo < hi:
+            raise ValueError(f"dpf_model.{key} 下限必须小于上限，收到 {v!r}")
+        return (lo, hi)
+
+    wl_range = _range("wavelength_nm_range")
+    age_range = _range("age_years_range")
+    age = m.get("age_years")
+    if age is not None:
+        age = _finite(age, "dpf_model.age_years")
+        if not (age_range[0] <= age <= age_range[1]):
+            raise ValueError(
+                f"dpf_model.age_years={age} 超出 {age_range}；"
+                "受试者年龄不许编默认值")
+    return {
+        "coefficients": coeffs,
+        "wavelength_nm_range": wl_range,
+        "age_years_range": age_range,
+        "age_years": age,
+        "active": bool(m.get("active")),
+        "status": m.get("status", ""),
+        "source": m.get("source", ""),
+        "formula": m.get("formula", ""),
+        "applies_to": m.get("applies_to", ""),
+    }
+
+
+def load_dpf_model() -> dict:
+    """读取 DPF 经验公式配置（唯一事实源）；离线标定模块专用。"""
+    return _validate_dpf_model(load_fnirs_calibration())
+
+
 def save_fnirs_calibration(cfg: dict) -> Path:
     """校验后原子写入唯一配置入口；失败抛异常，调用方必须显示。"""
     if not isinstance(cfg, dict):
@@ -52,6 +122,8 @@ def save_fnirs_calibration(cfg: dict) -> Path:
     for key in REQUIRED_SECTIONS:
         if key not in cfg:
             raise ValueError(f"光学配置缺字段 {key}")
+    if "dpf_model" in cfg:
+        _validate_dpf_model(cfg)   # 保存时也不许把公式系数写坏
     opt = cfg["optical"]
     mb = cfg["mbll"]
     lux = opt.get("lux_per_lsb")

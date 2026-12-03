@@ -1,5 +1,7 @@
 """串口模式切换命令的顺序和确认，无需连接真实设备。"""
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -38,7 +40,10 @@ class FakeSerial:
             b"EEG UART ON\r\n": b"OK EEG UART ON\r\n",
             b"EEG OUTPUT UDP\r\n": b"OK EEG OUTPUT UDP result=0\r\n",
         }
-        response = self.replies.get(data, default.get(data, b""))
+        if data.startswith(b"TIME SYNC "):
+            response = b"OK TIME SYNC tick_ms=1\r\n"
+        else:
+            response = self.replies.get(data, default.get(data, b""))
         self.pending = response.pop(0) if isinstance(response, list) else response
         return len(data)
 
@@ -66,8 +71,10 @@ class ModeCommandTest(unittest.TestCase):
             opened = SerialReceiver(com="COM17", baud=921600)._open()
         self.assertIs(opened, port)
         factory.assert_called_once_with("COM17", 921600, timeout=0.2, write_timeout=2)
+        sync = [w for w in port.writes if w.startswith(b"TIME SYNC ")]
+        self.assertEqual(len(sync), 1)
         self.assertEqual(port.writes,
-                         [b"EEG OUTPUT UART\r\n", b"EEG UART ON\r\n"])
+                         [b"EEG OUTPUT UART\r\n", sync[0], b"EEG UART ON\r\n"])
         self.assertFalse(port.closed)
 
     def test_udp_mode_releases_control_port(self):
@@ -86,8 +93,11 @@ class ModeCommandTest(unittest.TestCase):
         })
         with mock.patch("serial.Serial", return_value=port):
             SerialReceiver(com="COM17", baud=921600)._open()
-        self.assertEqual(port.writes, [b"EEG OUTPUT UART\r\n", b"EEG UART ON\r\n",
-                                       b"CHARGE OFF\r\n", b"EEG UART ON\r\n"])
+        sync = [w for w in port.writes if w.startswith(b"TIME SYNC ")]
+        self.assertEqual(len(sync), 1)
+        self.assertEqual(port.writes, [b"EEG OUTPUT UART\r\n", sync[0],
+                                       b"EEG UART ON\r\n", b"CHARGE OFF\r\n",
+                                       b"EEG UART ON\r\n"])
 
     def test_udp_charge_lock_is_cleared_before_retry(self):
         port = FakeSerial({
@@ -222,6 +232,42 @@ class BatteryStatusQueryTest(unittest.TestCase):
 
         rx._query_commands(BrokenPort())
         self.assertIn("发送失败", rx.stats()["query_error"])
+
+    def test_serial_forced_battery_query_does_not_wait_for_incoming_bytes(self):
+        """充电禁传停发 EEG 后没有新字节，也必须能主动发出 BAT READ。
+
+        旧实现把轮询放在 `if d:` 内：没有帧就没有查询，手动点读电量会一直
+        停在 --%。现场表现就是"电量有时能查到，有时查不到"。
+        """
+        class NoDataThenStop(FakeSerial):
+            def __init__(self):
+                super().__init__()
+                self.reads = 0
+
+            def read(self, size):
+                self.reads += 1
+                if self.reads >= 3:
+                    raise StopIteration
+                return b""
+
+        port = NoDataThenStop()
+        rx = SerialReceiver(com="COM17")
+        rx.running = True
+        rx.request_battery()
+        with self.assertRaises(StopIteration):
+            rx._read_loop(port)
+        self.assertEqual(port.writes, [b"BAT READ\r\n"])
+        self.assertEqual(rx.stats()["last_query"], "BAT READ")
+
+    def test_serial_poll_skips_during_charge_transaction(self):
+        """CHARGE 命令等回包期间不能插入 BAT READ，避免两条文本命令打架。"""
+        port = FakeSerial()
+        rx = SerialReceiver(com="COM17")
+        rx._text_waiter = {"buf": bytearray(), "lock": threading.Lock()}
+        rx.request_battery()
+        rx._poll_if_due(port, time.monotonic())
+        self.assertEqual(port.writes, [])
+        self.assertTrue(rx._force_battery)   # 请求保留，充电事务结束后再发
 
     def test_ascii_reply_glued_to_binary_tail_is_parsed(self):
         """回包贴在 AA55 帧二进制尾后也能抓到；纯二进制残片不当回包。"""

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Optional, Union
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -157,18 +158,71 @@ def od_delta(
 # --------------------------------------------------------------------------
 
 
-def extinction_matrix(params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
-    """2x2 消光矩阵, 行=(760, 850), 列=(HbO, HbR), 单位 1/(mM·cm)。"""
+@dataclass(frozen=True)
+class MbllMatrix:
+    """一次算好的 MBLL 解算矩阵（预计算，运行期不再重建）。
+
+    物理系数只从 FnirsOpticalParams 读，本对象只保存推导量，不复制任何系数
+    数值。Cramer 系数已把 1/det 折进去：
+        hbo = c_hbo_0*b0 + c_hbo_1*b1
+        hbr = c_hbr_0*b0 + c_hbr_1*b1
+    其中 b0 = ΔOD760 / (DPF760·L)、b1 = ΔOD850 / (DPF850·L)。
+    """
+
+    extinction: np.ndarray          # 2x2, 1/(mM·cm)
+    path_cm: np.ndarray             # [DPF760·L, DPF850·L], cm
+    det: float
+    scale: float
+    singular: bool
+    c_hbo_0: float
+    c_hbo_1: float
+    c_hbr_0: float
+    c_hbr_1: float
+
+
+def build_mbll_matrix(params: Optional[FnirsOpticalParams] = None) -> MbllMatrix:
+    """从配置构造一次 MBLL 矩阵；DPF/ε/L 变化必须重新构造（或走 _matrix_for）。
+
+    对应文档策略「将 DPF、消光系数、源探距离作为配置参数，预计算 MBLL
+    矩阵，运行期间不再反复求解 DPF」。奇异只标记不抛异常，由 mbll_batch
+    按文档 §1.5 输出 NaN 并计数。
+    """
     p = _p(params)
-    return np.array(
+    E = np.array(
         [[p.e_hbo_760, p.e_hbr_760], [p.e_hbo_850, p.e_hbr_850]], dtype=float
     )
+    dp = np.array([p.dpf_760 * p.src_det_cm,
+                   p.dpf_850 * p.src_det_cm], dtype=float)
+    det = float(E[0, 0] * E[1, 1] - E[0, 1] * E[1, 0])
+    scale = float(np.max(np.abs(E))) ** 2
+    singular = not (abs(det) > p.det_eps * scale)
+    if singular:
+        c = (0.0, 0.0, 0.0, 0.0)
+    else:
+        c = (E[1, 1] / det, -E[0, 1] / det,
+             -E[1, 0] / det, E[0, 0] / det)
+    E.setflags(write=False)
+    dp.setflags(write=False)
+    return MbllMatrix(E, dp, det, scale, singular, *c)
+
+
+@lru_cache(maxsize=64)
+def _matrix_for(p: FnirsOpticalParams) -> MbllMatrix:
+    """同一组系数只构建一次；reload_params() 生成新对象，不会串味。"""
+    return build_mbll_matrix(p)
+
+
+def extinction_matrix(params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
+    """2x2 消光矩阵, 行=(760, 850), 列=(HbO, HbR), 单位 1/(mM·cm)。
+
+    返回副本：调用方改动不能污染预计算缓存。
+    """
+    return _matrix_for(_p(params)).extinction.copy()
 
 
 def differential_path_cm(params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
-    """[DPF_760·L, DPF_850·L], 单位 cm。"""
-    p = _p(params)
-    return np.array([p.dpf_760 * p.src_det_cm, p.dpf_850 * p.src_det_cm], dtype=float)
+    """[DPF_760·L, DPF_850·L], 单位 cm。返回副本。"""
+    return _matrix_for(_p(params)).path_cm.copy()
 
 
 @dataclass(frozen=True)
@@ -223,20 +277,18 @@ def mbll_batch(
     masked = ~ok
     n_masked = int(np.count_nonzero(masked))
 
-    E = extinction_matrix(p)
-    dp = differential_path_cm(p)
-    det = float(E[0, 0] * E[1, 1] - E[0, 1] * E[1, 0])
-    scale = float(np.max(np.abs(E))) ** 2
-
-    if not abs(det) > p.det_eps * scale:
+    # 矩阵/行列式/Cramer 系数已在配置阶段算好（_matrix_for 缓存），
+    # 运行期只做乘加：不重建 E、不重算 det，更不在每帧求解 DPF。
+    M = _matrix_for(p)
+    if M.singular:
         nan = np.full(shape, np.nan)
         return MbllResult(nan, nan.copy(), n_total - n_masked, n_total, n_masked)
 
     with np.errstate(invalid="ignore", divide="ignore"):
-        b0 = b760 / dp[0]
-        b1 = b850 / dp[1]
-        hbo = (E[1, 1] * b0 - E[0, 1] * b1) / det
-        hbr = (-E[1, 0] * b0 + E[0, 0] * b1) / det
+        b0 = b760 / M.path_cm[0]
+        b1 = b850 / M.path_cm[1]
+        hbo = M.c_hbo_0 * b0 + M.c_hbo_1 * b1
+        hbr = M.c_hbr_0 * b0 + M.c_hbr_1 * b1
 
     singular = ~(np.isfinite(hbo) & np.isfinite(hbr))
     bad = singular | masked                 # 被排除的位不再重复算作奇异

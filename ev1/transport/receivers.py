@@ -10,6 +10,12 @@ import ipaddress
 import re
 from collections import deque
 
+#: 2026-12-03 新采集板 USART1 固定 3,000,000 baud（EEG 1000 SPS / 100B 帧）。
+#: 全代码唯一的串口波特率缺省值；实际值由 config/run.json 覆盖，界面/入口都
+#: 从这里或配置取值，不许再复制 921600 或 3000000 字面量。
+DEFAULT_BAUD = 3_000_000
+
+
 #: UDP 单包上限。原值 8192 会在模组攒包时截断(100帧/秒×90B≈9KB), 导致整包 CRC 全错。
 MAX_DGRAM = 65535
 
@@ -77,8 +83,34 @@ class ChargeLockError(LinkError):
     """固件明确拒绝 EEG 传输，因为充电禁传正在生效。"""
 
 
-def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float) -> None:
-    """在 USART1 上发文本命令并确认固件回复，跳过可能混入的二进制帧。"""
+#: 充电控制命令与回包格式来自下位机 README_UART_COMMANDS.md:43-44：
+#:   CHARGE ON  -> OK/ERR CHARGE ON  result=<u>\r\n
+#:   CHARGE OFF -> OK/ERR CHARGE OFF result=<u>\r\n
+#: result=0 才是应用成功；result=8 也回 OK，但只是请求已记入 RAM，PMIC 尚未应用。
+#: 充电请求只保存在 RAM，重启后回到上电默认 ON。
+CHARGE_COMMANDS = {True: "CHARGE ON", False: "CHARGE OFF"}
+
+
+def parse_charge_reply(received: bytes, on: bool) -> tuple[bool, str]:
+    """解析 CHARGE ON/OFF 回包。返回 (是否应用成功, 给现场看的原因)。"""
+    name = "ON" if on else "OFF"
+    text = received.decode("ascii", "replace")
+    m = re.search(r"\b(OK|ERR)\s+CHARGE\s+" + name + r"\s+result\s*=\s*(\d+)",
+                  text, re.I)
+    if not m:
+        return False, f"未收到 CHARGE {name} 的明确回包（原文: {text[:160]!r}）"
+    status, result = m.group(1).upper(), int(m.group(2))
+    if status == "ERR" or result != 0:
+        if result == 8:
+            return (False, f"CHARGE {name} result=8：请求已记录，但 PMIC 未处于可操作状态"
+                           f"或未发现预期地址，操作未应用")
+        return False, f"CHARGE {name} 失败：{status} result={result}"
+    return True, f"CHARGE {name} result=0 已应用"
+
+
+def _send_charge_text(ser, on: bool, timeout_s: float = 3.0) -> tuple[bool, str]:
+    """在指定串口上发一条 CHARGE 命令，等带完整 result 的回包。"""
+    command = CHARGE_COMMANDS[bool(on)]
     ser.reset_input_buffer()
     ser.write(command.encode("ascii") + b"\r\n")
     ser.flush()
@@ -86,9 +118,59 @@ def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float) -> N
     received = bytearray()
     while time.monotonic() < deadline:
         chunk = ser.read(min(max(ser.in_waiting, 1), 512))
+        if chunk:
+            received.extend(chunk)
+            # result 字段可能分块到达；没收全就继续等，不要拿半行判失败。
+            if re.search(rb"result\s*=\s*\d+", received):
+                return parse_charge_reply(bytes(received), bool(on))
+        else:
+            time.sleep(0.01)
+        del received[:-4096]
+    return False, (f"CHARGE {'ON' if on else 'OFF'} 已发送，但 {timeout_s:g}s 内没有收到"
+                   f"明确回包（原文: {bytes(received)[:160]!r}）")
+
+
+def request_charge(com: str, baud: int, on: bool) -> tuple[bool, str]:
+    """临时占用控制串口发 CHARGE 命令（UDP/TCP 链路走这条）。
+
+    串口链路不能用这个：Windows 串口独占，另开会 PermissionError，
+    必须用 SerialReceiver.send_charge() 复用已打开的句柄。
+    """
+    try:
+        import serial
+    except ImportError as exc:
+        raise LinkError("发送充电命令需要 pyserial，请安装 pyserial") from exc
+    try:
+        with serial.Serial(com, int(baud), timeout=0.2, write_timeout=2) as ser:
+            return _send_charge_text(ser, bool(on))
+    except LinkError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+        raise LinkError(f"控制串口 {com} 打开失败，充电命令未发送: {exc}") from exc
+
+
+def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float,
+                      capture: Optional[bytearray] = None, reset: bool = True) -> None:
+    """在 USART1 上发文本命令并确认固件回复，跳过可能混入的二进制帧。
+
+    capture 不为 None 时把等待 ACK 期间读到的字节原样保存，交给接收器入队；
+    reset=False 用于"板子已在连续发帧"的场景，避免为了等 ACK 丢掉帧。
+    """
+    if reset:
+        ser.reset_input_buffer()
+    ser.write(command.encode("ascii") + b"\r\n")
+    ser.flush()
+    deadline = time.monotonic() + timeout_s
+    received = bytearray()
+    total_bytes = 0
+    while time.monotonic() < deadline:
+        chunk = ser.read(min(max(ser.in_waiting, 1), 512))
         if not chunk:
             continue
         received.extend(chunk)
+        if capture is not None:
+            capture.extend(chunk)
+        total_bytes += len(chunk)
         if expected in received:
             return
         if b"ERR EEG UART blocked by charge lock" in received or \
@@ -101,18 +183,23 @@ def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float) -> N
             line = received.split(b"CHARGE OFF result=", 1)[1].split(b"\n", 1)[0].strip()
             raise LinkError(f"CHARGE OFF 未实际生效 (result={line.decode('ascii', 'replace')})；请检查电源管理芯片")
         del received[:-4096]
-    raise LinkError(f"{command} 已发送，但 {timeout_s:g}s 内没有收到固件确认；请检查控制串口和波特率")
+    raise LinkError(f"{command} 已发送，但 {timeout_s:g}s 内没有收到固件确认"
+                    f"（期间收到 {total_bytes} 字节，尾部原文: {bytes(received[-160:])!r}）；"
+                    "请检查控制串口和波特率")
 
 
 def _start_eeg_with_charge_unlock(ser, command: str, expected: bytes,
-                                  timeout_s: float) -> None:
+                                  timeout_s: float,
+                                  capture: Optional[bytearray] = None,
+                                  reset: bool = True) -> None:
     """只在固件明确报告充电禁传时关闭充电，并确认应用后重试。"""
     try:
-        _send_eeg_command(ser, command, expected, timeout_s)
+        _send_eeg_command(ser, command, expected, timeout_s, capture, reset)
     except ChargeLockError:
-        _send_eeg_command(ser, "CHARGE OFF", b"OK CHARGE OFF result=0", 3.0)
+        _send_eeg_command(ser, "CHARGE OFF", b"OK CHARGE OFF result=0", 3.0,
+                          capture, reset)
         try:
-            _send_eeg_command(ser, command, expected, timeout_s)
+            _send_eeg_command(ser, command, expected, timeout_s, capture, reset)
         except ChargeLockError as exc:
             raise LinkError("已发送 CHARGE OFF，但固件仍禁止 EEG 传输；请检查 BAT READ 和电源状态") from exc
 
@@ -253,7 +340,7 @@ class EspUdpReceiver(_ByteReceiver):
     kind = "udp-eeg"
 
     def __init__(self, target_ip: str, port: int = 5000, bufsize: int = MAX_DGRAM,
-                 status_com: Optional[str] = None, status_baud: int = 921600):
+                 status_com: Optional[str] = None, status_baud: int = DEFAULT_BAUD):
         super().__init__(bufsize)
         try:
             self.target_ip = str(ipaddress.IPv4Address(target_ip))
@@ -697,7 +784,7 @@ class SerialReceiver(_ByteReceiver):
 
     kind = "serial"
 
-    def __init__(self, com: str = "COM3", baud: int = 921600, bufsize: int = MAX_DGRAM,
+    def __init__(self, com: str = "COM3", baud: int = DEFAULT_BAUD, bufsize: int = MAX_DGRAM,
                  retry_s: float = 2.0):
         super().__init__(bufsize)
         self.com = com
@@ -718,13 +805,188 @@ class SerialReceiver(_ByteReceiver):
         self._ascii_tail = b""
         self._last_query_t = 0.0
         self._query_idx = 0          # 探测阶段轮换 POLL_COMMANDS，避免连发同一条
+        # 下行命令要写**同一个**句柄：串口模式端口被本类的读线程独占，
+        # 另开一个句柄会 PermissionError（现场表现：点"工程测试"没反应）。
+        self._w_lock = threading.Lock()
+        #: 文本命令事务：读线程把这段回包转给发命令的线程，避免被状态解析吃掉。
+        self._text_waiter = None
+        #: 连接前探测窗口读到的字节：必须原样入队，不能为了"等 ACK"丢帧。
+        self._pre_bytes = b""
+        #: 本次连接的模式判定说明（真机帧流/命令确认），写进启动日志。
+        self.mode_note = ""
+
+    def write_frame(self, data: bytes) -> int:
+        """把一条已编码的下行命令帧写进本类持有的串口句柄（F4/F5 工程测试用）。
+
+        与读线程并发：Windows 上 pyserial 的 read/write 可并行，但两条写不能
+        交叉，所以用锁；写失败抛 LinkError，不许静默——按钮点了没反应最难查。
+        """
+        data = bytes(data)
+        with self._w_lock:
+            ser = self._ser
+            if ser is None or not self.running:
+                raise LinkError(f"串口 {self.com} 未打开或已断开，命令未发送")
+            try:
+                n = ser.write(data)
+                ser.flush()
+            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+                raise LinkError(f"串口 {self.com} 写命令失败: {exc}") from exc
+        if n != len(data):
+            raise LinkError(f"串口短写 {n}/{len(data)} 字节，命令可能没发全")
+        return int(n)
+
+    def send_charge(self, on: bool, timeout_s: float = 3.0) -> tuple[bool, str]:
+        """在本类持有的串口句柄上发 CHARGE ON/OFF，等明确回包。
+
+        串口模式端口被本类读线程独占，另开句柄必被拒；所以这里读写同一句柄。
+        回包由读线程通过 `_text_waiter` 转交，不能被 BAT/EEG 状态解析吞掉。
+        """
+        if not self.running or self._ser is None:
+            raise LinkError(f"串口 {self.com} 未打开或已断开，充电命令未发送")
+        waiter = {"buf": bytearray(), "lock": threading.Lock()}
+        command = CHARGE_COMMANDS[bool(on)]
+        # 写命令时持锁；等待回包时必须放锁，否则读线程被锁在轮询上，
+        # 没人把回包交给 waiter，CHARGE 命令必然超时。
+        with self._w_lock:
+            ser = self._ser
+            if ser is None:
+                raise LinkError(f"串口 {self.com} 已断开，充电命令未发送")
+            self._text_waiter = waiter
+            try:
+                ser.reset_input_buffer()
+                ser.write(command.encode("ascii") + b"\r\n")
+                ser.flush()
+            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+                self._text_waiter = None
+                raise LinkError(f"串口 {self.com} 发 {command} 失败: {exc}") from exc
+        try:
+            deadline = time.monotonic() + timeout_s
+            received = bytearray()
+            while time.monotonic() < deadline:
+                with waiter["lock"]:
+                    chunk = bytes(waiter["buf"])
+                    waiter["buf"].clear()
+                received.extend(chunk)
+                if re.search(rb"result\s*=\s*\d+", received):
+                    return parse_charge_reply(bytes(received), bool(on))
+                time.sleep(0.01)
+            return False, (f"{command} 已发送，但 {timeout_s:g}s 内没有收到明确回包"
+                           f"（原文: {bytes(received)[:160]!r}）")
+        finally:
+            self._text_waiter = None
+
+    def _text_transaction(self, command: str, expected: bytes,
+                          timeout_s: float) -> tuple[bool, str, bytes]:
+        """在已打开的串口句柄上发一条文本命令并等回包，返回 (成功, 说明, 原文)。
+
+        与 send_charge 用同一套 `_text_waiter` 事务：端口被本类读线程独占，
+        不能另开句柄；回包交给发命令的线程，不被 BAT/状态解析吞掉。
+        写命令时持锁，等回包时放锁，否则读线程进不来必然超时。
+        """
+        if not self.running or self._ser is None:
+            raise LinkError(f"串口 {self.com} 未打开或已断开，{command} 未发送")
+        waiter = {"buf": bytearray(), "lock": threading.Lock()}
+        with self._w_lock:
+            ser = self._ser
+            if ser is None:
+                raise LinkError(f"串口 {self.com} 已断开，{command} 未发送")
+            self._text_waiter = waiter
+            try:
+                ser.reset_input_buffer()
+                ser.write(command.encode("ascii") + b"\r\n")
+                ser.flush()
+            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+                self._text_waiter = None
+                raise LinkError(f"串口 {self.com} 发 {command} 失败: {exc}") from exc
+        try:
+            deadline = time.monotonic() + timeout_s
+            received = bytearray()
+            while time.monotonic() < deadline:
+                with waiter["lock"]:
+                    chunk = bytes(waiter["buf"])
+                    waiter["buf"].clear()
+                received.extend(chunk)
+                if expected in received:
+                    return True, f"{command} 已确认", bytes(received)
+                if (b"blocked by charge lock" in received
+                        or b"ERR EEG UART" in received):
+                    return False, f"{command} 被固件拒绝（充电禁传未解除）", bytes(received)
+                time.sleep(0.01)
+            return (False,
+                    f"{command} 已发送，但 {timeout_s:g}s 内未收到确认"
+                    f"（原文: {bytes(received)[:160]!r}）", bytes(received))
+        finally:
+            self._text_waiter = None
+
+    def resume_eeg_uart(self, timeout_s: float = 4.0) -> tuple[bool, str]:
+        """停充后补发 EEG UART ON，恢复固件 EEG 发送。
+
+        固件在 CHARGE LOCK 解除后不会主动恢复 EEG UART 输出（README_UART_COMMANDS），
+        必须再发一条命令。若回包仍报充电禁传，先确认 CHARGE OFF 应用成功再重试一次，
+        不让波形卡在"已停充却没数据"。
+        """
+        ok, msg, raw = self._text_transaction(
+            "EEG UART ON", b"OK EEG UART ON", timeout_s)
+        if ok:
+            if self.error and "充电禁传" in self.error:
+                self.error = None
+            return True, msg + "，固件恢复 EEG 发送"
+        if b"blocked by charge lock" in raw:
+            ok_off, msg_off = self.send_charge(False)
+            if not ok_off:
+                return False, f"EEG 恢复失败：充电禁传仍在，CHARGE OFF 未应用（{msg_off}）"
+            ok, msg, raw = self._text_transaction(
+                "EEG UART ON", b"OK EEG UART ON", timeout_s)
+            if not ok:
+                return False, f"CHARGE OFF 已应用，但 EEG UART ON 未确认（{msg}）"
+            if self.error and "充电禁传" in self.error:
+                self.error = None
+            return True, "CHARGE OFF 解禁 + " + msg + "，固件恢复 EEG 发送"
+        return False, f"EEG 恢复失败：{msg}"
+
+    @staticmethod
+    def _probe_stream(ser, seconds: float = 0.25) -> tuple:
+        """打开串口后观察一小段字节；连续无数据时提前结束，别让测试白等。"""
+        from device_frame import FRAME_HEAD
+        buf = bytearray()
+        deadline = time.monotonic() + seconds
+        idle_deadline = time.monotonic() + 0.12
+        while time.monotonic() < deadline:
+            n = ser.in_waiting
+            if n:
+                buf.extend(ser.read(min(n, 4096)))
+                idle_deadline = time.monotonic() + 0.12
+            elif time.monotonic() >= idle_deadline:
+                break
+            else:
+                time.sleep(0.005)
+        return bytes(buf), FRAME_HEAD
 
     def _open(self):
-        """打开串口并切到 EEG UART 输出。失败抛 LinkError(中文原因)。"""
+        """打开串口并按交接文档完成 EEG 输出/校时/开流。失败抛 LinkError。
+
+        2026-12-03 真机 COM3 @3M：上电后可能已在连续输出 100B AA55 帧。
+        先探测帧流，但不跳过命令：ASCII ACK 混在帧流里仍可识别；等待 ACK
+        期间读到的字节全部暂存，start() 时原样入队，不为了握手丢帧。
+        """
         ser = _open_serial_handle(self.com, self.baud)
         try:
-            _send_eeg_command(ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0", 3.0)
-            _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON", 3.0)
+            pre, frame_head = self._probe_stream(ser)
+            self._pre_bytes = pre
+            streaming = pre.count(frame_head) >= 2
+            cmd_bytes = bytearray()
+            _send_eeg_command(ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
+                              3.0, capture=cmd_bytes, reset=not streaming)
+            sync_cmd = "TIME SYNC %d" % (time.time_ns() // 1_000_000)
+            _send_eeg_command(ser, sync_cmd, b"OK TIME SYNC", 3.0,
+                              capture=cmd_bytes, reset=not streaming)
+            _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON",
+                                          3.0, capture=cmd_bytes, reset=not streaming)
+            self._pre_bytes = bytes(pre) + bytes(cmd_bytes)
+            self.mode_note = (f"检测到 {self.com} @{self.baud} 已有 AA55 帧流"
+                              f"（探测 {len(pre)} B）；仍按文档补发模式/校时/开流命令"
+                              if streaming else
+                              f"{self.com} @{self.baud} 模式/校时/开流命令已确认")
         except Exception as exc:
             ser.close()
             if isinstance(exc, LinkError):
@@ -739,6 +1001,10 @@ class SerialReceiver(_ByteReceiver):
         self._status_tail = b""
         self.running = True
         self.error = None
+        pre, self._pre_bytes = self._pre_bytes, b""
+        if pre:
+            self._consume_bytes(pre)  # 探测窗口里夹进来的状态回包照常解析
+            self._push(pre)           # 探测读走的帧原样入队, 一帧不丢
         threading.Thread(target=self._supervise, args=(self._ser,),
                          daemon=True, name="serial-rx").start()
 
@@ -768,28 +1034,50 @@ class SerialReceiver(_ByteReceiver):
             cmd = POLL_COMMANDS[self._query_idx % len(POLL_COMMANDS)]
             self._query_idx += 1
         try:
-            ser.write(cmd)
-            ser.flush()
+            # 和 write_frame/充电命令共用写锁，防止两条文本命令交叉写进串口。
+            with self._w_lock:
+                ser.write(cmd)
+                ser.flush()
             self.query_error = ""
             self.last_query = cmd.decode("ascii", "replace").strip()
         except Exception as e:  # noqa: BLE001 - 串口异常类型不固定
             self.query_error = f"{cmd.decode().strip()} 发送失败: {e}"
 
+    def _poll_if_due(self, ser, now: float) -> None:
+        """按时间轮询状态，不再依赖“先收到字节”。
+
+        旧实现把查询放在 `if d:` 里面：充电禁传停发 EEG 后没有新字节，
+        BAT READ 就永远发不出去，界面只剩 `--%`。状态查询是主动命令，
+        必须按时钟发；回包有没有来由 `_extract_status_fields` 负责。
+        """
+        if self._text_waiter is not None:
+            return                      # CHARGE 命令事务期间不插别的文本命令
+        if not (self._force_battery or
+                now - self._last_query_t >= STATUS_QUERY_INTERVAL_S):
+            return
+        self._last_query_t = now
+        force = self._force_battery
+        self._force_battery = False
+        self._query_commands(ser, force_battery=force)
+
     def _read_loop(self, ser) -> None:
         while self.running:
+            self._poll_if_due(ser, time.monotonic())
             n = ser.in_waiting or 1
             d = ser.read(min(n, self.bufsize))
             if d:
+                # 充电命令事务期间，把原始字节转给发命令的线程：
+                # CHARGE ON/OFF 的回包也是 ASCII，不能被状态解析吃掉。
+                waiter = self._text_waiter
+                if waiter is not None:
+                    with waiter["lock"]:
+                        waiter["buf"].extend(d)
                 self._consume_bytes(d)
-                now = time.monotonic()
-                if now - self._last_query_t >= STATUS_QUERY_INTERVAL_S:
-                    self._last_query_t = now
-                    force = self._force_battery
-                    self._force_battery = False
-                    self._query_commands(ser, force_battery=force)
                 status = self._status_tail + d
                 if b"CHARGE LOCK: EEG TX disabled" in status:
-                    self.error = "固件已触发充电禁传并停发 EEG；断开后重新连接以关闭充电并恢复采集"
+                    self.error = ("固件触发充电禁传停发 EEG（已由 VBUS/PMIC 充电，"
+                                  "非上位机下发）。上位机已停用自动充电命令，"
+                                  "恢复 EEG 需下位机解除 CHARGE LOCK 并发 EEG UART ON")
                 self._status_tail = status[-64:]
                 self._push(d)
 
@@ -871,7 +1159,7 @@ class StatusSerialProbe(_ByteReceiver):
 
     kind = "serial-status"
 
-    def __init__(self, com: str, baud: int = 921600, bufsize: int = MAX_DGRAM,
+    def __init__(self, com: str, baud: int = DEFAULT_BAUD, bufsize: int = MAX_DGRAM,
                  retry_s: float = 2.0):
         super().__init__(bufsize)
         self.com = str(com or "").strip()
@@ -983,7 +1271,7 @@ class StatusSerialProbe(_ByteReceiver):
 
 
 def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",
-                  com: str = "COM3", baud: int = 921600,
+                  com: str = "COM3", baud: int = DEFAULT_BAUD,
                   target_ip: Optional[str] = None) -> _ByteReceiver:
     """按链路类型造接收器。proto 取值见模块头注释。"""
     p = (proto or "udp").lower()
@@ -1002,7 +1290,7 @@ def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",
     raise LinkError(f"未知链路 --proto={proto}, 可选 udp / tcp / tcp-client / serial")
 
 
-def open_uart_fallback(port: str = "COM6", baud: int = 921600):
+def open_uart_fallback(port: str = "COM6", baud: int = DEFAULT_BAUD):
     """UART 有线透传降级(单句柄直开, 供 tx.py 下行发送用)。需 pyserial。"""
     import serial
     return serial.Serial(port, baud, timeout=0.1)
