@@ -2,6 +2,8 @@
 /Result/
 /logs/
 /capture/
+/config/device_ids.json
+/config/device_ids.json.tmp
 tests/integration/tmp/
 tests/integration/samples/
 sleep_record_*.csv
