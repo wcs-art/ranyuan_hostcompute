@@ -258,7 +258,13 @@ def frame_to_ui_dict(fr: Frame) -> dict:
     """
     raw = _flatten_raw(fr.fnirs_raw)
     if fr.fnirs_version and not fr.fnirs_new:
-        raw = None
+        # 用户 2026-12-04 指定 dod_direct 口径：不能因为固件没置 bit0
+        # 就把两路字段扔掉。现场板子当前 flags=2(bit0=0)，旧逻辑会把
+        # 所有 raw 置 None，界面必然“无数据”，即使字段里有值也看不到。
+        # 文档合规的 intensity 口径仍只认新采样帧，避免重复/PD 保持值。
+        from derive import default_params
+        if default_params().input_mode != "dod_direct":
+            raw = None
     return {
         "device_id": int(fr.device_id),
         "seq": fr.seq,

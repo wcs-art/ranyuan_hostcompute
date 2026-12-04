@@ -28,6 +28,47 @@ AUTO_CHARGE_ON_CONNECT = False
 AUTO_CHARGE_OFF_PCT = 95.0
 
 
+class _LogItem:
+    """给旧测试/旧调用保留 QListWidgetItem.text() 接口。"""
+
+    def __init__(self, text: str):
+        self._text = text
+
+    def text(self) -> str:
+        return self._text
+
+
+class _SelectableLog(QtWidgets.QPlainTextEdit):
+    """只读但可选中复制的日志框；长行自动折行，不截字。
+
+    旧界面用 QListWidget，文字不能选、长行要横向拖，现场没法直接复制回包原文。
+    这里改成 QPlainTextEdit 并保留 count()/item(i).text() 兼容接口。
+    """
+
+    def __init__(self, on_double_click=None):
+        super().__init__()
+        self._on_double_click = on_double_click
+        self.setReadOnly(True)
+        self.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
+        self.setTextInteractionFlags(
+            QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard)
+        self.setToolTip("日志可选中复制；右键复制全部/详细日志；双击打开详细日志窗口")
+
+    def count(self) -> int:
+        return len(self.toPlainText().splitlines())
+
+    def item(self, index: int):
+        lines = self.toPlainText().splitlines()
+        if 0 <= index < len(lines):
+            return _LogItem(lines[index])
+        return None
+
+    def mouseDoubleClickEvent(self, event):
+        if self._on_double_click:
+            self._on_double_click()
+        super().mouseDoubleClickEvent(event)
+
+
 class _ConnectionWorker(QtCore.QThread):
     ready = QtCore.pyqtSignal(object)
     failed = QtCore.pyqtSignal(str)
@@ -75,7 +116,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-03 doc-cmds-fnirs-check]")
+                            "  [build 2026-12-04 raw-wave-labels]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -90,6 +131,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.baud_default = int(baud)
         self.setWindowTitle(self._base_title)
         self.resize(1600, 950)
+        # 现场截图出现过窄窗口把右侧"功能控制"挤到几乎全宽、波形只剩一条缝；
+        # 限定最小宽度，避免底部状态文案变化/窗口缩放时右边界左右跳。
+        self.setMinimumWidth(1000)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
         self._connection_worker = None
         self._link_error = None     # 打开失败的原文: 定时刷新不许把它冲掉
@@ -221,8 +265,28 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # ---- 底: 采集保存串口条 ----
         bottom = QtWidgets.QGroupBox("采集、保存与串口")
         bl = QtWidgets.QHBoxLayout(bottom)
-        self.log = QtWidgets.QListWidget(); self.log.setMaximumHeight(110)
-        bl.addWidget(self.log, stretch=3)
+        # 日志：完整原文、自动折行、可选中复制；高度随底部区域拖动变化。
+        self.log = _SelectableLog(self._open_log_dialog)
+        self.log.setMinimumHeight(110)
+        self.log.setContextMenuPolicy(QtCore.Qt.ActionsContextMenu)
+        act_copy_sel = QtWidgets.QAction("复制选中", self.log)
+        act_copy_sel.triggered.connect(self.log.copy)
+        act_copy_all = QtWidgets.QAction("复制全部日志", self.log)
+        act_copy_all.triggered.connect(self._copy_all_log)
+        act_log_detail = QtWidgets.QAction("打开详细日志窗口", self.log)
+        act_log_detail.triggered.connect(self._open_log_dialog)
+        for act in (act_copy_sel, act_copy_all, act_log_detail):
+            self.log.addAction(act)
+        log_col = QtWidgets.QVBoxLayout()
+        log_head = QtWidgets.QHBoxLayout()
+        log_head.addWidget(QtWidgets.QLabel("日志（可选中复制 / 双击放大）"))
+        self.btn_log_detail = QtWidgets.QPushButton("详细日志")
+        self.btn_log_detail.clicked.connect(self._open_log_dialog)
+        log_head.addWidget(self.btn_log_detail)
+        log_head.addStretch(1)
+        log_col.addLayout(log_head)
+        log_col.addWidget(self.log)
+        bl.addLayout(log_col, stretch=3)
 
         # ---- 链路连接：换线/换口不必重启程序, 也不必改 config/run.json ----
         conn_box = QtWidgets.QVBoxLayout()
@@ -322,10 +386,31 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.say = lambda t, ok=True: self._say(t, ok)
 
         # 总布局: 上(左+右) 下底条
-        top = QtWidgets.QHBoxLayout()
-        top.addWidget(left_box, stretch=3); top.addWidget(right_box, stretch=1)
-        root = QtWidgets.QVBoxLayout(cw)
-        root.addLayout(top, stretch=5); root.addWidget(bottom, stretch=1)
+        # S1 现场反馈: 红框"功能控制"边界会随窗口宽度/底部文案左右跑。
+        # QHBoxLayout 的 stretch 只分配"最小尺寸之外"的余量，右侧按钮的最小宽度
+        # 一大就会把波形区挤成缝；改成水平 QSplitter + 固定右栏宽度，边界稳定，
+        # 同时保留现场手动拖动的能力。
+        left_box.setMinimumWidth(560)
+        right_box.setMinimumWidth(340)
+        right_box.setMaximumWidth(380)
+        top = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        top.addWidget(left_box); top.addWidget(right_box)
+        top.setChildrenCollapsible(False)
+        top.setStretchFactor(0, 3); top.setStretchFactor(1, 1)
+        top.setSizes([1180, 360])
+        # 上下用 QSplitter：现场可拖动分隔条，把底部日志区拉高看完整回包。
+        top_w = QtWidgets.QWidget()
+        top_lay = QtWidgets.QVBoxLayout(top_w)
+        top_lay.setContentsMargins(0, 0, 0, 0)
+        top_lay.addWidget(top)
+        root = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        root.addWidget(top_w)
+        root.addWidget(bottom)
+        root.setChildrenCollapsible(False)
+        root.setStretchFactor(0, 5)
+        root.setStretchFactor(1, 1)
+        outer = QtWidgets.QVBoxLayout(cw)
+        outer.addWidget(root)
         self.statusBar().showMessage("就绪 | S1统一轴 S2四格式 S3丢包/电量/质量")
 
         from device_manager import DeviceManager
@@ -884,10 +969,51 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _copy_all_log(self, target=None):
+        """把完整日志放进剪贴板；不截断、不改写原文。"""
+        widget = target if target is not None else self.log
+        widget.selectAll()
+        widget.copy()
+        cur = widget.textCursor()
+        cur.clearSelection()
+        widget.setTextCursor(cur)
+        self.statusBar().showMessage("日志已复制到剪贴板（完整原文）")
+
+    def _open_log_dialog(self):
+        """独立可缩放窗口：现场要逐字核对长回包时用。"""
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("详细日志（可选中复制，可调整窗口大小）")
+        dlg.resize(1000, 620)
+        v = QtWidgets.QVBoxLayout(dlg)
+        view = QtWidgets.QPlainTextEdit(dlg)
+        view.setReadOnly(True)
+        view.setLineWrapMode(QtWidgets.QPlainTextEdit.WidgetWidth)
+        view.setTextInteractionFlags(
+            QtCore.Qt.TextSelectableByMouse | QtCore.Qt.TextSelectableByKeyboard)
+        view.setPlainText(self.log.toPlainText())
+        v.addWidget(view)
+        h = QtWidgets.QHBoxLayout()
+        btn_copy = QtWidgets.QPushButton("复制全部")
+        btn_copy.clicked.connect(lambda: self._copy_all_log(view))
+        btn_close = QtWidgets.QPushButton("关闭")
+        btn_close.clicked.connect(dlg.accept)
+        h.addStretch(1); h.addWidget(btn_copy); h.addWidget(btn_close)
+        v.addLayout(h)
+        dlg.exec_()
+
     def _say(self, text, ok=True):
-        it = QtWidgets.QListWidgetItem(text)
-        it.setForeground(QtCore.Qt.darkGreen if ok else QtCore.Qt.red)
-        self.log.addItem(it)
+        """追加一行完整原文；保留原来的成功绿/失败红区分。"""
+        text = str(text)
+        cur = self.log.textCursor()
+        cur.movePosition(QtGui.QTextCursor.End)
+        fmt = QtGui.QTextCharFormat()
+        fmt.setForeground(QtGui.QColor("darkGreen" if ok else "red"))
+        cur.setCharFormat(fmt)
+        if cur.position() > 0:
+            cur.insertText("\n")
+        cur.insertText(text)
+        self.log.setTextCursor(cur)
+        self.log.ensureCursorVisible()
 
     def _run(self, label, fn):
         try:

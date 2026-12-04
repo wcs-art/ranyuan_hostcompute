@@ -62,13 +62,13 @@ def test_all_20_intensity_columns_have_nonzero_std():
 
 
 def test_od_follows_constructed_extinction_change():
-    """OD 数学恒等: ΔOD = -ln(I/I0), 光强减半 -> +ln2(吸收增强为正)。[规格] 行=通道, 列=时间"""
+    """OD 数学恒等: ΔOD=log10(I0/I)，光强减半 -> +log10(2)。[规格 §3.3] 行=通道, 列=时间"""
     lux = np.array([[1000.0, 500.0], [1000.0, 500.0]])
     base = derive.leading_mean_baseline(lux, 1)
     od = derive.od_delta(lux, base)
 
     assert np.isclose(od[0, 0], 0.0, atol=1e-12)
-    assert np.isclose(od[0, 1], np.log(2.0), atol=1e-12)
+    assert np.isclose(od[0, 1], np.log10(2.0), atol=1e-12)
 
 
 def test_zero_lux_gives_finite_od():
@@ -117,8 +117,9 @@ def test_hbo_peak_to_peak_under_0p1hz_sine():
     od760, od850 = _delta_od(t, p.dpf_760, p.dpf_850, p.src_det_cm, HB_SINE_UA)
 
     i0 = 2000.0
-    lux760 = i0 * np.exp(-od760)
-    lux850 = i0 * np.exp(-od850)
+    # 文档 §3.3 用 log10 定义 ΔOD，正向模型必须用 10^-OD 而非 e^-OD。
+    lux760 = i0 * np.power(10.0, -od760)
+    lux850 = i0 * np.power(10.0, -od850)
     lux = np.stack([np.stack([lux760] * 10), np.stack([lux850] * 10)], axis=-1)  # [10][2][n]
 
     raw = lux / p.lux_per_lsb

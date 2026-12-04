@@ -5,18 +5,28 @@
     "status": "pending_partner_confirmation",
     "lux_per_lsb": null,
     "display_placeholder": 1.0,
-    "note": "积分球定标未做。display_placeholder 只供界面把原始码值显示出来，不作为 lux 写入 CSV；未标定时 CSV intensity 列必须留空。"
+    "dark_760": 0.0,
+    "dark_850": 0.0,
+    "input_mode": "dod_direct",
+    "note": "积分球定标未做。display_placeholder 只供界面把原始码值显示出来，不作为 lux 写入 CSV；未标定时 CSV intensity 列必须留空。dark_760/dark_850 是文档 §3.1 暗电流（ADC 单位），默认是调试值 0，正式使用前必须用遮光实测值替换。input_mode=dod_direct 是用户 2026-12-04 指定：用 ΔOD≈(I0-I)/|I0| 把下位机两路波长字段线性近似成 ΔOD，允许负值，不取 log10；此口径不符合文档 §1.1 光强输入定义，只作趋势显示，界面必须显式标注。"
   },
   "mbll": {
-    "status": "values_filled_pending_partner_confirmation",
+    "status": "confirmed_by_partner",
     "source": "Prahl / Scholkmann & Wolf；VR002 未给数值表",
     "e_hbo_760": 1.4866,
     "e_hbr_760": 3.8437,
     "e_hbo_850": 2.5264,
     "e_hbr_850": 1.798,
-    "dpf_760": 6.0,
-    "dpf_850": 5.5,
-    "src_det_cm": 3.0
+    "dpf_760": 5.6835,
+    "dpf_850": 4.6213,
+    "src_det_cm": 3.0,
+    "dpf_source": "Scholkmann & Wolf 2013: DPF(λ,A) = 223.3 + 0.05624*A^0.8493 - 5.723e-7*λ^3 + 0.001245*λ^2 - 0.9025*λ",
+    "dpf_age_years": 10.0,
+    "dpf_wavelengths_nm": [
+      760.0,
+      850.0
+    ],
+    "dpf_calibrated_at": "2026-12-04T10:45:31"
   },
   "dpf_model": {
     "status": "reference_formula_not_active",
@@ -28,12 +38,18 @@
       "c0": 223.3,
       "age_coeff": 0.05624,
       "age_exp": 0.8493,
-      "lambda3": -5.723e-7,
+      "lambda3": -5.723e-07,
       "lambda2": 0.001245,
       "lambda1": -0.9025
     },
-    "wavelength_nm_range": [650.0, 1000.0],
-    "age_years_range": [0.0, 120.0],
+    "wavelength_nm_range": [
+      650.0,
+      1000.0
+    ],
+    "age_years_range": [
+      0.0,
+      120.0
+    ],
     "age_years": null,
     "note": "age_years 是受试者个体参数，null=未录入，禁止填默认年龄冒充真实受试者。公式只用于离线标定：算出的 DPF 须人工确认后才可写入 mbll.dpf_760/dpf_850 并留痕；active=false 时运行期一律只用 mbll 里的固定值，不求解 DPF。消光系数 ε 用哪套仍需甲方确认，本段不涉及。"
   },

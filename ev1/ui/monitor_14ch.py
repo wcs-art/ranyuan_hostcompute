@@ -284,6 +284,9 @@ class Monitor14(QtWidgets.QMainWindow):
         self.n_total = self.n_eeg + N_FNIRS
         self.setWindowTitle(f"{self.n_total}通道同步显示 (统一时间轴)")
         self.paused = False; self.show_hbo = True
+        # 现场测试视图：复用提交 dc9909c 的旧路径 —— 两列原始字段直接写进
+        # hbo/hbr 缓冲，下拉框切成"原始码·波长1/波长2"。默认仍按 S1 显示浓度。
+        self.wave_view = False
         # 当前固件每个 EEG 帧都带一组 fNIRS 占位字段，绘图缓存也每帧写一次。
         # fs_fnirs 在此表示绘图点率，而不是未来光学板的物理采样率。
         self.win_s = 10.0; self.fs_eeg = 500.0; self.fs_fnirs = 500.0
@@ -303,13 +306,19 @@ class Monitor14(QtWidgets.QMainWindow):
         self._base_rows = None         # 建好的 I0, 形状 (20,)
         self.n_mbll_singular = 0       # 矩阵奇异被置 NaN 的次数(现场坏道计数)
         self.n_mbll_masked = 0         # 质控判异常、按文档 §1.5 不参与反解的次数
+        self.n_rawpair_invalid = 0     # 用户指定直算时, 双波长非正/NaN 被拒的帧数(可见失败)
+        self.n_all_zero_raw = 0        # 直算口径下整帧双波长字段全 0 的帧数(现场无信号可见化)
         self.extra_cols = False  # 是否写 S8 姿态/S9 指标扩展列(默认不写)
-        self.eeg_scale = 100.0; self.fnirs_scale = 0.5
-        # 轴单位: 二进制链路是折算后的 μV / mM; 文本链路的单位还没确认, 只能标"原始值"
+        self.eeg_scale = 100.0
+        # 文档 §1/§3.6: ΔHbO2/ΔHbR 显示单位是 µM。MBLL 内部先解出 mM，
+        # 在 _derive_fnirs 唯一出口 ×1000；纵轴默认 ±500 µM。
+        self.fnirs_scale = 500.0
+        # 轴单位: 二进制链路是折算后的 μV / µM; 文本链路的单位还没确认, 只能标"原始值"
         self.eeg_unit = "μV"
-        self.fnirs_unit = "mM"
+        self.fnirs_unit = "µM"
         self.fnirs_version = 0  # fw100: 1=暗场通道，2=光学 S-D 槽
         self._fw_fnirs_latest = np.full((10, 2), np.nan)
+        self._light_valid = None  # 本帧双波长是否全为正(合法 PD 光强), push_frame 每帧刷新
         # 自动改范围(时间轴滚动+量程)的开关。用户一旦手动缩放就关掉,
         # 否则每 40ms 被 setXRange/setYRange 抢回去, "支持缩放"等于没有。
         self._follow = True
@@ -340,11 +349,18 @@ class Monitor14(QtWidgets.QMainWindow):
         self.btn_pause = QtWidgets.QPushButton("暂停"); self.btn_pause.setCheckable(True)
         self.btn_pause.toggled.connect(lambda v: setattr(self, "paused", v))
         self.cmb_fnirs = QtWidgets.QComboBox(); self.cmb_fnirs.addItems(["ΔHbO2", "ΔHbR"])
-        self.cmb_fnirs.setToolTip(
-            "ΔHbO2=带氧血红蛋白(脑活动↑)，ΔHbR=脱氧血红蛋白(脑活动↓)。\n"
-            "两者是两束光(760/850nm)经 MBLL 解出的浓度变化量，单位 µM，\n"
-            "Δ 表示相对基线的变化；切换时整条历史曲线一起换。")
+        self._set_fnirs_combo_items()
         self.cmb_fnirs.currentIndexChanged.connect(self._set_fnirs_metric)
+        # 两个图谱共用 hbo/hbr 一对缓冲，不另造波长缓冲：
+        #   ΔHbO2/ΔHbR = 上位机 MBLL 解出的浓度（µM）
+        #   波长1/波长2 = 提交 8a3a42e/dc9909c 的旧路径，两列原始字段直接画图（ADC码）
+        self.btn_wave_view = QtWidgets.QPushButton("图谱: ΔHbO2/ΔHbR")
+        self.btn_wave_view.setCheckable(True)
+        self.btn_wave_view.setToolTip(
+            "切换图谱：ΔHbO2/ΔHbR（上位机解算，µM）↔ 波长1/波长2（两列原始字段，ADC码）。\n"
+            "波长1/波长2 是最开始的显示方式，下拉框和图内标题都会跟着切。\n"
+            "两种口径不能混在一张图上，切换会清空历史重新采样。")
+        self.btn_wave_view.toggled.connect(self._set_wave_view)
         # 时间窗口档位：上限 30s 与环形缓冲容量一致（buf_eeg/fs_eeg = 30）。
         # 再大的档横轴会画出来但波形已被覆盖成空白，现场会当成没数据。
         self.WIN_CHOICES = (1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0)
@@ -359,8 +375,8 @@ class Monitor14(QtWidgets.QMainWindow):
                                  "幅度: EEG±200μV", "幅度: EEG±500μV"])
         self.cmb_scale.setCurrentIndex(0)
         self.cmb_scale.currentIndexChanged.connect(self._set_eeg_scale)
-        # fNIRS 纵轴量程固定 ±fnirs_scale（默认 ±0.5mM），不对外给下拉框：
-        # 现场误把它当成"信号幅度设置"，切到 ±2mM 后曲线被压平就以为数据不对。
+        # fNIRS 纵轴量程固定 ±fnirs_scale（默认 ±500µM），不对外给下拉框：
+        # 现场误把它当成"信号幅度设置"，切到 ±2000µM 后曲线被压平就以为数据不对。
         # 需要改量程时改这一个常量即可，EEG 的幅度下拉框（cmb_scale）保留。
         # 缩放后必须能停在当前视野: 否则 40ms 一次的重绘会把手动缩放抢回去
         self.btn_follow = QtWidgets.QPushButton("跟随最新")
@@ -391,7 +407,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self.lbl_quality.setStyleSheet("color:#888")
         self.btn_verify = QtWidgets.QPushButton("离线自检")
         self.btn_verify.clicked.connect(self._open_verify)
-        for w in (self.btn_pause, self.cmb_fnirs, self.cmb_win, self.cmb_scale,
+        for w in (self.btn_pause, self.cmb_fnirs, self.btn_wave_view,
+                  self.cmb_win, self.cmb_scale,
                   self.btn_follow, self.btn_clock, self.btn_solo,
                   self.btn_verify, self.lbl):
             bar.addWidget(w)
@@ -419,14 +436,22 @@ class Monitor14(QtWidgets.QMainWindow):
         lay.addLayout(qrow)
         # fNIRS 图例常驻界面：现场不用翻文档就能看懂切换的是什么。
         # Δ 是相对基线变化量、单位 µM —— 这两点最容易现场误读成电压/绝对值。
+        _mode_txt = ("用户指定：原始码当ΔOD直算(非文档光强口径)"
+                     if _derive_default_params().input_mode == "dod_direct"
+                     else "760/850nm 双波长光强解算")
         self.lbl_fnirs_legend = QtWidgets.QLabel(
             "fNIRS: ΔHbO2=带氧血红蛋白(脑活动↑) | ΔHbR=脱氧血红蛋白(脑活动↓) "
-            "| 760/850nm 双波长解算 | Δ=相对基线变化量, 单位 µM")
+            f"| {_mode_txt} | Δ=相对基线变化量, 单位 µM")
         self.lbl_fnirs_legend.setStyleSheet("color:#666")
         self.lbl_fnirs_legend.setToolTip(
-            "ΔHbO2 与 ΔHbR 由两束光(760/850nm)经 MBLL 联立方程解出，\n"
-            "两者相加是 ΔHbT(总血红蛋白)。切换下拉框时整条历史曲线一起换。")
+            "ΔHbO2 与 ΔHbR 由两路字段经 MBLL 联立方程解出，两者相加是 ΔHbT。\n"
+            + ("当前为用户指定直算：ΔOD≈(I0-I)/|I0|，允许负值、不取 log10；\n"
+               "非文档 §1.1 光强口径，只作趋势显示，不用于定量结论。\n"
+               if _derive_default_params().input_mode == "dod_direct" else
+               "当前为文档口径：照明下 760/850nm 光强 → log10(I0/I) → MBLL。\n")
+            + "切换下拉框时整条历史曲线一起换。")
         lay.addWidget(self.lbl_fnirs_legend)
+        self._fnirs_legend_base = self.lbl_fnirs_legend.text()
         rec = QtWidgets.QHBoxLayout()
         self.btn_record = QtWidgets.QPushButton("● 开始记录"); self.btn_record.setCheckable(True)
         self.btn_record.toggled.connect(self._toggle_record)
@@ -753,6 +778,54 @@ class Monitor14(QtWidgets.QMainWindow):
         """
         return self.buf_hbo if self.show_hbo else self.buf_hbr
 
+    def _set_fnirs_combo_items(self):
+        """下拉框文字/提示只在这里定义，随图谱切换；不复制第二份常量。"""
+        if self.wave_view:
+            items = ("原始码·波长1", "原始码·波长2")
+            tip = ("最初的两路显示：波长1/波长2 是下位机两列原始字段，单位 ADC码。\n"
+                   "两项来回切换，图内纵轴标题和叠加图右轴同步显示当前波长。")
+        else:
+            items = ("ΔHbO2", "ΔHbR")
+            tip = ("ΔHbO2=带氧血红蛋白(脑活动↑)，ΔHbR=脱氧血红蛋白(脑活动↓)。\n"
+                   "两者是两束光(760/850nm)经 MBLL 解出的浓度变化量，单位 µM，\n"
+                   "Δ 表示相对基线的变化；切换时整条历史曲线一起换。")
+        self.cmb_fnirs.setItemText(0, items[0])
+        self.cmb_fnirs.setItemText(1, items[1])
+        self.cmb_fnirs.setToolTip(tip)
+
+    def _set_wave_view(self, enabled: bool):
+        """S1 浓度图 ↔ 最初的波长1/波长2图（复用旧代码路径）。
+
+        两种口径写进同一对缓冲，不能混在同一张图上：切换时清空历史重新采样，
+        并把下拉框文字在 ΔHbO2/ΔHbR 与 原始码·波长1/波长2 之间改回去。
+        """
+        v = bool(enabled)
+        if v == self.wave_view:
+            return
+        self.wave_view = v
+        self.fnirs_unit = "ADC码" if v else "µM"
+        self._set_fnirs_combo_items()
+        self.btn_wave_view.setText("图谱: 波长1/波长2" if v else "图谱: ΔHbO2/ΔHbR")
+        self.buf_hbo[:] = np.nan
+        self.buf_hbr[:] = np.nan
+        self._hist_hbo.clear(); self._hist_hbr.clear()
+        self._base_buf = []; self._base_rows = None
+        self._fw_fnirs_latest[:] = np.nan
+        self._ch_ok[self.n_eeg:] = [False] * 10
+        self._apply_axis_labels()
+        self._refresh_fnirs_legend()
+        self._tick(repaint_only=True)
+
+    def _refresh_fnirs_legend(self):
+        base = getattr(self, "_fnirs_legend_base", "")
+        if self.wave_view:
+            self.lbl_fnirs_legend.setText(
+                "fNIRS: 原始码·波长1 / 原始码·波长2（最初的两路显示） "
+                "| 下位机两列原值，单位 ADC码，非 Hb 浓度 | "
+                "下拉框来回切两路；取消勾选恢复 ΔHbO2/ΔHbR")
+        else:
+            self.lbl_fnirs_legend.setText(base)
+
     def _set_fnirs_metric(self, i: int):
         """切换 ΔHbO2/ΔHbR：整条历史曲线立即换成另一份缓冲，不等新帧覆盖。"""
         if self.cmb_fnirs.currentIndex() != i:
@@ -764,7 +837,9 @@ class Monitor14(QtWidgets.QMainWindow):
             return
         self.show_hbo = show_hbo
         self._apply_axis_labels()
-        self._tick(force=True)   # 暂停时 force 也只重绘、不取帧（沿用既有 frozen 语义）
+        # 切指标是"换显示的数据源", 只重绘已有缓冲, 不取新帧、也不因停流>2s
+        # 把历史曲线清成"等待数据…"(用户正是要对着那段对比 HbO2/HbR)。
+        self._tick(repaint_only=True)
 
     def _toggle_ch(self, k: int, v: bool):
         self.ch_enable[k] = v
@@ -937,13 +1012,18 @@ class Monitor14(QtWidgets.QMainWindow):
         return self._names[i] if i < len(self._names) else f"CH{i+1}"
 
     def _solo_header(self, i: int) -> str:
-        """放大页标题必须写单位：网格只标"EEG"，换页后看不出数值有没有被缩放。"""
-        unit = self.eeg_unit if i < self.n_eeg else self.fnirs_unit
+        """放大页标题必须写单位和指标：波长视图要能看出当前是波长1还是波长2。"""
+        if i < self.n_eeg:
+            unit = self.eeg_unit
+        elif self.wave_view:
+            unit = f"ADC码·波长{1 if self.show_hbo else 2}"
+        else:
+            unit = self.fnirs_unit
         return (f"{self._title_of(i)}　单通道放大 · 纵轴单位：{unit}"
                 "（双击波形 / 按 Esc / 点右上角返回）")
 
     def _set_left_label(self, plot, i: int, short: bool = False):
-        """纵轴单位跟着通道与链路走：fNIRS 是 mM，文本链路的 EEG 是"单位待定"。
+        """纵轴单位跟着通道与链路走：fNIRS 是 µM，文本链路的 EEG 是"单位待定"。
 
         short=True 给 14 图网格用：格子只有二三十像素高，长的旋转标题会被裁成
         "单位."这种半截字，刻度数字也没地方放。网格里只写通道类型，完整单位在放大页看。
@@ -955,11 +1035,16 @@ class Monitor14(QtWidgets.QMainWindow):
             unit = None if (short and getattr(self, 'unit_unknown', False)) else self.eeg_unit
             plot.setLabel('left', 'EEG', units=unit)
         else:
-            # 和 EEG 一样：网格页纵轴也带 mM，现场不用切到放大页才知道量纲。
-            if short:
-                plot.setLabel('left', 'fNIRS 原始码' if self.fnirs_version else 'ΔHbO2·ΔHbR')
+            # S1: 默认按 ΔHbO2/ΔHbR 标注, 量纲 µM, 由上位机 MBLL 解算。
+            # 最初的两路显示：图内也写当前是波长1还是波长2，单位 ADC码。
+            # 不许把原始码冒充 µM，也不许只写"原始码"让现场分不清是哪一路。
+            if self.wave_view:
+                wave = 1 if self.show_hbo else 2
+                plot.setLabel('left', f'原始码 波长{wave}' if short
+                              else f'fNIRS 原始码 波长{wave}', units=self.fnirs_unit)
             else:
-                plot.setLabel('left', '差分码 波长1/2' if self.fnirs_version else 'ΔHbO2/ΔHbR',
+                plot.setLabel('left',
+                              'ΔHbO2·ΔHbR' if short else 'ΔHbO2/ΔHbR',
                               units=self.fnirs_unit)
         self._style_axes(plot)
 
@@ -1218,11 +1303,16 @@ class Monitor14(QtWidgets.QMainWindow):
             self._set_left_label(self._big, self._solo)
             self._lbl_solo.setText(self._solo_header(self._solo))
         self._overlay.setLabel('left', 'EEG', units=self.eeg_unit)
-        self._overlay.setLabel('right',
-                               (f'fNIRS 0{self.fnirs_version} 原始码 波长{1 if self.show_hbo else 2}'
-                                if self.fnirs_version else
-                                ('fNIRS ΔHbO2' if self.show_hbo else 'fNIRS ΔHbR')),
-                               units=self.fnirs_unit)
+        # S1: 无论链路是 fw100 还是文本, fNIRS 都按 ΔHbO2/ΔHbR 显示, 由上位机解算。
+        if self.wave_view:
+            self._overlay.setLabel(
+                'right',
+                f'fNIRS 0{self.fnirs_version} 原始码 波长{1 if self.show_hbo else 2}',
+                units=self.fnirs_unit)
+        else:
+            self._overlay.setLabel('right',
+                                   ('fNIRS ΔHbO2' if self.show_hbo else 'fNIRS ΔHbR'),
+                                   units=self.fnirs_unit)
     @staticmethod
     def _robust_span(row):
         """一段样本 -> (中心, 半幅)，用分位数定量程，单个毛刺不参与。
@@ -1450,6 +1540,10 @@ class Monitor14(QtWidgets.QMainWindow):
 
         add("lux_per_lsb", "lux_per_lsb (lux/LSB)", opt.get("lux_per_lsb"),
             "原始码值→光强定标系数；留空=未定标，CSV 光强列不写")
+        add("dark_760", "暗电流 Dark760 (ADC)", opt["dark_760"],
+            "文档 §3.1：遮光测得的 760nm 暗电流；当前默认是调试值 0")
+        add("dark_850", "暗电流 Dark850 (ADC)", opt["dark_850"],
+            "文档 §3.1：遮光测得的 850nm 暗电流；当前默认是调试值 0")
         add("e_hbo_760", "ε HbO₂ @760nm (mM⁻¹cm⁻¹)", mb["e_hbo_760"], "消光系数")
         add("e_hbr_760", "ε HbR  @760nm (mM⁻¹cm⁻¹)", mb["e_hbr_760"], "消光系数")
         add("e_hbo_850", "ε HbO₂ @850nm (mM⁻¹cm⁻¹)", mb["e_hbo_850"], "消光系数")
@@ -1545,10 +1639,13 @@ class Monitor14(QtWidgets.QMainWindow):
                     "wavelengths_nm": sorted(wls),
                     "formula": model["formula"],
                 }
+                # 公式值不等于甲方确认值：自动取消该勾选，若甲方确实确认过
+                # 该方法与取值，必须由填写人重新勾选，不能沿用旧勾选冒充。
+                cks["mbll"].setChecked(False)
                 result_lbl.setText(
                     f"已按 A={age:g} 岁填入 DPF（尚未保存，点 OK 才写入配置）；"
-                    "年龄不写入配置。若采用公式值，请勿勾选下方「甲方确认」，"
-                    "除非甲方已确认该方法与取值。")
+                    "年龄只作为公式留痕写入 mbll.dpf_age_years，不写入 dpf_model.age_years。"
+                    "公式值已自动取消「甲方确认」勾选，若甲方确认过该方法与取值请重新勾选。")
             except Exception as e:  # noqa: BLE001 - 失败必须可见
                 dlg._dpf_formula_trace = None
                 result_lbl.setText(f"计算失败：{e}")
@@ -1754,11 +1851,21 @@ class Monitor14(QtWidgets.QMainWindow):
         self._writer.write_row(row); self._n_saved += 1
         if self._n_saved % 100 == 0:
             self._refresh_record_status()
-    def _derive_fnirs(self, raw):
-        """20 路码值 -> (ΔHbO[10], ΔHbR[10], ΔOD[20])；基线未建完时返回 None。
+    def _derive_fnirs(self, raw, light_valid=None):
+        """20 路码值 -> (ΔHbO[10] µM, ΔHbR[10] µM, ΔOD[20])；基线未建完返回 None。
 
-        文档 §1.5: 异常通道不做处理。这里的 valid 取自每 25 帧刷新的
-        质控结果, 因此门控最多滞后 25 帧; 被排除的通道在 CSV 里写空。
+        计算全部在上位机做：暗电流修正 -> 光强 -> log10 差分光密度 -> MBLL
+        解 mM -> 唯一出口 ×1000 转 µM（文档 §3.1/§3.3/§3.6）。
+        固件只送 760/850 双波长原始码，不送浓度（见文档 §1、§3.6）。
+
+        用户 2026-12-04 指定：optical.input_mode=dod_direct 时，把下位机
+        两路波长字段用 ΔOD≈(I0-I)/|I0| 线性近似（不取 log10、不要求正值）。
+        这是非文档口径，界面状态栏/图例显式标注"原始码当 ΔOD 直算"，
+        只做趋势显示，不声称光强合规或定量准确。
+
+        仍保留数值下限：NaN/Inf 的通道按 §1.5 排除，MBLL 输出 NaN
+        （不画、CSV 留空），不补 0 冒充浓度。"未标定"/"--" 表示没有质控
+        结论，不能当成异常通道排除；只有明确的"正常"以外的判定才做排除。
         """
         self._last_mask = None
         if raw is None:
@@ -1767,40 +1874,81 @@ class Monitor14(QtWidgets.QMainWindow):
             r = np.asarray(raw, dtype=float).reshape(-1)
             if r.size != 20:
                 return None
+            from derive import (dark_correct, raw_to_lux, od_delta,
+                                od_delta_direct, mbll_batch, default_params)
+            # 文档 §3.1：暗电流修正必须在基线之前；基线不是拿未修正的 raw 建的。
+            corrected = dark_correct(r)
             if self._base_rows is None:
-                self._base_buf.append(r)
+                self._base_buf.append(corrected)
                 if len(self._base_buf) < self.n_baseline:
                     return None
                 self._base_rows = np.vstack(self._base_buf).mean(axis=0)
                 self._base_buf = []
-            from derive import raw_to_lux, od_delta, mbll_batch
-            lux = raw_to_lux(r)                      # 码值 -> 光强
-            od = od_delta(lux, self._base_rows)      # ΔOD = -ln(I/I0)
+            mode = default_params().input_mode
+            if mode == "dod_direct":
+                # 用户 2026-12-04 指定：ΔOD≈(I0-I)/|I0| 线性近似。
+                # 不做 log10、不要求正值；界面/状态栏必须标注非文档口径。
+                od = od_delta_direct(corrected, self._base_rows)
+            else:
+                lux = raw_to_lux(r)                  # 暗修正码值 -> 光强
+                od = od_delta(lux, self._base_rows)  # §3.3 ΔOD = log10(I0/I)
             valid = None
             q = getattr(self, "fnirs_quality", None)
             if q is not None and len(q) == contract.N_FNIRS:
                 from quality import mask_from_flags
-                valid = mask_from_flags(q)
+                # "未标定"/"--" 是没有判定, 不是判定为坏道。固件帧此前被
+                # fnirs_quality=["未标定"]*10 全量 mask 掉, 导致永远不进 MBLL。
+                no_info = np.array([str(f) in ("--", "未标定", "")
+                                    for f in q], dtype=bool)
+                valid = mask_from_flags(q) | no_info
+            # 数值合法性(暗修正后必须 >0) 与 质控 取交集。
+            if light_valid is not None:
+                lv = np.asarray(light_valid, dtype=bool)
+                valid = lv if valid is None else (valid & lv)
             res = mbll_batch(od[0::2], od[1::2], valid=valid)  # 760 / 850 两支
             self.n_mbll_singular += int(res.n_singular)
             self.n_mbll_masked += int(res.n_masked)
             if valid is not None:
                 self._last_mask = [bool(v) for v in valid]
-            hbo = np.nan_to_num(res.hbo_mM, nan=0.0)
-            hbr = np.nan_to_num(res.hbr_mM, nan=0.0)
-            return hbo.tolist(), hbr.tolist(), od.tolist()
+            # MBLL 内部按 mM 解算；文档 §3.6/§1 要求界面与导出统一显示 µM，
+            # 在唯一出口 ×1000。保留 NaN：解不出的通道不画、CSV 留空。
+            return ((res.hbo_mM * 1000.0).tolist(),
+                    (res.hbr_mM * 1000.0).tolist(), od.tolist())
         except Exception:
             return None
 
     def fnirs_state(self) -> str:
-        """状态栏用的 fNIRS 计算状态, 用于区分"没数据"和"没算完"。"""
+        """状态栏用的 fNIRS 计算状态, 用于区分"没数据""非光强"和"没算完"。"""
+        if self.wave_view:
+            valid = sum(self._ch_ok[self.n_eeg:])
+            total = 6 if self.fnirs_version == 1 else 10
+            ch = self.cmb_fnirs.currentText()
+            return (f"原始码 {ch}: 字段 {valid}/{total} "
+                    "（两路波长原值，ADC码，非 Hb 浓度）")
         if self.fnirs_version:
             valid = sum(self._ch_ok[self.n_eeg:])
             kind = "单板暗场" if self.fnirs_version == 1 else "十槽光学"
-            return f"0{self.fnirs_version} {kind} 原始码 {valid}/{6 if self.fnirs_version == 1 else 10}（非血红蛋白浓度）"
+            lv = getattr(self, "_light_valid", None)
+            mode = _derive_default_params().input_mode
+            tag = "原始码当ΔOD直算" if mode == "dod_direct" else "双波长光强直算"
+            if lv is not None and not any(lv):
+                return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
+                        f"{6 if self.fnirs_version == 1 else 10}"
+                        f"（{tag}：无有效值，未解算×{self.n_rawpair_invalid}）")
+            if self.n_all_zero_raw > 0:
+                return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
+                        f"{6 if self.fnirs_version == 1 else 10}"
+                        f"（{tag}：全零字段×{self.n_all_zero_raw}，无有效光强变化）")
+            if self._base_rows is None:
+                return (f"0{self.fnirs_version} {kind} {tag} 基线 "
+                        f"{len(self._base_buf)}/{self.n_baseline}")
         if self._base_rows is None:
             return f"基线 {len(self._base_buf)}/{self.n_baseline}"
         bits = []
+        if self.fnirs_version:
+            bits.append("原始码当ΔOD直算"
+                        if _derive_default_params().input_mode == "dod_direct"
+                        else "双波长光强直算")
         if self.n_mbll_singular > 0:
             bits.append(f"奇异{self.n_mbll_singular}")
         if self.n_mbll_masked > 0:
@@ -1814,7 +1962,10 @@ class Monitor14(QtWidgets.QMainWindow):
         firmware_fnirs = fnirs_version in (1, 2)
         if firmware_fnirs and self.fnirs_version != fnirs_version:
             self.fnirs_version = fnirs_version
-            self.fnirs_unit = "ADC码"
+            # 默认 S1：ΔHbO2/ΔHbR，浓度由上位机 MBLL 解出，单位 µM。
+            # 下拉框文字由图谱按钮决定：波长视图下恢复最初的
+            # "原始码·波长1/原始码·波长2"两项，浓度视图下才是 Hb 两项。
+            self.fnirs_unit = "ADC码" if self.wave_view else "µM"
             self._fw_fnirs_latest[:] = np.nan
             self.buf_hbo[:] = np.nan
             self.buf_hbr[:] = np.nan
@@ -1825,29 +1976,54 @@ class Monitor14(QtWidgets.QMainWindow):
             self._last_hbt = None
             self._last_sto2 = None
             self._last_mask = None
-            self.cmb_fnirs.setItemText(0, "原始码·波长1")
-            self.cmb_fnirs.setItemText(1, "原始码·波长2")
+            self.n_all_zero_raw = 0
+            self._set_fnirs_combo_items()
             self._apply_axis_labels()
-        if firmware_fnirs:
-            if fnirs_new and raw is not None:
-                values = np.asarray(raw, dtype=float).reshape(10, 2)
+        # 固件原始码先按槽位存好(给状态栏/CSV 追溯用), 但不再直接写入 hbo/hbr。
+        # 浓度一律走下面的 _derive_fnirs —— 计算在上位机, 固件不送浓度。
+        self._light_valid = None
+        if (firmware_fnirs and raw is not None and
+                (fnirs_new or derive.default_params().input_mode == "dod_direct")):
+            values = np.asarray(raw, dtype=float).reshape(10, 2)
+            if fnirs_version == 1:
+                values[6:] = np.nan  # 01 的槽 7～10 是占位，不是采样
+            self._fw_fnirs_latest[:] = values
+            if fnirs_version == 1:
+                # 01 没有逐板有效位；不显示未启动座子填充的全零平线。
+                self._ch_ok[self.n_eeg:self.n_eeg + 6] = \
+                    np.any(values[:6] != 0, axis=1).tolist()
+            else:
+                self._ch_ok[self.n_eeg:] = [True] * 10
+            if self.wave_view:
+                # dc9909c 旧视图：只要收到固件帧就算该槽"有字段"，全 0 也画平线，
+                # 现场才能确认两列到底有没有值。浓度视图仍按"非零才算收到"。
                 if fnirs_version == 1:
-                    values[6:] = np.nan  # 01 的槽 7～10 是占位，不是采样
-                self._fw_fnirs_latest[:] = values
-                if fnirs_version == 1:
-                    # 01 没有逐板有效位；不显示未启动座子填充的全零平线。
-                    self._ch_ok[self.n_eeg:self.n_eeg + 6] = \
-                        np.any(values[:6] != 0, axis=1).tolist()
+                    self._ch_ok[self.n_eeg:self.n_eeg + 6] = [True] * 6
+                    self._ch_ok[self.n_eeg + 6:] = [False] * 4
                 else:
                     self._ch_ok[self.n_eeg:] = [True] * 10
-                active = values[np.asarray(self._ch_ok[self.n_eeg:], dtype=bool)]
-                finite = active[np.isfinite(active)]
-                fitted = self._fit_overlay_range(finite, 20.0) if finite.size else None
-                if fitted is not None:
-                    self._overlay_fnirs_range = fitted
-                    self._overlay_fnirs_vb.setYRange(*fitted, padding=0)
-            hbo = self._fw_fnirs_latest[:, 0].tolist()
-            hbr = self._fw_fnirs_latest[:, 1].tolist()
+            raw_pair = np.asarray(raw, dtype=float).reshape(10, 2)
+            # 文档 §3.1：先减暗电流，判据与 _derive_fnirs 共用同一口径。
+            corrected_pair = derive.dark_correct(raw_pair)
+            # 只让本版本实际有采样槽的通道参与，版本01的占位槽不进基线/MBLL。
+            ch_mask = np.asarray(self._ch_ok[self.n_eeg:], dtype=bool)
+            if derive.default_params().input_mode == "dod_direct":
+                # 用户指定口径：负值也是合法 ΔOD 差值，只拒绝 NaN/Inf。
+                active_pair = corrected_pair[ch_mask]
+                if active_pair.size and not np.any(active_pair):
+                    self.n_all_zero_raw += 1
+                self._light_valid = np.isfinite(corrected_pair).all(axis=1) & ch_mask
+            else:
+                # 文档 §1.1：两个波长都 >0 才算合法 PD 光强。
+                self._light_valid = np.all(corrected_pair > 0, axis=1) & ch_mask
+            if not self._light_valid.any():
+                self.n_rawpair_invalid += 1
+            active = values[ch_mask]
+            finite = active[np.isfinite(active)]
+            fitted = self._fit_overlay_range(finite, 20.0) if finite.size else None
+            if fitted is not None:
+                self._overlay_fnirs_range = fitted
+                self._overlay_fnirs_vb.setYRange(*fitted, padding=0)
         # 采样时刻：设备单调毫秒 > 设备绝对毫秒 > 本地等间隔合成。
         # 设备复位会让单调毫秒跳变，回退到合成时间，绝不在 CSV 里留下倒退的时间轴。
         self._t_synth += 1.0 / max(1.0, float(self.fs_eeg))
@@ -1907,10 +2083,19 @@ class Monitor14(QtWidgets.QMainWindow):
         # 500 SPS 下等于每秒 240 MB 垃圾、7% 单核，GC 一来界面就抖。
         self.buf_eeg[:, :-1] = self.buf_eeg[:, 1:]
         self.buf_eeg[:, -1] = eeg_uv
-        # 有真实光强就用真实值算 ΔHbO/ΔHbR; 算不出来(基线未建完/坏道)沿用入参(通常为 0)
-        _d = None if firmware_fnirs else self._derive_fnirs(raw)
-        if _d is not None:
-            hbo, hbr, self._last_od = _d
+        if self.wave_view and firmware_fnirs:
+            # dc9909c 旧路径（现场测试视图）：两列原始字段直接进 hbo/hbr 缓冲，
+            # 下拉框显示"原始码·波长1/波长2"，单位 ADC码。不写 CSV 浓度列。
+            latest = self._fw_fnirs_latest
+            hbo = latest[:, 0].tolist()
+            hbr = latest[:, 1].tolist()
+            self._last_od = None
+        else:
+            # 计算在上位机(文档 §1/§3.6)：固件帧与文本帧都走同一条 MBLL 链。
+            # 算不出来(基线未建完/坏道/非光强)时 hbo/hbr 保留 NaN，不画、CSV 留空。
+            _d = self._derive_fnirs(raw, light_valid=getattr(self, "_light_valid", None))
+            if _d is not None:
+                hbo, hbr, self._last_od = _d
         # 两份浓度缓存都按绝对样本序号环形写入，切换指标时历史立刻可用。
         B_fn = self.buf_hbo.shape[1]
         if self._n_fn > B_fn and (self._n_fn - 1) % B_fn == 0:
@@ -1940,8 +2125,9 @@ class Monitor14(QtWidgets.QMainWindow):
                     self.motion_panel.push(np.array(ax, dtype=float),
                                            None if gyro_xyz is None else np.array(gx, dtype=float))
                 except Exception: pass
-        self._rec_row(seq, eeg_uv, None if firmware_fnirs else hbo,
-                      None if firmware_fnirs else hbr, acc_xyz, gyro_xyz,
+        # 浓度由上位机解算(固件帧也一样)，算出的 ΔHbO/ΔHbR 正常写入 CSV；
+        # 解不出的通道是 NaN，_rec_row 会留空，不冒充 0。
+        self._rec_row(seq, eeg_uv, hbo, hbr, acc_xyz, gyro_xyz,
                       raw=raw, battery=battery,
                       ts_abs_ms=ts_abs_ms, event_type=event_type, event_ts=event_ts,
                       t_sample=t_sample)
@@ -2125,10 +2311,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self._hist_hbo.clear()
         self._hist_hbr.clear()
         self.fnirs_version = 0
-        self.fnirs_unit = "mM"
+        self.fnirs_unit = "ADC码" if self.wave_view else "µM"
         self._fw_fnirs_latest[:] = np.nan
-        self.cmb_fnirs.setItemText(0, "ΔHbO2")
-        self.cmb_fnirs.setItemText(1, "ΔHbR")
+        self._light_valid = None
+        self._set_fnirs_combo_items()
         for curve in self._overlay_curves:
             curve.setData([], [])
         self._reset_overlay_scale()
@@ -2211,7 +2397,9 @@ class Monitor14(QtWidgets.QMainWindow):
         # force=True 只表示"用户动作要立刻重画"，不表示"暂停期间继续收数据"。
         # 旧写法把两件事绑在一起：暂停后双击放大(force)会偷偷取走串口缓冲里的帧，
         # 时间轴跟着往前跳 —— 现场就是"暂停了还在动 / 只剩最后一段"。
-        if self.paused and not force: return
+        # repaint_only 是用户主动换显示(HbO2/HbR), 暂停时也必须重画已有缓冲,
+        # 不能被 paused 挡在门外 —— 否则切指标后画面停留在旧那一路。
+        if self.paused and not force and not repaint_only: return
         frozen = self.paused
         # repaint_only: 只把已有缓冲按当前显示选项重画一遍。
         # 用于切换 ΔHbO2/ΔHbR 这类"换数据源"的动作：此刻就算板子已停发超过 2 s，

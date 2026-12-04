@@ -26,7 +26,9 @@ class _FakeSerial:
         self.fail_after = fail_after
         self.reads = 0
         self.closed = False
-        self._payload = b"\xAA\x55" + bytes(10)
+        # 两个 AA55 帧头：真实新板子就是"上电已连续发帧"，探测到即停，
+        # 不会在探测窗口里把断线计数耗尽。
+        self._payload = b"\xAA\x55" + bytes(10) + b"\xAA\x55" + bytes(10)
         self._left = 10
         self._pending_ack = b""   # 握手阶段待读的 "OK ... result=0"
 

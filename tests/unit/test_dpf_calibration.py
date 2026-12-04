@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+import config_loader
 import derive
 import dpf_calibration as dc
 
@@ -29,16 +30,21 @@ def test_matches_literature_formula():
 
 
 def test_known_values_age25_and_config_gap():
-    """[E1 台账] 25 岁：760nm≈6.152、850nm≈5.089，与配置 6.0/5.5 有差。"""
+    """[E1 台账] 25 岁：760nm≈6.152、850nm≈5.089，与当前 active 配置有差。
+
+    用户 2026-12-04 已把 active DPF 改成公式值(5.6835/4.6213)，这里不再
+    断言旧的 6.0/5.5；改为核对 active 值确实来自唯一配置源。
+    """
     d760 = dc.dpf_scholkwolf_2013(760, 25)
     d850 = dc.dpf_scholkwolf_2013(850, 25)
     assert d760 == pytest.approx(6.152, abs=0.002)
     assert d850 == pytest.approx(5.089, abs=0.002)
     assert d760 > d850, "额部 DPF 随波长升高而降低"
+    active = config_loader.load_fnirs_calibration()["mbll"]
     p = derive.default_params()
-    assert p.dpf_760 == pytest.approx(6.0)
-    assert p.dpf_850 == pytest.approx(5.5)
-    # 配置值不是经验公式结果，差别必须显式留痕，不许悄悄说成"已标定"
+    assert p.dpf_760 == pytest.approx(active["dpf_760"])
+    assert p.dpf_850 == pytest.approx(active["dpf_850"])
+    # active 是用户填的值，不能等同于"25 岁公式已启用"
     assert abs(d760 - p.dpf_760) > 0.1
     assert abs(d850 - p.dpf_850) > 0.4
 

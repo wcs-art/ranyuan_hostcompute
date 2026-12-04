@@ -956,6 +956,10 @@ class SerialReceiver(_ByteReceiver):
             if n:
                 buf.extend(ser.read(min(n, 4096)))
                 idle_deadline = time.monotonic() + 0.12
+                # 真机 1000 帧/s，两个帧头就足以判定"已有帧流"；
+                # 早停避免为探测白等 0.25s，也避免假串口在探测期被读空。
+                if buf.count(FRAME_HEAD) >= 2:
+                    break
             elif time.monotonic() >= idle_deadline:
                 break
             else:

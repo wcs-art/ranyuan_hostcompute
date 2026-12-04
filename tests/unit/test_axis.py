@@ -74,11 +74,11 @@ def test_axis_labels_carry_units(mon):
     assert mon.plots[0].getAxis("left").labelText == "EEG"
     assert mon.plots[0].getAxis("left").labelUnits == "μV", "未放大的网格 EEG 纵轴也要带 µV"
     assert mon.plots[4].getAxis("left").labelText == "ΔHbO2·ΔHbR"
-    assert mon.plots[4].getAxis("left").labelUnits == "mM", "网格 fNIRS 纵轴也要带 mM"
+    assert mon.plots[4].getAxis("left").labelUnits == "µM", "网格 fNIRS 纵轴也要带 mM"
     mon._solo_plot(0)
     assert mon._big.getAxis("left").labelUnits == "μV"
     mon._solo_plot(4)
-    assert mon._big.getAxis("left").labelUnits == "mM"
+    assert mon._big.getAxis("left").labelUnits == "µM"
 
 
 def test_text_source_marks_unknown_unit(mon, tmp_path):

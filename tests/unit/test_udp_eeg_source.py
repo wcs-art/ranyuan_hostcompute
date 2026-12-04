@@ -81,7 +81,9 @@ class UdpEegSourceTest(unittest.TestCase):
             self.assertEqual([f["seq"] for f in frames],
                              list(range(10)) + list(range(11, 30)))
             self.assertEqual(len(frames[0]["eeg_uv"]), 4)
-            self.assertIsNone(frames[0]["raw"])  # bit0=0：fNIRS 填零区不是新采样
+            # 用户指定 dod_direct：bit0=0 也透传两路字段（本向量为全零）。
+            self.assertIsNotNone(frames[0]["raw"])
+            self.assertEqual(frames[0]["raw"], [0.0] * 20)
             self.assertEqual(frames[0]["fnirs_version"], 1)
             self.assertEqual(src.n_crc_bad, 1)
             self.assertAlmostEqual(src.measured_fps(), 500.0, delta=1.0)
@@ -205,7 +207,9 @@ class UdpEegSourceTest(unittest.TestCase):
                     mock.patch("source.make_source", return_value=src) as factory:
                 window.btn_conn.click()
                 window._connection_finished()
-                mode.assert_called_once_with("COM17", 921600)
+                # 波特率来自配置/界面的同一处默认值，不在测试里复制 3M 常量。
+                mode.assert_called_once_with("COM17",
+                                             int(window.cmb_baud.currentText()))
                 self.assertEqual(factory.call_args.kwargs["target_ip"], "127.0.0.1")
                 self.assertEqual(factory.call_args.kwargs["port"], 5000)
                 self.assertEqual(factory.call_args.kwargs["protocol"], "fw100")

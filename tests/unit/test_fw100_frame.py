@@ -101,6 +101,26 @@ class FirmwareFrameTest(unittest.TestCase):
         self.assertEqual([f["eeg_n"] for f in ui_frames], [4, 4])
         self.assertEqual([f["raw"][0] for f in ui_frames], [0.0, 0.0])
 
+    def test_direct_mode_keeps_raw_without_new_sample_bit(self):
+        """用户指定直算：flags bit0=0 也不能把两路字段扔掉（现场板子 flags=2）。"""
+        fnirs = [[0, 0] for _ in range(10)]
+        fnirs[6] = [-27, 92]
+        raw_frame = device_frame.pack_frame(
+            dev=1, seq=1, ts=2, eeg=[11, 22, 33, 44],
+            fnirs=fnirs, flags=2)
+        source = RealSource(proto="serial")
+        class FakeReceiver:
+            chunks = [raw_frame]
+            def pop(self):
+                return self.chunks.pop(0) if self.chunks else None
+        source._rx = FakeReceiver()
+        ui_frames = source.poll_frames()
+        self.assertEqual(len(ui_frames), 1)
+        f = ui_frames[0]
+        self.assertFalse(f["fnirs_new"])
+        self.assertIsNotNone(f["raw"])
+        self.assertEqual(f["raw"][12:14], [-27.0, 92.0])
+
 
 if __name__ == "__main__":
     unittest.main()

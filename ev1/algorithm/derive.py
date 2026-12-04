@@ -34,6 +34,17 @@ class FnirsOpticalParams:
     # 是否可写 CSV 由 optical_calibrated 独立决定，不看系数是否等于 1.0。
     lux_per_lsb: float = _LUX_DEFAULT
 
+    # ---- 暗电流修正（文档 §3.1，单位与原始 ADC 码相同）----
+    # 默认来自配置的调试值 0；正式使用前必须换成遮光实测值，不允许在代码里写死。
+    dark_760: float = float(_OPT["dark_760"])
+    dark_850: float = float(_OPT["dark_850"])
+
+    # ---- 输入口径（唯一事实源：optical.input_mode）----
+    # intensity     = 文档 §1.1：两路是照明下的 PD 光强，走 log10(I0/I)；
+    # dod_direct    = 用户 2026-12-04 指定：ΔOD≈(I0-I)/|I0| 线性近似，允许负值。
+    #                 此口径不合规，只用于当前板子原始码，界面必须显式标注。
+    input_mode: str = str(_OPT.get("input_mode", "intensity"))
+
     # ---- 消光系数 ε / 1/(mM·cm) ----
     # 来源与状态见 config/fnirs_calibration.json：VR002 无数值表，
     # 当前为 Prahl 文献值，状态 pending_partner_confirmation。
@@ -66,9 +77,14 @@ class FnirsOpticalParams:
 def _build_params(cfg: dict) -> FnirsOpticalParams:
     """从配置显式构造；不能依赖 dataclass 类默认值（那会让界面改了不生效）。"""
     opt, mb = cfg["optical"], cfg["mbll"]
+    mode = str(opt.get("input_mode", "intensity"))
+    if mode not in config_loader.INPUT_MODES:
+        raise ValueError(f"optical.input_mode 必须是 {config_loader.INPUT_MODES} 之一，收到 {mode!r}")
     return FnirsOpticalParams(
         lux_per_lsb=float(opt["lux_per_lsb"] if opt.get("lux_per_lsb") is not None
                           else opt["display_placeholder"]),
+        dark_760=float(opt["dark_760"]), dark_850=float(opt["dark_850"]),
+        input_mode=mode,
         e_hbo_760=float(mb["e_hbo_760"]), e_hbr_760=float(mb["e_hbr_760"]),
         e_hbo_850=float(mb["e_hbo_850"]), e_hbr_850=float(mb["e_hbr_850"]),
         dpf_760=float(mb["dpf_760"]), dpf_850=float(mb["dpf_850"]),
@@ -116,9 +132,26 @@ def _p(params: Optional[FnirsOpticalParams]) -> FnirsOpticalParams:
 # --------------------------------------------------------------------------
 
 
+def dark_correct(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
+    """文档 §3.1：I = Raw - Dark，仍在 ADC 单位；最后一维按 760/850 成对。
+
+    暗电流来自唯一配置 optical.dark_760/dark_850，默认调试值 0；
+    界面判"是否合法光强"也必须走这里，不能另写一份减暗逻辑。
+    """
+    p = _p(params)
+    a = np.asarray(raw, dtype=float)
+    if a.shape[-1] % 2:
+        raise ValueError(f"fNIRS 原始码必须成对(760/850)，实际末维 {a.shape[-1]}")
+    a = a.copy()
+    a[..., 0::2] -= p.dark_760
+    a[..., 1::2] -= p.dark_850
+    return a
+
+
 def raw_to_lux(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
-    """原始码值 -> 光强 lux。形状不变, 逐元素乘定标系数(单位 lux/LSB)。"""
-    return np.asarray(raw, dtype=float) * _p(params).lux_per_lsb
+    """原始码值 -> 暗修正后的光强：先减暗电流，再乘定标系数。"""
+    p = _p(params)
+    return dark_correct(raw, p) * p.lux_per_lsb
 
 
 # --------------------------------------------------------------------------
@@ -143,14 +176,35 @@ def od_delta(
     baseline: np.ndarray,
     params: Optional[FnirsOpticalParams] = None,
 ) -> np.ndarray:
-    """ΔOD = -ln(I/I0), 无量纲。baseline 可传外部暗帧/参考帧, 也可用 leading_mean_baseline。
+    """ΔOD = log10(I0/I)，无量纲（文档 §3.3 明确用 log10，不是自然对数）。
 
-    分母分子都夹到 od_eps 以上, 保证 0 光强时返回有限值而非 -inf。
+    baseline 可传外部暗帧/参考帧, 也可用 leading_mean_baseline。
+    分子分母都夹到 od_eps 以上, 保证暗场时返回有限值而非 -inf。
+    写成 ln 会把 HbO/HbR 放大 ln(10)=2.3026 倍，属于静默数值错误。
     """
     e = _p(params).od_eps
     i = np.asarray(lux, dtype=float)
     b = np.asarray(baseline, dtype=float)
-    return -np.log(np.maximum(i, e) / np.maximum(b, e))
+    return np.log10(np.maximum(b, e) / np.maximum(i, e))
+
+
+def od_delta_direct(
+    signal: np.ndarray,
+    baseline: np.ndarray,
+    params: Optional[FnirsOpticalParams] = None,
+) -> np.ndarray:
+    """用户 2026-12-04 指定口径：两路字段线性近似成 ΔOD，不取 log10。
+
+    ΔOD ≈ (I0 - I) / |I0|，是 log10(I0/I) 在 |ΔI|≪I0 时的线性近似扩展，
+    允许负基线/负差分码，避免 log 对负数无意义。分母用 |I0| 对暗码也稳定；
+    |I0|≤od_eps 时夹到 od_eps，防止 0 除。
+
+    这是非文档口径，调用方必须在界面标注，不能声称光强合规或定量准确。
+    """
+    e = _p(params).od_eps
+    b = np.asarray(baseline, dtype=float)
+    s = np.asarray(signal, dtype=float)
+    return (b - s) / np.maximum(np.abs(b), e)
 
 
 # --------------------------------------------------------------------------

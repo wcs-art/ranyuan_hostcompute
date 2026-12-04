@@ -15,6 +15,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import config_loader  # noqa: E402
 import contract  # noqa: E402
 import derive  # noqa: E402
 import quality  # noqa: E402
@@ -26,14 +27,21 @@ pytest.importorskip("pyqtgraph")
 # ---------------------------------------------------------------- §1.1 文档示例值
 
 
-def test_default_params_match_document_example():
-    """[规格 §1.1] 文档原文举例 d=30mm、DPF=6, 默认值与之对齐。
+def test_reference_params_match_document_example():
+    """[规格 §1.1] 文档原文的 d=30mm、DPF=6 仍保存在 reference 段。
 
-    只证明没有偏离文档示例; 文档措辞是"例如", 不构成定标验证 [E1]。
+    运行期 active 配置已由用户按公式/甲方值改写(DPF 5.6835), 不能再用它
+    断言文档示例; 这里只验证参考段未丢, 并确认 active 值为有限正数。
     """
+    cfg = config_loader.load_fnirs_calibration()
+    ref = cfg["reference_20261201"]
+    assert ref["distance_mm"] == pytest.approx(30.0)
+    assert ref["dpf_760"] == pytest.approx(6.0)
+
     p = derive.default_params()
-    assert p.src_det_cm == pytest.approx(3.0)
-    assert p.dpf_760 == pytest.approx(6.0)
+    assert p.src_det_cm == pytest.approx(cfg["mbll"]["src_det_cm"])
+    assert p.dpf_760 == pytest.approx(cfg["mbll"]["dpf_760"])
+    assert np.isfinite(p.dpf_760) and p.dpf_760 > 0
 
 
 # ---------------------------------------------------------------- §1.3 输出指标

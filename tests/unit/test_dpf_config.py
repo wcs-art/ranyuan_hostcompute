@@ -70,8 +70,11 @@ def test_config_contains_literature_formula():
     # 公式默认放在配置里，但没激活：运行期不求解 DPF。
     assert m["active"] is False
     assert m["age_years"] is None
-    # mbll 原有数值一个没动（不擅自改判据）。
-    assert (cfg["mbll"]["dpf_760"], cfg["mbll"]["dpf_850"]) == (6.0, 5.5)
+    # 公式段与 active mbll 是两套值：active 以配置为唯一事实源，
+    # 用户 2026-12-04 改成公式值后这里随配置走，不再硬编码旧的 6.0/5.5。
+    p = derive.default_params()
+    assert cfg["mbll"]["dpf_760"] == pytest.approx(p.dpf_760)
+    assert cfg["mbll"]["dpf_850"] == pytest.approx(p.dpf_850)
 
 
 def test_code_has_no_duplicate_formula_constants():
@@ -134,7 +137,8 @@ def test_apply_requires_confirm_and_touches_nothing(cfg_copy):
 def test_apply_writes_mbll_with_trace(cfg_copy):
     """[规格] 确认后写入两波长 DPF 并留痕；ε 不动；默认链进程内零变化。"""
     before = derive.default_params()
-    orig_source = _read(cfg_copy)["mbll"]["source"]
+    orig_mbll = _read(cfg_copy)["mbll"]
+    orig_source = orig_mbll["source"]
     cfg = dc.apply_dpf_calibration(25, (760, 850), confirm=True)
     mb = cfg["mbll"]
     assert mb["dpf_760"] == pytest.approx(_literature_dpf(760, 25))
@@ -152,7 +156,8 @@ def test_apply_writes_mbll_with_trace(cfg_copy):
     assert _read(cfg_copy)["mbll"]["dpf_760"] == pytest.approx(_literature_dpf(760, 25))
     # 进程内默认参数不变：不 reload_params 就绝不生效。
     assert derive.default_params() is before
-    assert (before.dpf_760, before.dpf_850) == (6.0, 5.5)
+    assert (before.dpf_760, before.dpf_850) == (
+        pytest.approx(orig_mbll["dpf_760"]), pytest.approx(orig_mbll["dpf_850"]))
 
 
 def test_apply_rejects_wavelength_mismatch(cfg_copy):

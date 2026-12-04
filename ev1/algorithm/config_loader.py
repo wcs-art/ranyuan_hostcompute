@@ -20,6 +20,11 @@ REQUIRED_SECTIONS = ("optical", "mbll")
 #: MBLL 需要甲方确认的物理系数；单一事实源在本文件，不在 derive/UI 复制。
 MBLL_KEYS = ("e_hbo_760", "e_hbr_760", "e_hbo_850", "e_hbr_850",
              "dpf_760", "dpf_850", "src_det_cm")
+#: 文档 §3.1 暗电流，单位与原始 ADC 码相同；可为 0/负值，但不能非有限。
+DARK_KEYS = ("dark_760", "dark_850")
+#: fNIRS 输入口径。intensity=文档 §1.1 合规光强；dod_direct=用户 2026-12-04
+#: 指定用 ΔOD≈(I0-I)/|I0| 把下位机两路字段线性近似成 ΔOD，允许负值，不冒充文档合规口径。
+INPUT_MODES = ("intensity", "dod_direct")
 
 #: DPF 文献经验公式系数，事实源是 fnirs_calibration.json 的 dpf_model 段。
 #: 代码里不许再写一份公式系数常量；改数值只改 JSON 那一段。
@@ -129,6 +134,14 @@ def save_fnirs_calibration(cfg: dict) -> Path:
     lux = opt.get("lux_per_lsb")
     if lux is not None and lux != "":
         opt["lux_per_lsb"] = _positive(lux, "lux_per_lsb")
+    for k in DARK_KEYS:
+        if k not in opt:
+            raise ValueError(f"光学配置 optical 缺字段 {k}")
+        opt[k] = _finite(opt[k], k)
+    mode = opt.get("input_mode", "intensity")
+    if mode not in INPUT_MODES:
+        raise ValueError(f"optical.input_mode 必须是 {INPUT_MODES} 之一，收到 {mode!r}")
+    opt["input_mode"] = mode
     for k in MBLL_KEYS:
         if k not in mb:
             raise ValueError(f"光学配置 mbll 缺字段 {k}")
@@ -145,8 +158,8 @@ def save_fnirs_calibration(cfg: dict) -> Path:
 def save_coefficients(values: dict) -> dict:
     """把界面填写的系数写回配置；返回写入后的完整配置。
 
-    values 键：lux_per_lsb（空字符串表示未定标）、四个 ε、两个 DPF、
-    src_det_cm、optical_confirmed、mbll_confirmed（甲方确认勾选）。
+    values 键：lux_per_lsb（空字符串表示未定标）、dark_760/dark_850、
+    四个 ε、两个 DPF、src_det_cm、optical_confirmed、mbll_confirmed（甲方确认勾选）。
     不编数值：留空就是未定标，确认勾选只由填写人负责。
     """
     cfg = load_fnirs_calibration()
@@ -164,6 +177,10 @@ def save_coefficients(values: dict) -> dict:
         opt["status"] = ("confirmed_by_partner" if confirmed
                          else "value_filled_pending_partner_confirmation")
 
+    for k in DARK_KEYS:
+        if k not in values:
+            raise ValueError(f"界面未提交系数 {k}")
+        opt[k] = _finite(values[k], k)
     for k in MBLL_KEYS:
         if k not in values:
             raise ValueError(f"界面未提交系数 {k}")

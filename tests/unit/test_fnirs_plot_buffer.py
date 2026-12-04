@@ -67,33 +67,46 @@ class FnirsPlotBufferTest(unittest.TestCase):
         np.testing.assert_array_equal(hbr[0], [0.0, -1.0, -2.0])
         self.assertEqual(len(x), 3)
 
-    def test_firmware_dark_and_optical_raw_waveforms(self):
+    def test_firmware_frames_use_host_mbll_and_stable_metric_labels(self):
+        """S1: 固件帧也在上位机解 ΔHbO2/ΔHbR, 单位 µM, 下拉框恒定两项。
+
+        旧行为把原始码直接塞进 hbo/hbr 并把下拉框改成"波长1/波长2",
+        那是把码值冒充浓度, 已作废。
+        """
         m = self.monitor
-        dark = [float(i) for i in range(20)]
-        m.push_frame(seq=1, eeg_uv=[1.0] * 4, hbo=[0.0] * 10,
-                     hbr=[0.0] * 10, raw=dark, fnirs_version=1, fnirs_new=True)
+        self.assertEqual([m.cmb_fnirs.itemText(i) for i in range(2)],
+                         ["ΔHbO2", "ΔHbR"])
+        dark = [float(i) for i in range(20)]  # 含 0, 不是合法 PD 光强
+        # 真实链路 contract 在没浓度时传 NaN, 不传 0(0 会被当真实读数)。
+        nan10 = [float("nan")] * 10
+        m.push_frame(seq=1, eeg_uv=[1.0] * 4, hbo=nan10,
+                     hbr=nan10, raw=dark, fnirs_version=1, fnirs_new=True)
         self.assertEqual(m.fnirs_version, 1)
-        self.assertEqual(m.fnirs_unit, "ADC码")
+        self.assertEqual(m.fnirs_unit, "µM")
+        self.assertEqual([m.cmb_fnirs.itemText(i) for i in range(2)],
+                         ["ΔHbO2", "ΔHbR"])  # 不随 proto_ver 劫持
         self.assertTrue(all(m._ch_ok[4:10]))
         self.assertFalse(any(m._ch_ok[10:]))
-        self.assertEqual(m.buf_hbo[0, 0], 0.0)
-        self.assertEqual(m.buf_hbr[0, 0], 1.0)
-        m.push_frame(seq=2, eeg_uv=[2.0] * 4, hbo=[0.0] * 10,
-                     hbr=[0.0] * 10, raw=None, fnirs_version=1, fnirs_new=False)
-        self.assertEqual(m.buf_hbr[0, 1], 1.0)  # 无新光学样本时保持最近一次读数
+        # 基线未建完 -> 浓度留 NaN, 绝不把原始码当浓度画出来
+        self.assertTrue(np.isnan(m.buf_hbo[0, 0]))
+        self.assertTrue(np.isnan(m.buf_hbr[0, 0]))
+        # 非光强且基线未建: 状态栏必须解释"为什么没曲线", 不能假装正常。
+        state = m.fnirs_state()
+        self.assertTrue("未解算" in state or "基线" in state, state)
+        m.push_frame(seq=2, eeg_uv=[2.0] * 4, hbo=nan10,
+                     hbr=nan10, raw=None, fnirs_version=1, fnirs_new=False)
         _, seg = m._take(m.buf_eeg, max(0, m._n_eeg - 2), 2, m.fs_eeg, m._n_eeg)
         self.assertEqual(seg[0, -1], 2.0)
-        m.push_frame(seq=3, eeg_uv=[3.0] * 4, hbo=[0.0] * 10,
-                     hbr=[0.0] * 10, raw=[float(i+100) for i in range(20)],
+        m.push_frame(seq=3, eeg_uv=[3.0] * 4, hbo=nan10,
+                     hbr=nan10, raw=[float(i+100) for i in range(20)],
                      fnirs_version=2, fnirs_new=True)
         self.assertEqual(m.fnirs_version, 2)
         self.assertTrue(all(m._ch_ok[4:]))
-        self.assertEqual(m.buf_hbo[9, 2], 118.0)
-        self.assertEqual(m.buf_hbr[9, 2], 119.0)
+        self.assertTrue(np.isnan(m.buf_hbo[9, 2]))  # 基线仍未建完
         m._tick(force=True)
-        self.assertEqual(m.curves[13].getData()[1][-1], 118.0)
         m._set_fnirs_metric(1)
-        self.assertEqual(m.curves[13].getData()[1][-1], 119.0)
+        self.assertEqual(m.cmb_fnirs.currentIndex(), 1)
+        self.assertEqual(m.cmb_fnirs.itemText(1), "ΔHbR")
 
 
 if __name__ == "__main__":

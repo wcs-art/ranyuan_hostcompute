@@ -66,7 +66,7 @@ def test_ui_has_optical_config_entry(app, isolated_cfg):
     assert hasattr(w, "btn_optical_cfg") and w.btn_optical_cfg.isVisibleTo(w)
     dlg, fields, cks = w._optical_config_dialog()
     # 从配置单一事实源派生期望字段：MBLL 里新增任何系数而界面没接上，这里立刻 FAIL。
-    assert set(fields) == set(config_loader.MBLL_KEYS) | {"lux_per_lsb"}
+    assert set(fields) == set(config_loader.MBLL_KEYS) | set(config_loader.DARK_KEYS) | {"lux_per_lsb"}
     cfg = config_loader.load_fnirs_calibration()
     assert float(fields["dpf_760"].text()) == cfg["mbll"]["dpf_760"]
     dlg.close()
@@ -138,7 +138,7 @@ def test_dialog_shows_dpf_formula_from_config(app, isolated_cfg):
     assert "未启用" in text and "年龄未录入" in text
     assert cfg["dpf_model"]["source"] in info.toolTip(), "完整出处要能悬停查看"
     # 展示控件不许混进 fields：保存时会把 fields 里的文本当数值写坏配置。
-    assert set(fields) == set(config_loader.MBLL_KEYS) | {"lux_per_lsb"}
+    assert set(fields) == set(config_loader.MBLL_KEYS) | set(config_loader.DARK_KEYS) | {"lux_per_lsb"}
     dlg.close()
 
 

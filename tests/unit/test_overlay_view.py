@@ -56,7 +56,7 @@ class OverlayViewTest(unittest.TestCase):
         self.assertEqual(len(m._overlay_curves[4].getData()[0]), 5000)
         self.assertIs(m._overlay.getAxis('right').linkedView(), m._overlay_fnirs_vb)
         self.assertEqual(m._overlay.getAxis('left').labelUnits, 'μV')
-        self.assertEqual(m._overlay.getAxis('right').labelUnits, 'mM')
+        self.assertEqual(m._overlay.getAxis('right').labelUnits, 'µM')
         self.app.processEvents()
         np.testing.assert_allclose(m._overlay.getViewBox().viewRange()[0],
                                    m._overlay_fnirs_vb.viewRange()[0], atol=1e-6)
