@@ -2,13 +2,17 @@
 from __future__ import annotations
 from typing import Optional, Union
 
+import json
+import os
 import socket
 import struct
+import sys
 import threading
 import time
 import ipaddress
 import re
 from collections import deque
+from pathlib import Path
 
 import contract
 
@@ -17,6 +21,15 @@ import contract
 _RUN_CFG = contract.load_run_config()
 DEFAULT_BAUD = int(_RUN_CFG.get("baud") or 3_000_000)
 DEFAULT_SERIAL_PORT = str(_RUN_CFG.get("com") or "COM3")
+
+# Persist UID-to-slot assignments across reconnects and app restarts. The
+# assigned byte is a transport slot, not the STM32's permanent identity.
+DEVICE_ID_MAP_PATH = (
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "RanYuan" / "EV1" / "device_ids.json"
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[2] / "config" / "device_ids.json"
+)
+_device_id_lock = threading.Lock()
 
 
 #: UDP 单包上限。原值 8192 会在模组攒包时截断(100帧/秒×90B≈9KB), 导致整包 CRC 全错。
@@ -157,8 +170,8 @@ def request_charge(com: str, baud: int, on: bool) -> tuple[bool, str]:
         raise LinkError(f"控制串口 {com} 打开失败，充电命令未发送: {exc}") from exc
 
 
-def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float,
-                      capture: Optional[bytearray] = None, reset: bool = True) -> None:
+def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], timeout_s: float,
+                      capture: Optional[bytearray] = None, reset: bool = True) -> bytes:
     """在 USART1 上发文本命令并确认固件回复，跳过可能混入的二进制帧。
 
     capture 不为 None 时把等待 ACK 期间读到的字节原样保存，交给接收器入队；
@@ -179,8 +192,11 @@ def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float,
         if capture is not None:
             capture.extend(chunk)
         total_bytes += len(chunk)
-        if expected in received:
-            return
+        if (expected in received if isinstance(expected, bytes)
+                else expected.search(received) is not None):
+            return bytes(received)
+        if b"ERR DEVICE" in received:
+            raise LinkError(f"固件拒绝 {command}: {bytes(received[-160:])!r}")
         if b"ERR EEG UART blocked by charge lock" in received or \
                 b"ERR EEG OUTPUT UDP result=6" in received:
             raise ChargeLockError("充电禁传正在生效")
@@ -194,6 +210,59 @@ def _send_eeg_command(ser, command: str, expected: bytes, timeout_s: float,
     raise LinkError(f"{command} 已发送，但 {timeout_s:g}s 内没有收到固件确认"
                     f"（期间收到 {total_bytes} 字节，尾部原文: {bytes(received[-160:])!r}）；"
                     "请检查控制串口和波特率")
+
+
+def _device_id_for_uid(uid: str) -> tuple[int, dict[str, int]]:
+    """Find an existing slot or reserve the lowest free slot for one MCU UID."""
+    path = DEVICE_ID_MAP_PATH
+    try:
+        mapping = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError) as exc:
+        raise LinkError(f"设备 ID 映射文件无法读取: {path}: {exc}") from exc
+    if not isinstance(mapping, dict) or any(
+        not isinstance(key, str) or not re.fullmatch(r"[0-9A-F]{24}", key)
+        or type(slot) is not int or slot not in range(1, 9)
+        for key, slot in mapping.items()
+    ) or len(set(mapping.values())) != len(mapping):
+        raise LinkError(f"设备 ID 映射文件有重复或非法编号: {path}")
+    if uid in mapping:
+        return mapping[uid], mapping
+    free = next((slot for slot in range(1, 9) if slot not in mapping.values()), None)
+    if free is None:
+        raise LinkError("已有 8 个设备 UID 占用全部槽号；请检查 config/device_ids.json")
+    mapping[uid] = free
+    return free, mapping
+
+
+def _save_device_ids(mapping: dict[str, int]) -> None:
+    path = DEVICE_ID_MAP_PATH
+    temporary = path.with_suffix(".json.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(mapping, indent=2, sort_keys=True) + "\n",
+                             encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise LinkError(f"无法保存设备 ID 映射: {path}: {exc}") from exc
+
+
+def _assign_device_id(ser, capture: Optional[bytearray] = None,
+                      reset: bool = True) -> tuple[str, int]:
+    """Identify a board, assign its stable 1..8 slot, and require firmware ACK."""
+    pattern = re.compile(rb"DEVICE UID ([0-9A-Fa-f]{24}) id=[0-8]\r?\n")
+    raw = _send_eeg_command(ser, "DEVICE UID", pattern, 3.0,
+                            capture=capture, reset=reset)
+    found = pattern.search(raw)
+    if found is None:
+        raise LinkError(f"固件 DEVICE UID 回包格式无效: {raw[-160:]!r}")
+    uid = found.group(1).decode("ascii").upper()
+    with _device_id_lock:
+        slot, mapping = _device_id_for_uid(uid)
+        _send_eeg_command(ser, f"DEVICE ID SET {slot}",
+                          f"OK DEVICE ID id={slot}\r\n".encode("ascii"), 3.0,
+                          capture=capture, reset=reset)
+        _save_device_ids(mapping)
+    return uid, slot
 
 
 def _start_eeg_with_charge_unlock(ser, command: str, expected: bytes,
@@ -220,6 +289,10 @@ def request_eeg_udp_mode(com: str, baud: int) -> None:
         raise LinkError("切换 UDP 模式需要 pyserial，请安装 pyserial") from exc
     try:
         with serial.Serial(com, baud, timeout=0.2, write_timeout=2) as ser:
+            _start_eeg_with_charge_unlock(ser, "EEG OUTPUT UART",
+                                          b"OK EEG OUTPUT UART result=0", 8.0)
+            _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF", 3.0)
+            _assign_device_id(ser)
             _start_eeg_with_charge_unlock(
                 ser, "EEG OUTPUT UDP", b"OK EEG OUTPUT UDP result=0", 8.0)
     except LinkError:
@@ -862,6 +935,8 @@ class SerialReceiver(_ByteReceiver):
         self._pre_bytes = b""
         #: 本次连接的模式判定说明（真机帧流/命令确认），写进启动日志。
         self.mode_note = ""
+        self.device_uid = ""
+        self.device_id = 0
 
     def write_frame(self, data: bytes) -> int:
         """把一条已编码的下行命令帧写进本类持有的串口句柄（F4/F5 工程测试用）。
@@ -1018,27 +1093,36 @@ class SerialReceiver(_ByteReceiver):
         """打开串口并按交接文档完成 EEG 输出/校时/开流。失败抛 LinkError。
 
         2026-12-03 真机 COM3 @3M：上电后可能已在连续输出 100B AA55 帧。
-        先探测帧流，但不跳过命令：ASCII ACK 混在帧流里仍可识别；等待 ACK
-        期间读到的字节全部暂存，start() 时原样入队，不为了握手丢帧。
+        先探测旧帧流并停流；旧 ID 的帧不能进入新会话。分配 ID 后等待 ACK
+        期间读到的字节暂存，start() 时再入队。
         """
         ser = _open_serial_handle(self.com, self.baud)
         try:
             pre, frame_head = self._probe_stream(ser)
             self._pre_bytes = pre
+            probe_size = len(pre)
             streaming = pre.count(frame_head) >= 2
             cmd_bytes = bytearray()
-            _send_eeg_command(ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
+            _start_eeg_with_charge_unlock(
+                ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
+                3.0, capture=cmd_bytes, reset=not streaming)
+            _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
                               3.0, capture=cmd_bytes, reset=not streaming)
+            # Discard frames produced before this session's ID assignment.
+            pre = b""
+            cmd_bytes.clear()
+            self.device_uid, self.device_id = _assign_device_id(
+                ser, capture=cmd_bytes)
             sync_cmd = "TIME SYNC %d" % (time.time_ns() // 1_000_000)
             _send_eeg_command(ser, sync_cmd, b"OK TIME SYNC", 3.0,
-                              capture=cmd_bytes, reset=not streaming)
+                              capture=cmd_bytes)
             _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON",
-                                          3.0, capture=cmd_bytes, reset=not streaming)
+                                          3.0, capture=cmd_bytes)
             self._pre_bytes = bytes(pre) + bytes(cmd_bytes)
             self.mode_note = (f"检测到 {self.com} @{self.baud} 已有 AA55 帧流"
-                              f"（探测 {len(pre)} B）；仍按文档补发模式/校时/开流命令"
+                              f"（探测 {probe_size} B）；设备 ID={self.device_id}，已重新校时并开流"
                               if streaming else
-                              f"{self.com} @{self.baud} 模式/校时/开流命令已确认")
+                              f"{self.com} @{self.baud} 设备 ID={self.device_id}，模式/校时/开流已确认")
         except Exception as exc:
             ser.close()
             if isinstance(exc, LinkError):

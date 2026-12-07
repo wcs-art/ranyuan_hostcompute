@@ -14,6 +14,7 @@ import types
 import pytest
 
 from receivers import LinkError, SerialReceiver
+import receivers as receivers_module
 
 
 class _FakeSerial:
@@ -64,18 +65,25 @@ class _FakeSerial:
         # 抛 LinkError，根本走不到"读帧->断线重连"这条被测路径。
         cmd = data.decode("ascii", "replace").strip()
         if cmd:
-            self._pending_ack = f"OK {cmd} result=0\r\n".encode("ascii")
+            if cmd == "DEVICE UID":
+                self._pending_ack = b"DEVICE UID 00112233445566778899AABB id=0\r\n"
+            elif cmd.startswith("DEVICE ID SET "):
+                self._pending_ack = f"OK DEVICE ID id={cmd[14:]}\r\n".encode("ascii")
+            else:
+                self._pending_ack = f"OK {cmd} result=0\r\n".encode("ascii")
         return len(data)
 
 
 @pytest.fixture()
-def fake_serial(monkeypatch):
+def fake_serial(monkeypatch, tmp_path):
     """把 serial.Serial 换成假实现, 返回"造出来的串口句柄"列表。
 
     第一个句柄读 3 次后抛"设备已移除"(模拟板子复位), 之后重开的句柄都正常 ——
     这才是真实情形: 重连成功后就该恢复收数, 而不是一直故障。
     """
     made: list[_FakeSerial] = []
+    monkeypatch.setattr(receivers_module, "DEVICE_ID_MAP_PATH",
+                        tmp_path / "device_ids.json")
 
     def factory(com, baud, timeout=0.2, write_timeout=None, **kwargs):
         # 源码 new 了 write_timeout=2（写命令要限时），mock 必须收下这个参数，

@@ -1,6 +1,7 @@
 """串口模式切换命令的顺序和确认，无需连接真实设备。"""
 import sys
 import threading
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ from receivers import (LinkError, SerialReceiver, StatusSerialProbe,
                        EspUdpReceiver, make_receiver, request_eeg_udp_mode,
                        parse_battery_reply, parse_status_reply, POLL_COMMANDS,
                        _extract_status_fields)
+import receivers as receivers_module
 from contract import battery_status_text, battery_conflict_text
 
 
@@ -38,11 +40,15 @@ class FakeSerial:
         self.writes.append(data)
         default = {
             b"EEG OUTPUT UART\r\n": b"OK EEG OUTPUT UART result=0\r\n",
+            b"EEG UART OFF\r\n": b"OK EEG UART OFF\r\n",
+            b"DEVICE UID\r\n": b"DEVICE UID 00112233445566778899AABB id=0\r\n",
             b"EEG UART ON\r\n": b"OK EEG UART ON\r\n",
             b"EEG OUTPUT UDP\r\n": b"OK EEG OUTPUT UDP result=0\r\n",
         }
         if data.startswith(b"TIME SYNC "):
             response = b"OK TIME SYNC tick_ms=1\r\n"
+        elif data.startswith(b"DEVICE ID SET "):
+            response = b"OK DEVICE ID id=" + data[len(b"DEVICE ID SET "):].strip() + b"\r\n"
         else:
             response = self.replies.get(data, default.get(data, b""))
         self.pending = response.pop(0) if isinstance(response, list) else response
@@ -66,6 +72,14 @@ class FakeSerial:
 
 
 class ModeCommandTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        patcher = mock.patch.object(receivers_module, "DEVICE_ID_MAP_PATH",
+                                    Path(directory.name) / "device_ids.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_uart_mode_uses_receiver_port_before_reading(self):
         port = FakeSerial()
         with mock.patch("serial.Serial", return_value=port) as factory:
@@ -75,15 +89,85 @@ class ModeCommandTest(unittest.TestCase):
         sync = [w for w in port.writes if w.startswith(b"TIME SYNC ")]
         self.assertEqual(len(sync), 1)
         self.assertEqual(port.writes,
-                         [b"EEG OUTPUT UART\r\n", sync[0], b"EEG UART ON\r\n"])
+                         [b"EEG OUTPUT UART\r\n", b"EEG UART OFF\r\n",
+                          b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
+                          sync[0], b"EEG UART ON\r\n"])
         self.assertFalse(port.closed)
 
     def test_udp_mode_releases_control_port(self):
         port = FakeSerial()
         with mock.patch("serial.Serial", return_value=port):
             request_eeg_udp_mode("COM17", 921600)
-        self.assertEqual(port.writes, [b"EEG OUTPUT UDP\r\n"])
+        self.assertEqual(port.writes,
+                         [b"EEG OUTPUT UART\r\n", b"EEG UART OFF\r\n",
+                          b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
+                          b"EEG OUTPUT UDP\r\n"])
         self.assertTrue(port.closed)
+
+    def test_distinct_uids_get_stable_slots_on_reconnect(self):
+        first = SerialReceiver(com="COM17")
+        with mock.patch("serial.Serial", return_value=FakeSerial()):
+            first._open()
+        self.assertEqual(first.device_id, 1)
+        second_port = FakeSerial({
+            b"DEVICE UID\r\n": b"DEVICE UID AABBCCDDEEFF001122334455 id=0\r\n",
+        })
+        second = SerialReceiver(com="COM18")
+        with mock.patch("serial.Serial", return_value=second_port):
+            second._open()
+        self.assertEqual(second.device_id, 2)
+        self.assertIn(b"DEVICE ID SET 2\r\n", second_port.writes)
+        again_port = FakeSerial()
+        again = SerialReceiver(com="COM19")
+        with mock.patch("serial.Serial", return_value=again_port):
+            again._open()
+        self.assertEqual(again.device_id, 1)
+        self.assertIn(b"DEVICE ID SET 1\r\n", again_port.writes)
+
+    def test_uid_reply_split_across_reads(self):
+        class FragmentedSerial(FakeSerial):
+            def read(self, size):
+                return super().read(min(size, 5))
+
+        port = FragmentedSerial()
+        receiver = SerialReceiver(com="COM17")
+        with mock.patch("serial.Serial", return_value=port):
+            receiver._open()
+        self.assertEqual(receiver.device_uid, "00112233445566778899AABB")
+        self.assertEqual(receiver.device_id, 1)
+
+    def test_old_stream_bytes_are_discarded_before_reassignment(self):
+        port = FakeSerial()
+        port.pending = b"\xAA\x55old\xAA\x55old"
+        receiver = SerialReceiver(com="COM17")
+        with mock.patch("serial.Serial", return_value=port):
+            receiver._open()
+        self.assertNotIn(b"\xAA\x55old", receiver._pre_bytes)
+        self.assertIn(b"OK DEVICE ID id=1", receiver._pre_bytes)
+
+    def test_bad_uid_prevents_opening_stream(self):
+        port = FakeSerial({b"DEVICE UID\r\n": b"DEVICE UID corrupt id=0\r\n"})
+        with mock.patch("serial.Serial", return_value=port):
+            with self.assertRaises(LinkError):
+                SerialReceiver(com="COM17")._open()
+        self.assertNotIn(b"EEG UART ON\r\n", port.writes)
+        self.assertTrue(port.closed)
+
+    def test_only_eight_unique_uids_can_receive_slots(self):
+        for number in range(1, 9):
+            uid = f"{number:024X}".encode("ascii")
+            port = FakeSerial({b"DEVICE UID\r\n": b"DEVICE UID " + uid + b" id=0\r\n"})
+            receiver = SerialReceiver(com=f"COM{number}")
+            with mock.patch("serial.Serial", return_value=port):
+                receiver._open()
+            self.assertEqual(receiver.device_id, number)
+        ninth = FakeSerial({
+            b"DEVICE UID\r\n": b"DEVICE UID 000000000000000000000009 id=0\r\n",
+        })
+        with mock.patch("serial.Serial", return_value=ninth):
+            with self.assertRaisesRegex(LinkError, "8 个设备 UID"):
+                SerialReceiver(com="COM9")._open()
+        self.assertNotIn(b"EEG UART ON\r\n", ninth.writes)
 
     def test_uart_charge_lock_is_cleared_before_retry(self):
         port = FakeSerial({
@@ -96,9 +180,10 @@ class ModeCommandTest(unittest.TestCase):
             SerialReceiver(com="COM17", baud=921600)._open()
         sync = [w for w in port.writes if w.startswith(b"TIME SYNC ")]
         self.assertEqual(len(sync), 1)
-        self.assertEqual(port.writes, [b"EEG OUTPUT UART\r\n", sync[0],
-                                       b"EEG UART ON\r\n", b"CHARGE OFF\r\n",
-                                       b"EEG UART ON\r\n"])
+        self.assertEqual(port.writes, [b"EEG OUTPUT UART\r\n", b"EEG UART OFF\r\n",
+                                       b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
+                                       sync[0], b"EEG UART ON\r\n",
+                                       b"CHARGE OFF\r\n", b"EEG UART ON\r\n"])
 
     def test_udp_charge_lock_is_cleared_before_retry(self):
         port = FakeSerial({
@@ -108,7 +193,9 @@ class ModeCommandTest(unittest.TestCase):
         })
         with mock.patch("serial.Serial", return_value=port):
             request_eeg_udp_mode("COM17", 921600)
-        self.assertEqual(port.writes, [b"EEG OUTPUT UDP\r\n", b"CHARGE OFF\r\n",
+        self.assertEqual(port.writes, [b"EEG OUTPUT UART\r\n", b"EEG UART OFF\r\n",
+                                       b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
+                                       b"EEG OUTPUT UDP\r\n", b"CHARGE OFF\r\n",
                                        b"EEG OUTPUT UDP\r\n"])
         self.assertTrue(port.closed)
 
