@@ -36,7 +36,7 @@ ERR_SIGNAL = "invalid or non-finite signal"
 ERR_TIME = "time is not strictly increasing"
 ERR_COUNT = "sample count is zero"
 
-MAX_SMOOTH_WINDOW = 101  # C: FNIRS_ML_MAX_SMOOTH_WINDOW
+MAX_SMOOTH_WINDOW = config_loader.MAX_SMOOTH_WINDOW  # C: FNIRS_ML_MAX_SMOOTH_WINDOW
 DET_EPS = 1.0e-12        # C: FNIRS_ML_DET_EPS
 
 

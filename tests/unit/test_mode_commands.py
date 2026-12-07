@@ -15,7 +15,8 @@ for directory in ev1_dirs():
 
 from receivers import (LinkError, SerialReceiver, StatusSerialProbe,
                        EspUdpReceiver, make_receiver, request_eeg_udp_mode,
-                       parse_battery_reply, parse_status_reply, POLL_COMMANDS)
+                       parse_battery_reply, parse_status_reply, POLL_COMMANDS,
+                       _extract_status_fields)
 from contract import battery_status_text, battery_conflict_text
 
 
@@ -184,6 +185,71 @@ class BatteryStatusQueryTest(unittest.TestCase):
         self.assertEqual(parse_status_reply(line),
                          (3, line.decode()))
         self.assertEqual(parse_status_reply(b"EEG uart=1"), (None, "EEG uart=1"))
+
+    def test_bare_cr_terminated_reply_is_extracted(self):
+        """[规格] 回包只以裸 \\r 结尾、后面紧跟二进制帧时也必须解析出电量。
+
+        旧实现只按 \\n 分行，这类回包永远卡在 tail 里，界面恒定"等待 BAT READ
+        应答 / 电量 --%"。这是从真实字节流复现出来的缺陷，不是格式猜测。
+        """
+        bat = (b"IP5356M CHARGE DISABLED vbus=5018mV iin=152mA "
+               b"vbat=3804mV ibat=188mA soc=1% chg=0")
+        data = b"\xaa\x55\x10\x20" + bat + b"\r\xaa\x55\x11"
+        _, raw, pct, _, _ = _extract_status_fields(data, b"")
+        self.assertEqual(pct, 1.0)
+        self.assertEqual(raw, bat.decode())
+
+    def test_soc_field_is_recognised_without_ip5356m_prefix(self):
+        """[规格] 电量字段 soc=<n>% 是唯一事实源（用户 2026-12-07 确认）。
+
+        固件回包头变化（不再以 IP5356M 开头）时，旧实现会把整条回包丢掉，
+        界面恒显 `--%`。按字段识别后必须照常解析出百分比。
+        """
+        for reply in (b"BAT soc=87%\r\n",
+                      b"OK CHARGE STANDBY vbat=4170mV soc=94% chg=0\r\n",
+                      b"soc=0%\r\n"):
+            _, raw, pct, _, _ = _extract_status_fields(
+                b"\xaa\x55\x10\x20" + reply, b"")
+            self.assertIsNotNone(raw, reply)
+            self.assertIn("soc=", raw)
+        self.assertEqual(_extract_status_fields(b"BAT soc=87%\r\n", b"")[2], 87.0)
+        self.assertEqual(
+            _extract_status_fields(b"OK CHARGE vbat=4170mV soc=94%\r\n", b"")[2],
+            94.0)
+        # soc=0% 是合法取值，不能当解析失败吞掉
+        self.assertEqual(_extract_status_fields(b"soc=0%\r\n", b"")[2], 0.0)
+
+    def test_soc_fallback_does_not_swallow_non_battery_lines(self):
+        """[规格] 兜底只认 soc=/pct= 带 % 的字段，别的回包不许被当成电量。"""
+        _, raw, pct, _, _ = _extract_status_fields(
+            b"EEG acquisition=1 dropped=3\r\n", b"")
+        self.assertIsNone(raw)
+        self.assertIsNone(pct)
+        # read_result / 裸数字 / mV 都不是电量字段
+        _, raw, pct, _, _ = _extract_status_fields(
+            b"IP5356M CHARGE STANDBY read_result=8 int=0\r\n", b"")
+        self.assertEqual(pct, -1.0)
+
+    def test_soc_fallback_handles_binary_tail_before_field(self):
+        """[规格] soc 字段前粘着二进制帧尾巴时也要切出 ASCII 段再解析。"""
+        data = b"\xaa\x55\x10\x20\xff\xfeBAT soc=63% chg=0\r\n"
+        _, raw, pct, _, _ = _extract_status_fields(data, b"")
+        self.assertEqual(pct, 63.0)
+        self.assertIn("soc=63%", raw)
+
+    def test_firmware_refuses_battery_while_streaming(self):
+        """[E3 依据] 2026-12-07 COM4@3M 真机：BAT READ 回包前缀是 IP5356M CACHED。
+
+        固件在 EEG 流式期间不给电量数值。放宽前缀后必须把原文抓出来，界面才
+        能显示"固件拒绝"而不是"等待 BAT READ 应答"；数值仍必须是 -1，不能编。
+        """
+        reply = b"IP5356M CACHED unavailable while EEG streaming\r\n"
+        _, raw, pct, _, _ = _extract_status_fields(b"\xaa\x55\x10\x20" + reply, b"")
+        self.assertEqual(pct, -1.0)
+        self.assertIn("CACHED unavailable", raw)
+        text = battery_status_text(raw)
+        self.assertIn("固件拒绝", text)
+        self.assertNotIn("等待 BAT READ 应答", text)
 
     def test_split_ascii_reply_across_reads_is_assembled(self):
         rx = SerialReceiver(com="COM17")

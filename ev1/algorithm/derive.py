@@ -2,7 +2,7 @@
 from __future__ import annotations
 from typing import Optional, Union
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -101,15 +101,164 @@ def default_params() -> FnirsOpticalParams:
     return _DEFAULT_PARAMS
 
 
+# --------------------------------------------------------------------------
+# 文档 §3.4 / §3.5：因果三点中值 → 因果滑动平均 → 一阶后向差分运动提示
+# --------------------------------------------------------------------------
+
+#: 窗长上限，事实源在 config_loader（与甲方 C 的 FNIRS_ML_MAX_SMOOTH_WINDOW 一致）。
+MAX_SMOOTH_WINDOW = config_loader.MAX_SMOOTH_WINDOW
+
+
+@dataclass(frozen=True)
+class FnirsFilterParams:
+    """文档 §3.4/§3.5 的数值参数；唯一事实源是配置 filter 段，代码里不写默认值。"""
+
+    median3_enabled: bool
+    smooth_window: int
+    motion_threshold_od_per_s: float
+
+
+def _build_filter_params(cfg: dict) -> FnirsFilterParams:
+    f = config_loader.load_filter_config(cfg)
+    return FnirsFilterParams(
+        median3_enabled=bool(f["median3_enabled"]),
+        smooth_window=int(f["smooth_window"]),
+        motion_threshold_od_per_s=float(f["motion_threshold_od_per_s"]),
+    )
+
+
+_DEFAULT_FILTER = _build_filter_params(_CFG)
+
+
+def default_filter_params() -> FnirsFilterParams:
+    """全仓默认滤波参数(不可变)。要别的取值用 dataclasses.replace 派生。"""
+    return _DEFAULT_FILTER
+
+
+@dataclass(frozen=True)
+class OdFilterResult:
+    """一次 push 的输出；od/deriv/motion 与输入同形（展平后）。
+
+    advanced=False 表示本次没有新光学采样（占位帧），返回的是上一份结果，
+    调用方不得把它当成一次新采样写进统计。
+    """
+
+    od: np.ndarray
+    deriv: np.ndarray
+    motion: np.ndarray
+    advanced: bool
+
+
+class CausalOdFilter:
+    """逐样本推进的因果滤波器（文档 §3.4 中值+滑动平均、§3.5 后向差分）。
+
+    纪律：
+    1. advance=False（固件占位帧/没有新光学采样）**不推进任何状态**，直接回上一份
+       结果。1000Hz 的 EEG 帧里只有 bit0 帧带新光学采样，若每帧都推进，~100Hz 的
+       光学样本会被重复喂 10 次，窗口与导数全错。
+    2. 非有限输入不参与平均：该元素窗口整体清空并输出 NaN（文档 §1.5 异常通道
+       不做处理），绝不用 nan_to_num 当 0 混进均值。
+    3. 时间非有限或倒退不产生导数，计入 n_bad_time；失败可见，不静默补 0。
+    """
+
+    def __init__(self, params: Optional[FnirsFilterParams] = None):
+        self.params = default_filter_params() if params is None else params
+        self.reset()
+
+    def reset(self) -> None:
+        """重连/换源/基线重建后必须调用：滤波器历史全部作废。"""
+        self._med: list[np.ndarray] = []
+        self._win: list[np.ndarray] = []
+        self._prev_od: Optional[np.ndarray] = None
+        self._prev_t: Optional[float] = None
+        self._last: Optional[OdFilterResult] = None
+        self.n_push = 0          # 真正推进过的样本数
+        self.n_nan_reset = 0     # 因非有限值被清窗的元素次数
+        self.n_bad_time = 0      # 时间非有限/倒退导致无导数的次数
+
+    def push(self, od, t_s, advance: bool = True) -> OdFilterResult:
+        cur = np.asarray(od, dtype=float).reshape(-1)
+        if not advance:
+            if self._last is not None and self._last.od.shape == cur.shape:
+                return replace(self._last, advanced=False)
+            nan = np.full(cur.shape, np.nan)
+            return OdFilterResult(nan, nan.copy(),
+                                  np.zeros(cur.shape, dtype=bool), False)
+
+        self.n_push += 1
+        # §3.4 因果三点中值：不足 3 点直接用当前值（与甲方 C 一致）。
+        # 三点里只要有一个非有限，该元素就判为不可用 -> NaN，不取"看起来正常"的中值。
+        if self.params.median3_enabled:
+            self._med.append(cur.copy())
+            if len(self._med) > 3:
+                self._med.pop(0)
+            if len(self._med) == 3:
+                stack3 = np.stack(self._med)
+                ok3 = np.isfinite(stack3).all(axis=0)
+                med = np.median(np.where(ok3, stack3, 0.0), axis=0)
+                f = np.where(ok3, med, np.nan)
+            else:
+                f = cur.copy()
+        else:
+            f = cur.copy()
+
+        # §3.4 因果滑动平均：窗长来自配置；不足窗长按实有点数平均。
+        self._win.append(f)
+        if len(self._win) > self.params.smooth_window:
+            self._win.pop(0)
+        bad = ~np.isfinite(f)
+        if bad.any():
+            for row in self._win:          # 清掉这些元素的历史，防止被旧值污染
+                row[bad] = np.nan
+            self.n_nan_reset += int(np.count_nonzero(bad))
+        stack = np.stack(self._win)
+        fin = np.isfinite(stack)
+        cnt = fin.sum(axis=0)
+        total = np.where(fin, stack, 0.0).sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out = np.where(cnt > 0, total / np.maximum(cnt, 1), np.nan)
+
+        # §3.5 一阶后向差分；第一点没有前值 → 导数 0（与 C 一致），非有限点为 NaN。
+        deriv = np.where(np.isfinite(out), 0.0, np.nan)
+        motion = np.zeros(cur.shape, dtype=bool)
+        t = None
+        try:
+            tv = float(t_s)
+            if np.isfinite(tv):
+                t = tv
+        except (TypeError, ValueError):
+            t = None
+        if t is None:
+            self.n_bad_time += 1
+            deriv = np.full(cur.shape, np.nan)
+        elif self._prev_od is not None and self._prev_t is not None:
+            dt = t - self._prev_t
+            if dt > 0.0:
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    deriv = (out - self._prev_od) / dt
+                thr = self.params.motion_threshold_od_per_s
+                if thr > 0.0:
+                    motion = np.isfinite(deriv) & (np.abs(deriv) > thr)
+            else:
+                self.n_bad_time += 1
+                deriv = np.full(cur.shape, np.nan)
+        if t is not None:
+            self._prev_t = t
+        self._prev_od = out
+        self._last = OdFilterResult(out, deriv, motion, True)
+        return self._last
+
+
 def reload_params() -> FnirsOpticalParams:
     """界面保存系数后调用：重读 JSON 并替换进程内默认参数，不重启也生效。"""
-    global _CFG, _OPT, _MB, _LUX_DEFAULT, _DEFAULT_PARAMS
+    global _CFG, _OPT, _MB, _LUX_DEFAULT, _DEFAULT_PARAMS, _DEFAULT_FILTER
     _CFG = config_loader.load_fnirs_calibration()
     _OPT = _CFG["optical"]
     _MB = _CFG["mbll"]
     _LUX_DEFAULT = float(_OPT["lux_per_lsb"] if _OPT["lux_per_lsb"] is not None
                          else _OPT["display_placeholder"])
     _DEFAULT_PARAMS = _build_params(_CFG)
+    _DEFAULT_FILTER = _build_filter_params(_CFG)
     return _DEFAULT_PARAMS
 
 

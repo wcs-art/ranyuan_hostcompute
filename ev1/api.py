@@ -5,7 +5,7 @@
     from api import Ev1Session
 
     with Ev1Session.serial("COM4") as s:          # 或 Ev1Session.udp("192.168.4.1", 5000)
-        s.set_config(eeg_hz=500, ch_mask=0x0F)    # F5：采样率/通道使能
+        s.set_config(eeg_hz=1000)                # F5：采样率/通道使能（掩码从配置派生）
         s.soft_marker(3)                          # F8：软标记
         for fr in s.frames(timeout=2.0):
             print(fr["seq"], fr["t_dev_ms"], fr["eeg_uv"], fr["raw"])
@@ -23,8 +23,8 @@
 三条硬规矩：
 1. **异常一律抛 `Ev1Error`**，带人能读的原因；不返回 None、不 `except: pass`。
    现场最怕"接上了但一帧没有"，静默失败比报错难查十倍。
-2. **参数不猜**：`set_config()` 的采样率/通道位图必须由调用方给，模块不塞默认值；
-   非法值直接抛，不静默改成合法值。
+2. **参数不猜**：`set_config()` 的采样率由调用方给；通道位图不传时从
+   `config/run.json` 的 `eeg_channels` 派生，非法值直接抛，不静默改成合法值。
 3. **回读只回读得到的东西**：`read_params()` 返回上位机当前生效配置（来自
    `config/run.json` + 协议布局），设备侧寄存器回读走 `reg_read()`，应答用
    `commands.decode_response()` 解析 —— 上位机本身不在数据流里解析应答，
@@ -98,28 +98,43 @@ class Ev1Session:
 
     # ---------------- 构造 ----------------
     @classmethod
-    def serial(cls, com: str, baud: int = 921600, protocol: Optional[str] = None,
+    def serial(cls, com: Optional[str] = None, baud: Optional[int] = None,
+               protocol: Optional[str] = None,
                device_id: int = 1, raw_dump: Optional[str] = None) -> "Ev1Session":
-        return cls(cls._make("serial", com=com, baud=baud, protocol=protocol,
+        cfg = contract.load_run_config()
+        return cls(cls._make("serial", com=com or cfg.get("com"),
+                             baud=baud or cfg.get("baud"), protocol=protocol,
                              raw_dump=raw_dump), device_id)
 
     @classmethod
-    def udp(cls, target_ip: str, port: int = 5000, protocol: Optional[str] = None,
+    def udp(cls, target_ip: Optional[str] = None, port: Optional[int] = None,
+            protocol: Optional[str] = None,
             device_id: int = 1, raw_dump: Optional[str] = None) -> "Ev1Session":
-        return cls(cls._make("udp", target_ip=target_ip, port=port,
+        cfg = contract.load_run_config()
+        return cls(cls._make("udp", target_ip=target_ip or cfg.get("target_ip"),
+                             port=port or cfg.get("port"),
                              protocol=protocol, raw_dump=raw_dump), device_id)
 
     @classmethod
-    def tcp_client(cls, host: str, port: int = 8080, protocol: Optional[str] = None,
+    def tcp_client(cls, host: Optional[str] = None, port: Optional[int] = None,
+                   protocol: Optional[str] = None,
                    device_id: int = 1, raw_dump: Optional[str] = None) -> "Ev1Session":
-        return cls(cls._make("tcp-client", host=host, port=port,
+        cfg = contract.load_run_config()
+        return cls(cls._make("tcp-client", host=host or cfg.get("host"),
+                             port=port or cfg.get("port"),
                              protocol=protocol, raw_dump=raw_dump), device_id)
 
     @staticmethod
     def _make(kind: str, **kw):
-        from source import make_source, parse_argv
+        from source import make_source
 
-        protocol = kw.pop("protocol", None) or parse_argv([])["protocol"]
+        cfg = contract.load_run_config()
+        protocol = kw.pop("protocol", None) or cfg.get("protocol") or "fw100"
+        # 合同 F2/F3: 帧布局与 ADS1299 增益必须和 config/run.json 同源，
+        # API 路径不能只用 parse_argv([]) 的进程内默认值。
+        for key in ("eeg_gain", "eeg_vref", "eeg_preamp_gain"):
+            if kw.get(key) is None and cfg.get(key) is not None:
+                kw[key] = cfg[key]
         try:
             return make_source(kind, protocol=protocol,
                                proto="serial" if kind == "serial" else "udp", **kw)
@@ -244,8 +259,11 @@ class Ev1Session:
             raise Ev1Error(f"{what} 未发送：会话还没 start()")
         return self._cmd.send(frame, what)
 
-    def set_config(self, eeg_hz: int, led_code: int = 0, ch_mask: int = 0x0F):
-        """F5：采样率 / LED 电流码 / 通道使能位图。"""
+    def set_config(self, eeg_hz: int, led_code: int = 0, ch_mask: Optional[int] = None):
+        """F5：采样率 / LED 电流码 / 通道使能位图。
+
+        ch_mask 不传时从 `contract.N_EEG` 派生，不再默认 4 路。
+        """
         return self._send(commands.set_config(self.device_id, eeg_hz, led_code, ch_mask),
                           "SET_CONFIG")
 

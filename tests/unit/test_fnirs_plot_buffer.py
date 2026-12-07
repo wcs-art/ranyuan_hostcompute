@@ -32,27 +32,30 @@ class FnirsPlotBufferTest(unittest.TestCase):
 
     def test_full_window_and_wrap_order(self):
         m = self.monitor
-        self.assertEqual(m.buf_hbo.shape[1], 15000)
-        self.assertEqual(m.buf_hbr.shape[1], 15000)
-        self.assertEqual(m.fs_fnirs, 500.0)
+        n_buf = int(m.fs_eeg * 30)
+        n_win = int(m.fs_eeg * 10)
+        self.assertEqual(m.buf_hbo.shape[1], n_buf)
+        self.assertEqual(m.buf_hbr.shape[1], n_buf)
+        self.assertEqual(m.fs_fnirs, m.fs_eeg)
 
-        sample_ids = np.arange(5000, 20000)
-        m.buf_hbo[0, sample_ids % 15000] = sample_ids
-        x, segment = m._take(m.buf_hbo, 14000, 5000, 500.0, 20000)
-        self.assertEqual(len(x), 5000)
-        np.testing.assert_array_equal(segment[0], np.arange(14000, 19000))
-        self.assertAlmostEqual(x[-1] - x[0], 9.998)
+        wrap_start = n_buf - n_win // 5
+        sample_ids = np.arange(n_win, n_win + n_buf)
+        m.buf_hbo[0, sample_ids % n_buf] = sample_ids
+        x, segment = m._take(m.buf_hbo, wrap_start, n_win, m.fs_eeg, n_win + n_buf)
+        self.assertEqual(len(x), n_win)
+        np.testing.assert_array_equal(segment[0], np.arange(wrap_start, wrap_start + n_win))
+        self.assertAlmostEqual(x[-1] - x[0], (n_win - 1) / m.fs_eeg)
 
     def test_zero_placeholder_spans_ten_second_plot(self):
         m = self.monitor
-        m._recv = m._n_eeg = m._n_fn = 45000
+        m._recv = m._n_eeg = m._n_fn = int(m.fs_eeg * 45)
         m._ch_ok = [True] * m.n_total
         m._t_rx = time.time()
         m._tick(force=True)
         eeg_x = m.curves[0].getData()[0]
         fnirs_x = m.curves[4].getData()[0]
-        self.assertEqual(len(eeg_x), 5000)
-        self.assertEqual(len(fnirs_x), 5000)
+        self.assertEqual(len(eeg_x), int(m.fs_eeg * 10))
+        self.assertEqual(len(fnirs_x), int(m.fs_eeg * 10))
         np.testing.assert_array_equal(fnirs_x, eeg_x)
 
     def test_each_frame_writes_next_ring_column(self):
@@ -76,7 +79,10 @@ class FnirsPlotBufferTest(unittest.TestCase):
         m = self.monitor
         self.assertEqual([m.cmb_fnirs.itemText(i) for i in range(2)],
                          ["ΔHbO2", "ΔHbR"])
-        dark = [float(i) for i in range(20)]  # 含 0, 不是合法 PD 光强
+        # HANDOFF 2026-12-03 真实捕获：版本01 只有槽6两项非零。
+        # 有效槽位必须按真实字段判定，不能按版本写死前6路。
+        dark = [0.0] * 20
+        dark[12:14] = [120.0, 130.0]
         # 真实链路 contract 在没浓度时传 NaN, 不传 0(0 会被当真实读数)。
         nan10 = [float("nan")] * 10
         m.push_frame(seq=1, eeg_uv=[1.0] * 4, hbo=nan10,
@@ -85,8 +91,9 @@ class FnirsPlotBufferTest(unittest.TestCase):
         self.assertEqual(m.fnirs_unit, "µM")
         self.assertEqual([m.cmb_fnirs.itemText(i) for i in range(2)],
                          ["ΔHbO2", "ΔHbR"])  # 不随 proto_ver 劫持
-        self.assertTrue(all(m._ch_ok[4:10]))
-        self.assertFalse(any(m._ch_ok[10:]))
+        self.assertFalse(any(m._ch_ok[4:10]))       # 槽1~5 全零占位
+        self.assertTrue(m._ch_ok[10])              # 只有槽6有真实字段
+        self.assertFalse(any(m._ch_ok[11:]))
         # 基线未建完 -> 浓度留 NaN, 绝不把原始码当浓度画出来
         self.assertTrue(np.isnan(m.buf_hbo[0, 0]))
         self.assertTrue(np.isnan(m.buf_hbr[0, 0]))
@@ -107,6 +114,19 @@ class FnirsPlotBufferTest(unittest.TestCase):
         m._set_fnirs_metric(1)
         self.assertEqual(m.cmb_fnirs.currentIndex(), 1)
         self.assertEqual(m.cmb_fnirs.itemText(1), "ΔHbR")
+
+    def test_version01_accepts_real_fields_outside_first_six(self):
+        """[规格 HANDOFF 2026-12-03] 有效槽位按真实字段，不按版本写死前6路。"""
+        m = self.monitor
+        nan10 = [float("nan")] * 10
+        raw = [0.0] * 20
+        raw[14:16] = [210.0, 220.0]  # 槽8(index 7)两项非零
+        m.push_frame(seq=1, eeg_uv=[1.0] * 4, hbo=nan10,
+                     hbr=nan10, raw=raw, fnirs_version=1, fnirs_new=True)
+        self.assertFalse(any(m._ch_ok[4:10]))  # 槽1~5 仍全零
+        self.assertFalse(m._ch_ok[10])         # 槽6 本帧没有真实字段
+        self.assertTrue(m._ch_ok[11])          # 槽8 有真实字段，必须被采集
+        self.assertFalse(any(m._ch_ok[12:]))
 
 
 if __name__ == "__main__":

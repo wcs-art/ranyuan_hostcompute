@@ -10,10 +10,13 @@ import ipaddress
 import re
 from collections import deque
 
-#: 2026-12-03 新采集板 USART1 固定 3,000,000 baud（EEG 1000 SPS / 100B 帧）。
-#: 全代码唯一的串口波特率缺省值；实际值由 config/run.json 覆盖，界面/入口都
-#: 从这里或配置取值，不许再复制 921600 或 3000000 字面量。
-DEFAULT_BAUD = 3_000_000
+import contract
+
+#: 2026-12-03 新采集板 USART1 3,000,000 baud（EEG 1000 SPS / 100B 帧）。
+#: 缺省值从 config/run.json 取，exe 旁配置改了立即生效；找不到配置才退回 3M。
+_RUN_CFG = contract.load_run_config()
+DEFAULT_BAUD = int(_RUN_CFG.get("baud") or 3_000_000)
+DEFAULT_SERIAL_PORT = str(_RUN_CFG.get("com") or "COM3")
 
 
 #: UDP 单包上限。原值 8192 会在模组攒包时截断(100帧/秒×90B≈9KB), 导致整包 CRC 全错。
@@ -38,7 +41,12 @@ QUEUE_MAX = 1000
 #: 导致"命令发了但一直等待应答"。
 STATUS_QUERY_INTERVAL_S = 30.0
 POLL_COMMANDS = (b"BAT READ\r\n", b"EEG STATUS\r\n")
-BAT_REPLY_PREFIX = b"IP5356M CHARGE"
+#: 2026-12-07 E3 真机（COM4@3M，EEG 流式与 EEG UART OFF 两种状态各测）：
+#: 固件对 BAT READ 一律回 `IP5356M CACHED unavailable while EEG streaming`，
+#: 前缀是 IP5356M 而不是 IP5356M CHARGE。只认 CHARGE 会连原文都收不到，界面
+#: 恒显"等待 BAT READ 应答"，现场分不清是固件不给还是上位机没发命令。
+#: 放宽到 IP5356M；电量数值仍只认带 % 的字段，不会把别的回包当百分比。
+BAT_REPLY_PREFIX = b"IP5356M"
 #: EEG STATUS 命令的回包以 `EEG acquisition=` 开头（不是命令名 EEG STATUS）。
 EEG_REPLY_PREFIX = b"EEG acquisition="
 
@@ -721,14 +729,47 @@ class TcpClientReceiver(_ByteReceiver):
         return d
 
 
+#: 2026-12-07 用户确认：电量显示字段就是 `soc=<n>%`（soc = state of charge）。
+#: 所以识别电量回包**不能只靠 IP5356M 前缀** —— 固件换回包头（例如 `BAT soc=87%`）
+#: 时旧实现会把整条回包丢掉，界面恒显 `--%`。下面 _extract_status_fields 除前缀外
+#: 还按 soc=/pct= 字段识别，字段名才是唯一事实源。
+BAT_FIELD_RE = re.compile(rb"\b(?:soc|pct)\s*=\s*\d+(?:\.\d+)?\s*%", re.I)
+
+
+def _ascii_segments(line: bytes) -> list[bytes]:
+    """把混着二进制帧的一行切成纯可打印 ASCII 段。
+
+    回包常紧贴在上一帧二进制尾巴后，整行做 ASCII 校验会把回包一起判死。
+    """
+    segs, cur = [], bytearray()
+    for c in line:
+        if 0x20 <= c <= 0x7E:
+            cur.append(c)
+        elif cur:
+            segs.append(bytes(cur))
+            cur = bytearray()
+    if cur:
+        segs.append(bytes(cur))
+    return segs
+
+
 def _extract_status_fields(data: bytes, tail: bytes):
     """从混有二进制帧的字节流里摘 ASCII 状态回包。
 
     串口链路和 UDP 模式的“只读状态串口”共用这里，避免两处复制前缀/校验规则。
     返回 ``(新tail, bat_raw, pct, status_raw, dropped)``；后四项为 None 表示本块
     没有对应回包，调用方不要覆盖上一次状态。
+
+    电量识别两条路（任一命中即认）：`IP5356M` 前缀，或 ASCII 段里出现
+    `soc=<n>%` / `pct=<n>%` 字段。字段名是用户 2026-12-07 确认的唯一事实源，
+    前缀只是历史回包头，不该决定能不能显示电量。
     """
     buf = tail + data
+    # 固件只承诺 BAT READ 命令用 \r\n，回包结尾并没有文档约定。现场实测出现过
+    # 只带裸 \r 的回包：旧实现只按 \n 分行，整条回包会永远卡在 tail 里，界面
+    # 一直显示"等待 BAT READ 应答"、电量恒为 --%。\r\n 与裸 \r 都当行尾处理；
+    # 二进制帧里的 \r 也会被切开，但那些段含非 ASCII，下面会照常过滤掉。
+    buf = buf.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     lines = buf.split(b"\n")
     new_tail = lines[-1][-256:]
     bat_raw = None
@@ -752,6 +793,13 @@ def _extract_status_fields(data: bytes, tail: bytes):
             else:
                 dropped, _ = parse_status_reply(chunk)
                 status_raw = text
+        # 前缀没命中也要按 soc=/pct= 字段兜底：固件回包头变了也能显示电量。
+        if bat_raw is None:
+            for seg in _ascii_segments(line):
+                if BAT_FIELD_RE.search(seg):
+                    pct, _ = parse_battery_reply(seg)
+                    bat_raw = seg.decode("ascii", "replace").strip()
+                    break
     return new_tail, bat_raw, pct, status_raw, dropped
 
 
@@ -1294,7 +1342,7 @@ def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",
     raise LinkError(f"未知链路 --proto={proto}, 可选 udp / tcp / tcp-client / serial")
 
 
-def open_uart_fallback(port: str = "COM6", baud: int = DEFAULT_BAUD):
+def open_uart_fallback(port: str = DEFAULT_SERIAL_PORT, baud: int = DEFAULT_BAUD):
     """UART 有线透传降级(单句柄直开, 供 tx.py 下行发送用)。需 pyserial。"""
     import serial
     return serial.Serial(port, baud, timeout=0.1)

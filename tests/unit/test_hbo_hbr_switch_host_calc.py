@@ -66,8 +66,11 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.assertIsNotNone(m._base_rows, "基线应由上位机建立")
 
         # 两波长都下降 -> ΔOD>0, MBLL 应解出有限浓度(不是原始码 99000)
+        # 文档 §3.4（2026-12-05 接入主链）：ΔOD 要过因果三点中值+滑动平均，
+        # 单帧阶跃会被中值当尖峰削掉，所以必须连续喂样本让滤波器收敛再比对。
         drop = np.full(20, 90000.0)
-        self._push(10, drop.tolist())
+        for k in range(8):
+            self._push(10 + k, drop.tolist())
         hbo_last = m.buf_hbo[:, m._n_fn - 1]
         hbr_last = m.buf_hbr[:, m._n_fn - 1]
         self.assertTrue(np.all(np.isfinite(hbo_last)), "上位机应解出有限 ΔHbO2")
@@ -77,10 +80,14 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         # ΔHbO2 与 ΔHbR 不同值 -> 两份缓冲确实分别来自 MBLL 的两行
         self.assertFalse(np.array_equal(hbo_last, hbr_last))
         self.assertEqual(m.fnirs_unit, "µM")  # 文档 §3.6：MBLL mM ×1000 后显示
-        # 唯一出口 ×1000：曲线/CSV 的数值必须等于 MBLL mM 结果乘 1000。
-        from derive import od_delta_direct, mbll_batch
+        # 唯一出口 ×1000：曲线/CSV 的数值必须等于"滤波后 ΔOD → MBLL mM ×1000"。
+        # 这里用公开 API 独立复算同一条链，不复用 monitor 内部状态。
+        from derive import od_delta_direct, mbll_batch, CausalOdFilter
         od = od_delta_direct(derive.dark_correct(drop), m._base_rows)
-        expected = mbll_batch(od[0::2], od[1::2])
+        ref = CausalOdFilter()
+        for k in range(8):
+            r = ref.push(od, k * 0.01)
+        expected = mbll_batch(r.od[0::2], r.od[1::2])
         np.testing.assert_allclose(hbo_last, expected.hbo_mM * 1000.0, rtol=1e-9)
         np.testing.assert_allclose(hbr_last, expected.hbr_mM * 1000.0, rtol=1e-9)
 
@@ -140,7 +147,8 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         """现场测试开关：复用 dc9909c 旧路径，两列字段直接进 hbo/hbr 缓冲。
 
         默认仍必须是 S1 浓度图；勾选后才切成"原始码·波长1/波长2"，
-        单位 ADC码、全零字段也画平线（否则现场看不到字段有没有值）。
+        单位 ADC码。按 HANDOFF 2026-12-03，全零字段是占位，
+        不能画成平线冒充真实采集。
         """
         m = self.m
         self.assertFalse(m.wave_view)
@@ -156,12 +164,10 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.assertEqual(m.plots[4].getAxis("left").labelText, "原始码 波长1")
         self.assertIn("波长1", m._overlay.getAxis("right").labelText)
 
-        # 全零字段也必须有线：旧视图按"收到帧即有效"门控
+        # 全零字段是占位，不画平线、状态栏明确 0/10。
         self._push(1, [0.0] * 20)
-        self.assertTrue(all(m._ch_ok[m.n_eeg:]))
-        last = m._n_fn - 1
-        np.testing.assert_allclose(m.buf_hbo[:, last], 0.0)
-        np.testing.assert_allclose(m.buf_hbr[:, last], 0.0)
+        self.assertFalse(any(m._ch_ok[m.n_eeg:]))
+        self.assertIn("字段 0/10", m.fnirs_state())
 
         # 两列不同值：下拉切到"波长2"后 buf_fn 指向 hbr
         self._push(2, [100.0, 200.0] * 10)
@@ -183,6 +189,57 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.assertEqual(m.cmb_fnirs.itemText(1), "ΔHbR")
         self.assertEqual(m.fnirs_unit, "µM")
         self.assertEqual(m.plots[4].getAxis("left").labelText, "ΔHbO2·ΔHbR")
+
+    def test_wave_view_adc_codes_never_land_in_csv_concentration_columns(self):
+        """[规格 文档 §1/§3.6] 原始码视图的 hbo/hbr 是 ADC 码, CSV 浓度列必须留空。
+
+        波形缓冲仍保留 ADC 码供显示; 只拦写入 CSV 的那一路。
+        """
+        import csv as _csv
+        import io as _io
+        from ev1.protocol import contract
+
+        m = self.m
+        buf = _io.StringIO()
+        wr = _csv.writer(buf)
+        header = contract.csv_header(optional=True)
+        wr.writerow(header)
+
+        class _Writer:
+            def __init__(self, w, h):
+                self._w, self.header = w, h
+            def write_row(self, row):
+                wr.writerow(row)
+
+        m._writer = _Writer(wr, header)
+        m._optional_cols_recording = True
+        m.btn_wave_view.setChecked(True)   # 原始码视图
+        raw = [100.0, 200.0] * 10
+        self._push(1, raw)
+        self._push(2, raw)
+
+        rows = list(_csv.reader(_io.StringIO(buf.getvalue())))
+        data = rows[-1]
+        hbo_cols = [header.index(c) for c in contract.hb_column_names("hbo_")]
+        hbr_cols = [header.index(c) for c in contract.hb_column_names("hbr_")]
+        od_cols = [header.index(c) for c in contract.fnirs_column_names("_od")]
+        raw_cols = [header.index(c) for c in contract.fnirs_column_names("_raw")]
+        # 波形缓冲照常显示 ADC 码
+        np.testing.assert_allclose(m.buf_hbo[:, m._n_fn - 1], 100.0)
+        np.testing.assert_allclose(m.buf_hbr[:, m._n_fn - 1], 200.0)
+        # CSV: raw 写实测值, 浓度/OD 列全空
+        self.assertEqual([data[i] for i in raw_cols][:2], ["100.0", "200.0"])
+        self.assertTrue(all(data[i] == "" for i in hbo_cols))
+        self.assertTrue(all(data[i] == "" for i in hbr_cols))
+        self.assertTrue(all(data[i] == "" for i in od_cols))
+
+        # 切回浓度视图: 同一份原始码, 浓度列恢复正常写入(基线未建完则留空)
+        m.btn_wave_view.setChecked(False)
+        m._base_rows = np.full(20, 100000.0)
+        m._od_filter.reset()
+        self._push(3, raw)
+        data_back = list(_csv.reader(_io.StringIO(buf.getvalue())))[-1]
+        self.assertTrue(any(data_back[i] != "" for i in hbo_cols))
 
     def test_doc_dark_correction_log10_and_um_conversion(self):
         """[规格 文档 §3.1/§3.3/§3.6] 减暗电流、log10 OD、MBLL mM->µM。"""

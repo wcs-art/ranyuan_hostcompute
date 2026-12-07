@@ -7,6 +7,9 @@ import csv, datetime
 import contract  # 表头单一事实源: 不在本文件复制列定义(列数/列名改一处漏一处)
 import config_loader  # 源探坐标单一事实源; 未冻结时不允许写全零占位
 
+_RUN_CFG = contract.load_run_config()
+DEFAULT_FS_EEG = float(_RUN_CFG.get("eeg_rate_hz") or 1000.0)
+
 
 #: 默认表头直接取契约层(S2 要求列 + 可选 OD/HbO/HbR), 不再另写一份。
 CSV_HEADER = contract.csv_header(optional=True)
@@ -86,7 +89,7 @@ def pad_csv_to_wall(csv_path: Union[str, Path], target_t: float, fs: float,
     if not t:
         return 0, 0
     last_t = float(t[-1])
-    fs = float(fs) if fs and float(fs) > 0 else 500.0
+    fs = float(fs) if fs and float(fs) > 0 else DEFAULT_FS_EEG
     n = max(0, int(round((float(target_t) - last_t) * fs)))
     if n <= 0:
         return 0, len(t)
@@ -226,13 +229,13 @@ def _safe_peak(s) -> float:
 
 
 def _eeg_signals(cols: dict, fs_eeg: Optional[float]):
-    """CSV -> (4 路信号, 采样率, 信号头)。EDF/BDF 共用，避免两份格式参数走偏。"""
+    """CSV -> (contract.N_EEG 路信号, 采样率, 信号头)。EDF/BDF 共用。"""
     import math
 
     import numpy as np
     from pyedflib import highlevel
 
-    eeg_cols = [f"eeg{i+1}_uv" for i in range(4)]
+    eeg_cols = contract.eeg_column_names()
     missing = [c for c in eeg_cols if c not in cols]
     if missing:
         raise KeyError(f"CSV 缺少 EEG 列: {missing}")
@@ -242,7 +245,7 @@ def _eeg_signals(cols: dict, fs_eeg: Optional[float]):
 
     fs = _fs_from_time(cols, fs_eeg)
     if fs <= 0:
-        fs = float(fs_eeg or 500.0)
+        fs = float(fs_eeg or DEFAULT_FS_EEG)
     elif fs_eeg and abs(fs - fs_eeg) / fs > 0.05:
         print(f"[EDF/BDF] 采样率按时间戳跨度取 {fs} Hz, 调用方传的是 {fs_eeg} Hz; 以时间戳为准")
 
@@ -300,8 +303,8 @@ def _write_edf_family(csv_path, out_path, fs_eeg, file_type: int):
     cols, blanks = _read_csv_rows(csv_path)
     fs = _fs_from_time(cols, fs_eeg)
     if fs <= 0:
-        fs = float(fs_eeg or 500.0)
-    eeg_cols = [f"eeg{i+1}_uv" for i in range(4)]
+        fs = float(fs_eeg or DEFAULT_FS_EEG)
+    eeg_cols = contract.eeg_column_names()
     n_blank = sum(1 for c in eeg_cols
                   for b in blanks.get(c, []) if b)
     sigs, fs, chs = _eeg_signals(_cols_nan(cols, blanks), fs_eeg)
@@ -346,13 +349,28 @@ def export_bdf(csv_path: Union[str, Path], out_path: Union[str, Path], fs_eeg: O
 
     return _write_edf_family(csv_path, out_path, fs_eeg, pyedflib.FILETYPE_BDF)
 
-def _resolve_fnirs_columns(cols: dict) -> list[str]:
+_FNIRS_SUFFIXES = ("_intensity", "_raw", "")
+
+
+def _resolve_fnirs_columns(cols: dict, blanks: Optional[dict] = None) -> list[str]:
     """定位 20 列 fNIRS 数据。优先"光强"列, 退回"原始码值"列。
 
     兼容三套命名: 契约命名 fnirs1_760_intensity / fnirs1_760_raw, 以及历史命名 fnirs1_760。
+
+    blanks 传入时跳过**整组全空**的候选。真机未标定记录里 intensity 20 列全空、
+    raw 20 列有真值; 不跳过就会把一条全 NaN 的流写进 XDF, pyxdf 显示"全部通道
+    均为 NaN", 现场会误以为没有 fNIRS 数据。SNIRF 不传 blanks: 光强语义严格,
+    不能拿原始码冒充光功率密度。
     """
-    for suffix in ("_intensity", "_raw", ""):
-        cand = [f"fnirs{c}_{w}{suffix}" for c in range(1, 11) for w in (760, 850)]
+    for suffix in _FNIRS_SUFFIXES:
+        cand = contract.fnirs_column_names(suffix)
+        if not all(k in cols for k in cand):
+            continue
+        if blanks is not None and all(cols[k] and all(blanks.get(k, [])) for k in cand):
+            continue                       # 整组全空 -> 退回下一个候选
+        return cand
+    for suffix in _FNIRS_SUFFIXES:          # 全空也返回一组, 保持流名稳定
+        cand = contract.fnirs_column_names(suffix)
         if all(k in cols for k in cand):
             return cand
     raise KeyError(
@@ -396,7 +414,7 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
     # 直接 t-t[0] 会让 Homer3 读到一串几乎重复的采样点；这里统一走台阶检测。
     t = _time_from_cols(cols, _fs_from_time(cols, fs_eeg))
 
-    wl = np.array([760.0, 850.0])
+    wl = np.asarray(contract.FNIRS_WLS, dtype=float)
     now = datetime.datetime.now()
 
     # S4 坐标未冻结时禁止写全零矩阵冒充真实布局。要导出就必须显式给
@@ -518,18 +536,25 @@ def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
     cols, blanks = _read_csv_rows(csv_path)
     fs = _fs_from_time(cols, fs_eeg)
     if fs <= 0:
-        fs = float(fs_eeg or 500.0)
+        fs = float(fs_eeg or DEFAULT_FS_EEG)
     t = _time_from_cols(cols, fs)
     nan_cols = _cols_nan(cols, blanks)
-    eeg_cols = [f"eeg{i+1}_uv" for i in range(4)]
+    eeg_cols = contract.eeg_column_names()
     eeg = np.asarray([nan_cols[c] for c in eeg_cols if c in nan_cols], dtype=np.float64)
     if eeg.size == 0:
         raise ValueError("CSV 里没有 EEG 列，无法导出 XDF")
     streams = {"Aidsleep_EEG_1": (eeg, fs, "EEG", float(t[0]) if t.size else 0.0)}
-    intensity_cols = _resolve_fnirs_columns(cols)
+    intensity_cols = _resolve_fnirs_columns(cols, blanks)
     fn = np.asarray([nan_cols[c] for c in intensity_cols], dtype=np.float64)
     if fn.size:
-        streams["Aidsleep_fNIRS_1"] = (fn, fs, "fNIRS", float(t[0]))
+        # 通道标签写明来源: 未标定记录实际写的是 raw 码值, 不是光功率密度,
+        # 下游不能把这条流当 intensity 做定量反演。
+        src = "intensity" if intensity_cols[0].endswith("_intensity") else "raw"
+        wl = list(contract.FNIRS_WLS)
+        ch_labels = [f"{src}_{wl[i % len(wl)]}_ch{i // len(wl) + 1}"
+                     for i in range(len(intensity_cols))]
+        streams["Aidsleep_fNIRS_1"] = (fn, fs, "fNIRS", float(t[0]),
+                                       None, ch_labels)
     # S2 截图(2026-12-02)：ΔOD/ΔHbO/ΔHbR 也要进通用格式，单独一条 stream，
     # 通道标签写清来源，避免下游把原始光强和浓度混为一谈。
     usable = _usable_processed(cols, blanks, "XDF")

@@ -8,8 +8,12 @@ import numpy as np
 from scipy.integrate import trapezoid
 from scipy.signal import butter, find_peaks, sosfiltfilt, welch
 
+import contract
+
+_RUN_CFG = contract.load_run_config()
 FILTER_ORDER = 4
-DEFAULT_SAMPLE_RATE = 500.0
+DEFAULT_SAMPLE_RATE = float(_RUN_CFG.get("eeg_rate_hz") or 1000.0)
+DEFAULT_FNIRS_SAMPLE_RATE = float(_RUN_CFG.get("fnirs_rate_hz") or 100.0)
 BANDPASS_LOW_HZ = 0.5
 BANDPASS_HIGH_HZ = 40.0
 
@@ -157,13 +161,13 @@ def compute_band_powers(
 # ---------------------------------------------------------------- 状态指标（S9）
 
 
-def brain_relax_0_100(eeg_seg: np.ndarray, fs: float = 500.0) -> float:
+def brain_relax_0_100(eeg_seg: np.ndarray, fs: float = DEFAULT_SAMPLE_RATE) -> float:
     """脑放松指数：alpha 相对功率 × 100。"""
     a = compute_band_powers(eeg_seg, fs).result
     return float(a.relative.get("alpha", 0.0) * 100)
 
 
-def focus_0_100(eeg_seg: np.ndarray, fs: float = 500.0) -> float:
+def focus_0_100(eeg_seg: np.ndarray, fs: float = DEFAULT_SAMPLE_RATE) -> float:
     """专注指数：1 - θ/(θ+β)。"""
     a = compute_band_powers(eeg_seg, fs).result
     t, b = a.absolute.get("theta", 0), a.absolute.get("beta", 1e-9)
@@ -184,11 +188,12 @@ class StateMetrics:
     """滑动窗计算 4 个状态指标（0–100，≥1 Hz）。
 
     基线自校准：采满 60 s 后用前段均值/方差做 z-score，再 sigmoid 到 0–100。
-    迁移说明：原实现 fs_fnirs 默认 10.0，而合同要求 fNIRS ≥100 Hz，
-    这里默认改为 100.0；调用方 ui/monitor_14ch.py 未显式传参，随之生效。
+    默认采样率来自 config/run.json 的 eeg_rate_hz/fnirs_rate_hz；
+    调用方 ui/monitor_14ch.py 仍会把实测值传进来，不再使用 500 Hz 旧假设。
     """
 
-    def __init__(self, fs_eeg: float = 500.0, fs_fnirs: float = 100.0,
+    def __init__(self, fs_eeg: float = DEFAULT_SAMPLE_RATE,
+                 fs_fnirs: float = DEFAULT_FNIRS_SAMPLE_RATE,
                  win_sec: float = 10.0) -> None:
         self.fs_eeg = fs_eeg
         self.fs_fnirs = fs_fnirs

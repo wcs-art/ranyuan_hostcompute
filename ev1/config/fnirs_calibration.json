@@ -53,6 +53,14 @@
     "age_years": null,
     "note": "age_years 是受试者个体参数，null=未录入，禁止填默认年龄冒充真实受试者。公式只用于离线标定：算出的 DPF 须人工确认后才可写入 mbll.dpf_760/dpf_850 并留痕；active=false 时运行期一律只用 mbll 里的固定值，不求解 DPF。消光系数 ε 用哪套仍需甲方确认，本段不涉及。"
   },
+  "filter": {
+    "status": "doc_3_4_3_5_active_values_from_doc_defaults",
+    "source": "fnirs_760_850_HbO_HbR.docx §3.4 因果三点中值 + 因果滑动平均、§3.5 一阶后向差分运动提示；窗长与阈值取文档 §5 默认值",
+    "median3_enabled": true,
+    "smooth_window": 5,
+    "motion_threshold_od_per_s": 0.5,
+    "note": "本段是数值滤波参数（不是物理系数），2026-12-05 按用户决定接入主链：ΔOD 先过因果三点中值，再过因果滑动平均，然后才进 MBLL；导数只用于运动提示，不改浓度。smooth_window 必须为 1~101 的奇数（与甲方 C 的 FNIRS_ML_MAX_SMOOTH_WINDOW 及奇数窗要求一致）；motion_threshold_od_per_s=0 表示关闭运动提示。文档 §5 原文写明这些是默认调试值，正式使用前须由甲方确认。"
+  },
   "reference_20261201": {
     "_说明": "2026-12-01 甲方 fnirs_760_850_HbO_HbR.docx §5 + fnirs_mathlib_embedded.c 的参考实现参数。原文明确写的是「默认调试值」「正式使用前必须替换成经确认的数据」，因此只供 ev1/algorithm/fnirs_reference.py 显式调用做交叉复算，绝不写入 optical/mbll 参与界面和 CSV 默认计算。",
     "status": "reference_debug_values_not_confirmed",

@@ -4,6 +4,8 @@ import sys, csv
 import numpy as np
 from PyQt5 import QtWidgets, QtCore
 
+import contract
+
 class CsvReplayer(QtCore.QObject):
     tick = QtCore.pyqtSignal(dict)
     def __init__(self, path: str, speed: float = 1.0):
@@ -33,8 +35,9 @@ def open_replay_windows(path: str, parent=None):
                     return float("nan")
                 return float(v)
 
-            eeg = [num(f"eeg{i+1}_uv") for i in range(4)]
-            hbo = [num("hbO")] * 10; hbr = [num("hbR")] * 10
+            eeg = [num(f"eeg{i+1}_uv") for i in range(contract.N_EEG)]
+            hbo = [num("hbO")] * contract.N_FNIRS
+            hbr = [num("hbR")] * contract.N_FNIRS
             acc = [num(k) for k in ("accel_x", "accel_y", "accel_z")]
             gyro = [num(k) for k in ("gyro_x", "gyro_y", "gyro_z")]
             has_acc = all(np.isfinite(acc))

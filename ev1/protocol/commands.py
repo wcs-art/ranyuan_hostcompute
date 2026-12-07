@@ -6,6 +6,8 @@ import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+import contract
+
 CMD_HEAD = b"\xAA\x56"
 RSP_HEAD = b"\xAA\x57"
 
@@ -105,13 +107,25 @@ def reg_read(dev: int, chip: int, reg: int) -> bytes:
     return encode(dev, Cmd.REG_READ, bytes([int(chip) & 0xFF, int(reg) & 0xFF]))
 
 
-def set_config(dev: int, eeg_hz: int, led_code: int = 0, ch_mask: int = 0x0F) -> bytes:
-    """采样率 / LED 电流 / 通道使能（合同 F5：可通过上位机或配置文件设置）。"""
+def set_config(dev: int, eeg_hz: int, led_code: int = 0,
+               ch_mask: Optional[int] = None) -> bytes:
+    """采样率 / LED 电流 / 通道使能（合同 F5：可通过上位机或配置文件设置）。
+
+    ch_mask 不传时由 `contract.N_EEG` 派生；不再写死 0x0F（4 路）。
+    SET_CONFIG 的掩码字段只有 1 byte，64 路配置无法表示时显式报错，
+    不静默按前 8 路下发。
+    """
     if not 0 < int(eeg_hz) <= 65535:
         raise ValueError(f"EEG 采样率越界: {eeg_hz!r}")
+    if ch_mask is None:
+        ch_mask = (1 << int(contract.N_EEG)) - 1
+    if not 0 <= int(ch_mask) <= 0xFF:
+        raise ValueError(
+            f"SET_CONFIG 通道掩码只有 1 byte，{contract.N_EEG} 路无法表示；"
+            f"请确认下位机命令格式或显式传 ch_mask")
     return encode(dev, Cmd.SET_CONFIG,
                   struct.pack("<H", int(eeg_hz)) + bytes([int(led_code) & 0xFF,
-                                                          int(ch_mask) & 0xFF]))
+                                                          int(ch_mask)]))
 
 
 def start_stop(dev: int, on: bool = True) -> bytes:

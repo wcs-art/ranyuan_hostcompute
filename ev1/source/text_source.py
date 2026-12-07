@@ -5,10 +5,12 @@ from typing import Optional, Union
 import time
 from pathlib import Path
 
+import contract
+
 # 通道口径与界面/协议保持同一组常量（不在本文件另写一份数字）
-N_EEG = 4
-N_FNIRS = 10
-N_WL = 2
+N_EEG = contract.N_EEG
+N_FNIRS = contract.N_FNIRS
+N_WL = len(contract.FNIRS_WLS)
 N_FNIRS_RAW = N_FNIRS * N_WL          # 20 路光强码值
 
 #: 单行列数上限。超过即判坏行，防止垃圾字节把日志和内存打满。
@@ -172,13 +174,14 @@ class TextSource:
 
     kind = "text"
 
-    def __init__(self, com: str = "COM3", baud: int = 921600,
+    def __init__(self, com: Optional[str] = None, baud: Optional[int] = None,
                  raw_dump: Optional[Union[str, Path]] = None, retry_s: float = 2.0):
         from receivers import SerialReceiver   # 延迟导入: 无 pyserial 时不影响其它链路
         from source import RawDumper
 
-        self.com = com
-        self.baud = int(baud)
+        cfg = contract.load_run_config()
+        self.com = com or cfg.get("com") or "COM3"
+        self.baud = int(baud or cfg.get("baud") or 3_000_000)
         self._rx = SerialReceiver(com=com, baud=self.baud, retry_s=retry_s)
         self._dec = TextDecoder()
         self._dump = RawDumper(raw_dump) if raw_dump else None

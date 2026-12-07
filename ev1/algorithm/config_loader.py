@@ -16,7 +16,11 @@ CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 CALIBRATION_FILE = CONFIG_DIR / "fnirs_calibration.json"
 PROBE_FILE = CONFIG_DIR / "probe_coordinates.json"
 
-REQUIRED_SECTIONS = ("optical", "mbll")
+REQUIRED_SECTIONS = ("optical", "mbll", "filter")
+#: 文档 §3.4/§3.5 的滤波参数；事实源是 fnirs_calibration.json 的 filter 段。
+FILTER_KEYS = ("median3_enabled", "smooth_window", "motion_threshold_od_per_s")
+#: 甲方 C 的 FNIRS_ML_MAX_SMOOTH_WINDOW；derive / fnirs_reference 都引用这里，不各写一份。
+MAX_SMOOTH_WINDOW = 101
 #: MBLL 需要甲方确认的物理系数；单一事实源在本文件，不在 derive/UI 复制。
 MBLL_KEYS = ("e_hbo_760", "e_hbr_760", "e_hbo_850", "e_hbr_850",
              "dpf_760", "dpf_850", "src_det_cm")
@@ -120,6 +124,44 @@ def load_dpf_model() -> dict:
     return _validate_dpf_model(load_fnirs_calibration())
 
 
+def _validate_filter(cfg: dict) -> dict:
+    """校验 filter 段（文档 §3.4/§3.5）；缺段/非法值显式报错，不回退默认窗长。"""
+    f = cfg.get("filter")
+    if not isinstance(f, dict):
+        raise ValueError(f"光学配置缺 filter 段: {CALIBRATION_FILE}")
+    missing = [k for k in FILTER_KEYS if k not in f]
+    if missing:
+        raise ValueError(f"filter 缺字段 {missing}")
+    if not isinstance(f["median3_enabled"], bool):
+        raise ValueError(
+            f"filter.median3_enabled 必须是布尔值，收到 {f['median3_enabled']!r}")
+    w = f["smooth_window"]
+    if isinstance(w, bool) or not isinstance(w, int):
+        raise ValueError(f"filter.smooth_window 必须是整数，收到 {w!r}")
+    if w < 1 or w > MAX_SMOOTH_WINDOW:
+        raise ValueError(
+            f"filter.smooth_window 必须在 1~{MAX_SMOOTH_WINDOW}，收到 {w!r}")
+    if w % 2 == 0:
+        raise ValueError(f"filter.smooth_window 必须是奇数（对齐甲方 C），收到 {w!r}")
+    thr = _finite(f["motion_threshold_od_per_s"], "filter.motion_threshold_od_per_s")
+    if thr < 0:
+        raise ValueError(
+            f"filter.motion_threshold_od_per_s 不能为负，收到 {thr!r}")
+    return {
+        "median3_enabled": bool(f["median3_enabled"]),
+        "smooth_window": int(w),
+        "motion_threshold_od_per_s": thr,
+        "status": f.get("status", ""),
+        "source": f.get("source", ""),
+        "note": f.get("note", ""),
+    }
+
+
+def load_filter_config(cfg: Optional[dict] = None) -> dict:
+    """读取滤波参数（唯一事实源）；cfg 省略时读配置文件。"""
+    return _validate_filter(load_fnirs_calibration() if cfg is None else cfg)
+
+
 def save_fnirs_calibration(cfg: dict) -> Path:
     """校验后原子写入唯一配置入口；失败抛异常，调用方必须显示。"""
     if not isinstance(cfg, dict):
@@ -129,6 +171,7 @@ def save_fnirs_calibration(cfg: dict) -> Path:
             raise ValueError(f"光学配置缺字段 {key}")
     if "dpf_model" in cfg:
         _validate_dpf_model(cfg)   # 保存时也不许把公式系数写坏
+    _validate_filter(cfg)          # 滤波段同样不许写坏/写没
     opt = cfg["optical"]
     mb = cfg["mbll"]
     lux = opt.get("lux_per_lsb")

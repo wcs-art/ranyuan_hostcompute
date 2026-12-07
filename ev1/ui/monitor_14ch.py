@@ -16,6 +16,10 @@ from derive import default_params as _derive_default_params  # 光学系数唯�
 #: 而 CSV/帧解析已经跟着变了，现场表现是"界面 4 路、文件 64 列"。
 N_EEG = contract.N_EEG
 N_FNIRS = contract.N_FNIRS
+_RUN_CFG = contract.load_run_config()
+DEFAULT_EEG_RATE = float(_RUN_CFG.get("eeg_rate_hz") or 1000.0)
+DEFAULT_FNIRS_RATE = float(_RUN_CFG.get("fnirs_rate_hz") or 100.0)
+BASELINE_SEC = 2.0
 #: 默认一屏 4 路、2×2 铺满；其余通道分页，滚轮/左右滑动/按钮翻页。
 PAGE_SIZE = 4
 PAGE_COLS = 2
@@ -45,6 +49,9 @@ AUTO_HYST = 1.15
 #: 丢包率观察窗口(帧)。累计丢包看历史均值，启动期几个 seq 缺口会长期抬高它；
 #: 判断“此刻传输是否正常”必须看窗口值。按帧不按秒，避免帧率变化时窗口长度漂移。
 LOSS_WINDOW_FRAMES = 500
+#: 单帧最多补多少个丢帧缺口进 EEG 缓冲。补 NaN 只为让横轴按设备时间连续；
+#: 上限防止一次 seq 大跳变把 30 s 缓冲整块搬空。超出部分只计数，不补。
+_GAP_FILL_MAX = 200
 #: 记录按钮三态。文字/样式只由 _set_record_state() 改，禁止散落在别处 setText：
 #: 现场曾因为 toggle 里各写一次文字，出现按钮和 lbl_store 状态对不上。
 REC_IDLE = "idle"           # ● 开始记录
@@ -267,6 +274,51 @@ class _IntegerTimeAxis(pg.AxisItem):
         return axisSpec, tickSpecs, textSpecs
 
 
+def export_record_files(csv_path, out_dir, only, fs_eeg):
+    """从已记录 CSV 导出通用格式；纯文件操作，不碰 QWidget，可在后台线程调用。
+
+    返回 (汇总文本, 是否全部选中格式都成功)。单个格式失败不向下抛异常，
+    而是写进汇总文本并让 ok=False：现场必须看到"哪个格式没导出来"。
+    """
+    from pathlib import Path
+    from exporters import (export_edf, export_bdf, export_snirf,
+                           export_xdf_from_csv, processed_columns_summary)
+
+    csv_path = Path(csv_path)
+    if out_dir:
+        # 目录创建也放在后台线程：现场若选到网络盘，mkdir 本身就可能卡 UI。
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+    base = str((Path(out_dir) / csv_path.stem) if out_dir else csv_path.with_suffix(""))
+    want = set(only) if only else {"EDF", "SNIRF", "XDF"}
+
+    # S2 截图(2026-12-02)：通用格式也要带 ΔOD/ΔHbO/ΔHbR。
+    # 界面上明确显示实际带了几路，没带就写 0，不让用户误以为已经导全。
+    cnt = processed_columns_summary(csv_path)
+    note = (f"+{sum(cnt.values())}结果列(dOD{cnt['dOD']}/HbO{cnt['HbO']}/HbR{cnt['HbR']})"
+            if sum(cnt.values()) else "+0结果列(CSV无有效OD/Hb列)")
+    parts = [f"{csv_path.name}(CSV已有)"]
+    ok = True
+    # 顺序与导出对话框一致：EDF/BDF/SNIRF/XDF。
+    jobs = (
+        ("EDF", ".edf", export_edf),
+        ("BDF", ".bdf", export_bdf),
+        ("SNIRF", ".snirf", export_snirf),
+        # 必须从已记录的 CSV 导出：旧代码拿界面缓冲的最后 2000 点，
+        # 导出的 XDF 与这份 CSV 不是同一段数据，甲方对不上。
+        ("XDF", ".xdf", export_xdf_from_csv),
+    )
+    for fmt, ext, fn in jobs:
+        if fmt not in want:
+            continue
+        try:
+            fn(csv_path, base + ext, fs_eeg=fs_eeg)
+            parts.append(f"{fmt}[OK{note}]")
+        except Exception as e:
+            ok = False
+            parts.append(f"{fmt}跳过({e})")
+    return " ".join(parts), ok
+
+
 class Monitor14(QtWidgets.QMainWindow):
     #: 记录三态同步给外层主窗口（主窗口也有一个记录按钮，不能各说各话）
     recordStateChanged = QtCore.pyqtSignal(str)
@@ -289,10 +341,18 @@ class Monitor14(QtWidgets.QMainWindow):
         self.wave_view = False
         # 当前固件每个 EEG 帧都带一组 fNIRS 占位字段，绘图缓存也每帧写一次。
         # fs_fnirs 在此表示绘图点率，而不是未来光学板的物理采样率。
-        self.win_s = 10.0; self.fs_eeg = 500.0; self.fs_fnirs = 500.0
+        self.win_s = 10.0
+        self.fs_eeg = DEFAULT_EEG_RATE
+        # fs_fnirs 是"每 EEG 帧持有最近一次光学值的绘图点率"，不是物理光采样率。
+        self.fs_fnirs = DEFAULT_EEG_RATE
         # 采样率初值，接上设备后由实测帧率覆盖
         self.fs_measured = 0.0
         self._fs_snapped = False
+        # 物理 fNIRS 更新率：只按 flags bit0 的新光学帧计，初值取配置，接上设备后实测。
+        self.fnirs_rate = DEFAULT_FNIRS_RATE
+        self._fnirs_new_count = 0
+        self._fnirs_new_t0 = None
+        self._metrics_last_t = 0.0
         # 光强换算系数与标定状态都只从 derive.FnirsOpticalParams 取一次。
         # lux_per_lsb 未标定时是显示占位，不能据此把 raw 当 lux 写进 CSV。
         _optical = _derive_default_params()
@@ -300,12 +360,18 @@ class Monitor14(QtWidgets.QMainWindow):
         self.optical_calibrated = bool(_optical.optical_calibrated)
         self._last_od = None     # 最近一帧的 20 路 ΔOD, 有则写入 CSV 的 OD 列
         self._last_mask = None   # 最近一帧的 10 路质控有效位, 异常通道 CSV 写空
-        # 前 n_baseline 帧建基线 I0，之后逐帧做 MBLL
-        self.n_baseline = 200          # 200 帧 @100Hz = 2 s 基线窗
+        # 前 n_baseline 个"新光学帧"建基线 I0，之后逐帧做 MBLL。
+        # 帧数按 config 的 fNIRS 速率 × 2s 推导，不再写死 200@100Hz。
+        self.n_baseline = max(1, int(round(DEFAULT_FNIRS_RATE * BASELINE_SEC)))
         self._base_buf = []            # 基线期收集的原始行
         self._base_rows = None         # 建好的 I0, 形状 (20,)
         self.n_mbll_singular = 0       # 矩阵奇异被置 NaN 的次数(现场坏道计数)
         self.n_mbll_masked = 0         # 质控判异常、按文档 §1.5 不参与反解的次数
+        # 文档 §3.4/§3.5：因果三点中值 + 因果滑动平均 + 后向差分运动提示。
+        # 参数唯一事实源是 config 的 filter 段；占位帧(bit0=0)不推进滤波器状态。
+        self._od_filter = derive.CausalOdFilter()
+        self.n_motion = 0              # 运动疑似帧数(可见计数, 不改浓度)
+        self._last_motion = None       # 最近一帧 10 槽运动位
         self.n_rawpair_invalid = 0     # 用户指定直算时, 双波长非正/NaN 被拒的帧数(可见失败)
         self.n_all_zero_raw = 0        # 直算口径下整帧双波长字段全 0 的帧数(现场无信号可见化)
         self.extra_cols = False  # 是否写 S8 姿态/S9 指标扩展列(默认不写)
@@ -317,8 +383,16 @@ class Monitor14(QtWidgets.QMainWindow):
         self.eeg_unit = "μV"
         self.fnirs_unit = "µM"
         self.fnirs_version = 0  # fw100: 1=暗场通道，2=光学 S-D 槽
-        self._fw_fnirs_latest = np.full((10, 2), np.nan)
+        self._fw_fnirs_latest = np.full((N_FNIRS, len(contract.FNIRS_WLS)), np.nan)
         self._light_valid = None  # 本帧双波长是否全为正(合法 PD 光强), push_frame 每帧刷新
+        # 本帧哪些槽真带双波长字段 / 哪些是固件"没有新光学采样"的全零占位。
+        # 二者必须与 _ch_ok 分开：_ch_ok 是"这条链路收到过该通道"（粘住），
+        # 本帧掩码只描述这一帧，CSV 按它写空串而不是写占位 0。
+        self._slot_real_now = None
+        self._slot_placeholder = None
+        # 占位帧没有新采样，显示侧保持上一份真实解算结果（零阶保持）。
+        self._hold_hbo = [float("nan")] * N_FNIRS
+        self._hold_hbr = [float("nan")] * N_FNIRS
         # 自动改范围(时间轴滚动+量程)的开关。用户一旦手动缩放就关掉,
         # 否则每 40ms 被 setXRange/setYRange 抢回去, "支持缩放"等于没有。
         self._follow = True
@@ -371,13 +445,26 @@ class Monitor14(QtWidgets.QMainWindow):
         # 默认自动量程：真机增益未知时固定量程会把波形画到框外
         self.eeg_scale_auto = True
         self.cmb_scale = QtWidgets.QComboBox()
-        self.cmb_scale.addItems(["幅度: 自动(按实测峰值)", "幅度: EEG±100μV",
+        self.cmb_scale.addItems(["幅度: EEG 自动(按实测峰值)", "幅度: EEG±100μV",
                                  "幅度: EEG±200μV", "幅度: EEG±500μV"])
         self.cmb_scale.setCurrentIndex(0)
         self.cmb_scale.currentIndexChanged.connect(self._set_eeg_scale)
-        # fNIRS 纵轴量程固定 ±fnirs_scale（默认 ±500µM），不对外给下拉框：
-        # 现场误把它当成"信号幅度设置"，切到 ±2000µM 后曲线被压平就以为数据不对。
-        # 需要改量程时改这一个常量即可，EEG 的幅度下拉框（cmb_scale）保留。
+        # fNIRS 幅度档位（2026-12-05 用户明确要求加，与 EEG 的 cmb_scale 并列）。
+        # 0=自动：沿用原逻辑（固件帧按鲁棒分位贴合，文本帧固定 ±500）；
+        # 1~5=固定 ±50/±100/±500/±1000/±2000。只改显示量程，
+        # 不改原始码/ΔOD/浓度数值，也不改采集与 CSV。档位不写 µM：
+        # dod_direct 口径下纵轴数值不是真实 µM，写单位会冒充定量结果。
+        self.fnirs_scale_auto = True
+        self.cmb_fnirs_scale = QtWidgets.QComboBox()
+        self.cmb_fnirs_scale.addItems([
+            "幅度: fNIRS 自动", "幅度: fNIRS±50", "幅度: fNIRS±100",
+            "幅度: fNIRS±500", "幅度: fNIRS±1000", "幅度: fNIRS±2000"])
+        self.cmb_fnirs_scale.setCurrentIndex(0)   # 默认自动：保持加按钮前的显示行为不变
+        self.cmb_fnirs_scale.setToolTip(
+            "只调整 fNIRS 波形显示的纵轴量程，不改采集数据或 CSV。\n"
+            "「自动」按实测峰值贴合；固定档是绝对 ±量程，信号漂移时不跟随。\n"
+            "dod_direct 口径下纵轴数值不是经标定的 µM 浓度，档位故不写单位。")
+        self.cmb_fnirs_scale.currentIndexChanged.connect(self._set_fnirs_scale)
         # 缩放后必须能停在当前视野: 否则 40ms 一次的重绘会把手动缩放抢回去
         self.btn_follow = QtWidgets.QPushButton("跟随最新")
         self.btn_follow.setCheckable(True); self.btn_follow.setChecked(True)
@@ -408,7 +495,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self.btn_verify = QtWidgets.QPushButton("离线自检")
         self.btn_verify.clicked.connect(self._open_verify)
         for w in (self.btn_pause, self.cmb_fnirs, self.btn_wave_view,
-                  self.cmb_win, self.cmb_scale,
+                  self.cmb_win, self.cmb_scale, self.cmb_fnirs_scale,
                   self.btn_follow, self.btn_clock, self.btn_solo,
                   self.btn_verify, self.lbl):
             bar.addWidget(w)
@@ -728,11 +815,11 @@ class Monitor14(QtWidgets.QMainWindow):
         # 旧版只有 buf_fn 一份，写入时选当时指标，切完历史段还是旧的那条。
         # push_frame 每帧都写浓度曲线，容量必须与 EEG 一样覆盖完整 30 秒。
         # 否则 3000 点按 500 帧/秒写入只剩 6 秒，10 秒窗左侧会空白。
-        # 两条浓度缓存按样本序号环形写入，避免 500 SPS 时每帧搬移整段历史。
-        self.buf_hbo = np.zeros((10, int(self.fs_eeg*30)))
-        self.buf_hbr = np.zeros((10, int(self.fs_eeg*30)))
+        # 两条浓度缓存按样本序号环形写入，避免高采样率时每帧搬移整段历史。
+        self.buf_hbo = np.zeros((N_FNIRS, int(self.fs_eeg*30)))
+        self.buf_hbr = np.zeros((N_FNIRS, int(self.fs_eeg*30)))
         # 原始光强只用于最近 50 帧质控。旧版用 20×3000 数组每帧 np.roll，
-        # 500 SPS 下等于每秒白搬 3000 万个浮点数，UI 线程被占住会拖慢 UDP 队列排空；
+        # 1000 SPS 下等于每秒白搬更多浮点数，UI 线程被占住会拖慢队列排空；
         # 这里改成只留 50 帧的 deque，语义不变但每帧只做 O(1) 追加。
         self.raw_tail = deque(maxlen=50)
         # 全程历史归档：环形缓冲写满的旧块压进来，回看任意时间段时取用。
@@ -752,6 +839,9 @@ class Monitor14(QtWidgets.QMainWindow):
         # (seq, 该帧新增的丢帧数)。只为窗口丢包率服务，最多留 LOSS_WINDOW_FRAMES 项。
         self._loss_window = deque(maxlen=LOSS_WINDOW_FRAMES)
         self._loss_window_lost = 0
+        self._gap_filled = 0           # 已补进缓冲的丢帧缺口点数（时间轴连续性）
+        self._gap_truncated = 0       # 超过 _GAP_FILL_MAX 未补的缺口点数（失败必须可见）
+        self._GAP_FILL_MAX = _GAP_FILL_MAX
         self._writer = None; self._csv_path = None; self._n_saved = 0
         self._t0 = time.time()
         self._rec_state = REC_IDLE
@@ -810,8 +900,13 @@ class Monitor14(QtWidgets.QMainWindow):
         self.buf_hbr[:] = np.nan
         self._hist_hbo.clear(); self._hist_hbr.clear()
         self._base_buf = []; self._base_rows = None
+        self._od_filter.reset(); self.n_motion = 0; self._last_motion = None
         self._fw_fnirs_latest[:] = np.nan
-        self._ch_ok[self.n_eeg:] = [False] * 10
+        self._slot_real_now = None
+        self._slot_placeholder = None
+        self._hold_hbo = [float("nan")] * N_FNIRS
+        self._hold_hbr = [float("nan")] * N_FNIRS
+        self._ch_ok[self.n_eeg:] = [False] * N_FNIRS
         self._apply_axis_labels()
         self._refresh_fnirs_legend()
         self._tick(repaint_only=True)
@@ -1135,6 +1230,21 @@ class Monitor14(QtWidgets.QMainWindow):
         self.eeg_scale_auto = (i == 0)
         if not self.eeg_scale_auto:
             self.eeg_scale = (100.0, 200.0, 500.0)[max(0, min(i - 1, 2))]
+
+    def _set_fnirs_scale(self, i: int):
+        """fNIRS 幅度标尺: 0=自动, 1~5=固定 ±50/±100/±500/±1000/±2000。
+
+        只改显示量程：原始码、ΔOD、MBLL 浓度与 CSV 一律不动。
+        切档后强制重绘一次，否则要等下一个 40ms tick 才生效，现场以为按钮没用。
+        """
+        choices = (50.0, 100.0, 500.0, 1000.0, 2000.0)
+        self.fnirs_scale_auto = (i == 0)
+        if not self.fnirs_scale_auto:
+            self.fnirs_scale = choices[max(0, min(i - 1, len(choices) - 1))]
+            self._tick(force=True)
+        elif self.fnirs_version:
+            # 从固定档回自动：立刻回到按实测峰值贴合，不等下一帧数据。
+            self._tick(force=True)
     # ---- 时间轴 / 跟随 ----
     def _set_win(self, i: int):
         """时间窗切换后立刻重设横轴，不然要等下一次重绘才对齐。"""
@@ -1707,13 +1817,16 @@ class Monitor14(QtWidgets.QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.warning(self, "光学系数保存失败", str(e))
 
+    def _set_export_status(self, text):
+        """导出状态单一入口：内层标签和外层主窗口状态栏都跟这条信号走。"""
+        self.lbl_store.setText(text)
+        self.recordStatusChanged.emit(text)
+
     def _export_all(self, only=None, out_dir=None, _checked=False):
         from pathlib import Path
-        from exporters import (export_edf, export_bdf, export_snirf,
-                               export_xdf_from_csv, processed_columns_summary)
         if self._csv_path is None:
-            self.lbl_store.setText("请先记录CSV再导出")
-            return
+            self._set_export_status("请先记录CSV再导出")
+            return "请先记录CSV再导出"
         # S2: 无预设时弹窗让用户勾选格式+选择保存目录
         if only is None and out_dir is None:
             dlg = QtWidgets.QDialog(self)
@@ -1742,43 +1855,16 @@ class Monitor14(QtWidgets.QMainWindow):
             bb.rejected.connect(dlg.reject)
             fl.addWidget(bb)
             if dlg.exec_() != QtWidgets.QDialog.Accepted:
-                return
+                return ""
             only = [k for k, c in cks.items() if c.isChecked()]
             if not only:
-                self.lbl_store.setText("未勾选任何格式，已取消")
-                return
+                self._set_export_status("未勾选任何格式，已取消")
+                return "未勾选任何格式，已取消"
             out_dir = le_dir.text() or "."
-        base = str((Path(out_dir) / self._csv_path.stem) if out_dir else self._csv_path.with_suffix(""))
-        want = set(only) if only else {"EDF", "SNIRF", "XDF"}
-        # S2 截图(2026-12-02)：通用格式也要带 ΔOD/ΔHbO/ΔHbR。
-        # 界面上明确显示实际带了几路，没带就写 0，不让用户误以为已经导全。
-        cnt = processed_columns_summary(self._csv_path)
-        note = (f"+{sum(cnt.values())}结果列(dOD{cnt['dOD']}/HbO{cnt['HbO']}/HbR{cnt['HbR']})"
-                if sum(cnt.values()) else "+0结果列(CSV无有效OD/Hb列)")
-        parts = [f"{self._csv_path.name}(CSV已有)"]
-        if "EDF" in want:
-            try:
-                export_edf(self._csv_path, base + ".edf", fs_eeg=self.fs_eeg)
-                parts.append(f"EDF[OK{note}]")
-            except Exception as e: parts.append(f"EDF跳过({e})")
-        if "BDF" in want:
-            try:
-                export_bdf(self._csv_path, base + ".bdf", fs_eeg=self.fs_eeg)
-                parts.append(f"BDF[OK{note}]")
-            except Exception as e: parts.append(f"BDF跳过({e})")
-        if "SNIRF" in want:
-            try:
-                export_snirf(self._csv_path, base + ".snirf", fs_eeg=self.fs_eeg)
-                parts.append(f"SNIRF[OK{note}]")
-            except Exception as e: parts.append(f"SNIRF跳过({e})")
-        if "XDF" in want:
-            try:
-                # 必须从已记录的 CSV 导出：旧代码拿界面缓冲的最后 2000 点，
-                # 导出的 XDF 与这份 CSV 不是同一段数据，甲方对不上。
-                export_xdf_from_csv(self._csv_path, base + ".xdf", fs_eeg=self.fs_eeg)
-                parts.append(f"XDF[OK{note}]")
-            except Exception as e: parts.append(f"XDF跳过({e})")
-        self.lbl_store.setText(" ".join(parts))
+        status, _ok = export_record_files(
+            self._csv_path, out_dir, only, self.fs_eeg)
+        self._set_export_status(status)
+        return status
     def _rec_row(self, seq, eeg_uv, hbo, hbr, acc_xyz=None, gyro_xyz=None,
                  raw=None, battery=-1.0, ts_abs_ms=0, event_type=0, event_ts=0,
                  device_id=None, t_sample=None):
@@ -1795,18 +1881,28 @@ class Monitor14(QtWidgets.QMainWindow):
         # 帧里没给的槽位写 NaN(CSV 空串)，不能补 0 —— 0 是合法码值，
         # 补进去就成了"这一路测到 0"，看着像真数据。
         raw20 += [float("nan")] * (n_inten-len(raw20))
-        if self.fnirs_version == 1:
-            raw20[12:] = [float("nan")] * 8  # 01 的后四槽不是物理采样
-            for channel in range(6):
-                if not self._ch_ok[self.n_eeg + channel]:
-                    raw20[2*channel:2*channel+2] = [float("nan")] * 2
+        # 只写本帧真实有双波长字段的槽位；无效槽写 NaN，不能补 0。
+        # 这里必须用**本帧**掩码而不是粘住的 _ch_ok：占位帧(bit0=0)整帧字段是 0，
+        # 若按 _ch_ok 写就会把固件的 0 占位当成"这一路测到 0"写进 CSV。
+        real_now = getattr(self, "_slot_real_now", None)
+        for channel in range(contract.N_FNIRS):
+            if real_now is not None:
+                ok = bool(real_now[channel])
+            else:
+                ok = bool(self._ch_ok[self.n_eeg + channel])
+            if not ok:
+                raw20[2*channel:2*channel+2] = [float("nan")] * 2
 
         def _by_ch(vals):
             """定长 10 路; 质控判异常的通道写 None -> CSV 空串(不写 0 冒充结果)。"""
             if vals is None:
                 return [None] * contract.N_FNIRS
             v = [float(x) for x in (vals or [])][:contract.N_FNIRS]
-            v += [0.0]*(contract.N_FNIRS-len(v))
+            v += [float("nan")]*(contract.N_FNIRS-len(v))
+            # 占位帧这一路没有新采样：显示侧做了零阶保持，CSV 不能跟着写保持值，
+            # 否则文件里会出现"这一帧测到的浓度"，而实际这一帧根本没测。
+            if real_now is not None:
+                v = [x if bool(real_now[k]) else None for k, x in enumerate(v)]
             m = getattr(self, "_last_mask", None)
             if m is None or len(m) < contract.N_FNIRS:
                 return v
@@ -1851,8 +1947,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self._writer.write_row(row); self._n_saved += 1
         if self._n_saved % 100 == 0:
             self._refresh_record_status()
-    def _derive_fnirs(self, raw, light_valid=None):
-        """20 路码值 -> (ΔHbO[10] µM, ΔHbR[10] µM, ΔOD[20])；基线未建完返回 None。
+    def _derive_fnirs(self, raw, light_valid=None, new_sample: bool = True):
+        """契约路数码值 -> (ΔHbO/ΔHbR µM, ΔOD)；基线未建完返回 None。
 
         计算全部在上位机做：暗电流修正 -> 光强 -> log10 差分光密度 -> MBLL
         解 mM -> 唯一出口 ×1000 转 µM（文档 §3.1/§3.3/§3.6）。
@@ -1866,24 +1962,35 @@ class Monitor14(QtWidgets.QMainWindow):
         仍保留数值下限：NaN/Inf 的通道按 §1.5 排除，MBLL 输出 NaN
         （不画、CSV 留空），不补 0 冒充浓度。"未标定"/"--" 表示没有质控
         结论，不能当成异常通道排除；只有明确的"正常"以外的判定才做排除。
+
+        2026-12-05 按用户决定接入文档 §3.4/§3.5：ΔOD 先过因果三点中值和因果
+        滑动平均，再进 MBLL；返回的 OD 是**滤波后**的 ΔOD（与甲方 C 参考实现
+        输出口径一致）。导数只用于运动提示，不改浓度。占位帧(new_sample=False)
+        不推进滤波器，避免 1000Hz 的 EEG 帧把 ~100Hz 的光学样本重复喂进去。
         """
         self._last_mask = None
         if raw is None:
             return None
         try:
             r = np.asarray(raw, dtype=float).reshape(-1)
-            if r.size != 20:
+            if r.size != N_FNIRS * len(contract.FNIRS_WLS):
                 return None
             from derive import (dark_correct, raw_to_lux, od_delta,
                                 od_delta_direct, mbll_batch, default_params)
             # 文档 §3.1：暗电流修正必须在基线之前；基线不是拿未修正的 raw 建的。
             corrected = dark_correct(r)
             if self._base_rows is None:
+                # 基线只收 flags bit0 的新光学帧；非新帧携带的是同一份最近值，
+                # 收进去会把 1000 SPS 的 EEG 帧当成 fNIRS 样本，基线窗缩水 10 倍。
+                if not new_sample:
+                    return None
                 self._base_buf.append(corrected)
                 if len(self._base_buf) < self.n_baseline:
                     return None
                 self._base_rows = np.vstack(self._base_buf).mean(axis=0)
                 self._base_buf = []
+                # 基线刚建完：滤波器历史里没有可用的前值，一并作废。
+                self._od_filter.reset()
             mode = default_params().input_mode
             if mode == "dod_direct":
                 # 用户 2026-12-04 指定：ΔOD≈(I0-I)/|I0| 线性近似。
@@ -1892,6 +1999,15 @@ class Monitor14(QtWidgets.QMainWindow):
             else:
                 lux = raw_to_lux(r)                  # 暗修正码值 -> 光强
                 od = od_delta(lux, self._base_rows)  # §3.3 ΔOD = log10(I0/I)
+            # 文档 §3.4/§3.5：因果中值 + 因果滑动平均 + 后向差分运动提示。
+            # t_s 用本帧采样时刻(设备时钟优先，见 push_frame 的 t_sample)。
+            fres = self._od_filter.push(od, getattr(self, "_t_sampling", None),
+                                        advance=bool(new_sample))
+            od = fres.od
+            if fres.advanced:
+                mot = np.asarray(fres.motion, dtype=bool).reshape(-1, 2).any(axis=1)
+                self._last_motion = [bool(v) for v in mot]
+                self.n_motion += int(np.count_nonzero(mot))
             valid = None
             q = getattr(self, "fnirs_quality", None)
             if q is not None and len(q) == contract.N_FNIRS:
@@ -1915,13 +2031,15 @@ class Monitor14(QtWidgets.QMainWindow):
             return ((res.hbo_mM * 1000.0).tolist(),
                     (res.hbr_mM * 1000.0).tolist(), od.tolist())
         except Exception:
+            # 失败必须可见：静默返回 None 会让界面看起来正常、数据却是错的。
+            self.n_derive_error = getattr(self, "n_derive_error", 0) + 1
             return None
 
     def fnirs_state(self) -> str:
         """状态栏用的 fNIRS 计算状态, 用于区分"没数据""非光强"和"没算完"。"""
         if self.wave_view:
             valid = sum(self._ch_ok[self.n_eeg:])
-            total = 6 if self.fnirs_version == 1 else 10
+            total = contract.N_FNIRS
             ch = self.cmb_fnirs.currentText()
             return (f"原始码 {ch}: 字段 {valid}/{total} "
                     "（两路波长原值，ADC码，非 Hb 浓度）")
@@ -1931,13 +2049,19 @@ class Monitor14(QtWidgets.QMainWindow):
             lv = getattr(self, "_light_valid", None)
             mode = _derive_default_params().input_mode
             tag = "原始码当ΔOD直算" if mode == "dod_direct" else "双波长光强直算"
-            if lv is not None and not any(lv):
+            # 占位帧(bit0=0)整帧没有新采样，_light_valid 全 False 是正常的，
+            # 不能据此报"无有效值"——那会让状态栏按帧在两段文字间来回跳。
+            # 只有真带了字段却解不出，才算"无有效值"。
+            ph = getattr(self, "_slot_placeholder", None)
+            all_placeholder = bool(ph is not None and ph.all())
+            if (lv is not None and not any(lv) and not all_placeholder
+                    and self.n_rawpair_invalid > 0):
                 return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
-                        f"{6 if self.fnirs_version == 1 else 10}"
+                        f"{contract.N_FNIRS}"
                         f"（{tag}：无有效值，未解算×{self.n_rawpair_invalid}）")
             if self.n_all_zero_raw > 0:
                 return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
-                        f"{6 if self.fnirs_version == 1 else 10}"
+                        f"{contract.N_FNIRS}"
                         f"（{tag}：全零字段×{self.n_all_zero_raw}，无有效光强变化）")
             if self._base_rows is None:
                 return (f"0{self.fnirs_version} {kind} {tag} 基线 "
@@ -1953,6 +2077,10 @@ class Monitor14(QtWidgets.QMainWindow):
             bits.append(f"奇异{self.n_mbll_singular}")
         if self.n_mbll_masked > 0:
             bits.append(f"质控排除{self.n_mbll_masked}")
+        if getattr(self, "n_motion", 0) > 0:
+            bits.append(f"运动疑似{self.n_motion}")
+        if getattr(self, "n_derive_error", 0) > 0:
+            bits.append(f"解算异常{self.n_derive_error}")
         return f"正常({'、'.join(bits)})" if bits else "正常"
 
     def push_frame(self, seq, eeg_uv, hbo, hbr, raw=None, battery=-1.0, acc_xyz=None, gyro_xyz=None,
@@ -1969,9 +2097,14 @@ class Monitor14(QtWidgets.QMainWindow):
             self._fw_fnirs_latest[:] = np.nan
             self.buf_hbo[:] = np.nan
             self.buf_hbr[:] = np.nan
-            self._ch_ok[self.n_eeg:] = [False] * 10
+            self._ch_ok[self.n_eeg:] = [False] * N_FNIRS
+            self._slot_real_now = None
+            self._slot_placeholder = None
+            self._hold_hbo = [float("nan")] * N_FNIRS
+            self._hold_hbr = [float("nan")] * N_FNIRS
             self._base_buf = []
             self._base_rows = None
+            self._od_filter.reset(); self.n_motion = 0; self._last_motion = None
             self._last_od = None
             self._last_hbt = None
             self._last_sto2 = None
@@ -1979,34 +2112,48 @@ class Monitor14(QtWidgets.QMainWindow):
             self.n_all_zero_raw = 0
             self._set_fnirs_combo_items()
             self._apply_axis_labels()
-        # 固件原始码先按槽位存好(给状态栏/CSV 追溯用), 但不再直接写入 hbo/hbr。
+        if fnirs_new:
+            # 物理 fNIRS 更新率只按 bit0 的新光学帧统计，不拿 EEG 帧率冒充。
+            now = time.time()
+            if self._fnirs_new_t0 is None:
+                self._fnirs_new_t0 = now
+            self._fnirs_new_count += 1
+            span = now - self._fnirs_new_t0
+            if span >= 1.0:
+                self.fnirs_rate = self._fnirs_new_count / span
+                self._fnirs_new_count = 0
+                self._fnirs_new_t0 = now
+        # 固件原始码按槽位存好(给状态栏/CSV 追溯用), 但不再直接写入 hbo/hbr。
         # 浓度一律走下面的 _derive_fnirs —— 计算在上位机, 固件不送浓度。
+        # 有效槽位按本帧真实字段判定：760/850 两项都有限且非 0 才算一路有采样。
+        # 版本 01/02 只标注暗场/光学类型，不写死哪几路有效（HANDOFF 2026-12-03）。
         self._light_valid = None
+        self._slot_real_now = None
+        self._slot_placeholder = None
         if (firmware_fnirs and raw is not None and
                 (fnirs_new or derive.default_params().input_mode == "dod_direct")):
-            values = np.asarray(raw, dtype=float).reshape(10, 2)
-            if fnirs_version == 1:
-                values[6:] = np.nan  # 01 的槽 7～10 是占位，不是采样
-            self._fw_fnirs_latest[:] = values
-            if fnirs_version == 1:
-                # 01 没有逐板有效位；不显示未启动座子填充的全零平线。
-                self._ch_ok[self.n_eeg:self.n_eeg + 6] = \
-                    np.any(values[:6] != 0, axis=1).tolist()
-            else:
-                self._ch_ok[self.n_eeg:] = [True] * 10
-            if self.wave_view:
-                # dc9909c 旧视图：只要收到固件帧就算该槽"有字段"，全 0 也画平线，
-                # 现场才能确认两列到底有没有值。浓度视图仍按"非零才算收到"。
-                if fnirs_version == 1:
-                    self._ch_ok[self.n_eeg:self.n_eeg + 6] = [True] * 6
-                    self._ch_ok[self.n_eeg + 6:] = [False] * 4
-                else:
-                    self._ch_ok[self.n_eeg:] = [True] * 10
-            raw_pair = np.asarray(raw, dtype=float).reshape(10, 2)
+            values = np.asarray(raw, dtype=float).reshape(contract.N_FNIRS, len(contract.FNIRS_WLS))
+            real_pair = np.all(np.isfinite(values) & (values != 0.0), axis=1)
+            # E3 2026-12-05 真机抓帧（COM3@3M，8098 帧/8s）：
+            #   flags=3(bit0 新光学帧) 807 帧 -> 槽6 有非零字段 802 帧
+            #   flags=2(bit0=0)      7291 帧 -> 20 个字段全是 0 占位
+            # 也就是说固件只在 bit0 帧填真实读数，其余 ~90% 的帧整帧是 0 占位。
+            # 旧实现每帧都用 real_pair 覆盖 _ch_ok，占位帧一来就把槽6 判成"无数据"，
+            # 40ms 重绘时曲线和"无数据"提示来回跳 —— 现场表现就是 fNIRS6 一闪一闪。
+            # 修法：_ch_ok 只能由"真实字段"置真，占位帧不得把它清掉。
+            # 占位 = 有限且全 0（固件没送新采样）；NaN/Inf 不算占位，那是坏数据，要计数。
+            placeholder = np.all(values == 0.0, axis=1)
+            self._slot_real_now = real_pair
+            self._slot_placeholder = placeholder
+            if real_pair.any():
+                self._fw_fnirs_latest[real_pair] = values[real_pair]
+                prev_ok = np.asarray(self._ch_ok[self.n_eeg:], dtype=bool)
+                self._ch_ok[self.n_eeg:] = (prev_ok | real_pair).tolist()
+            raw_pair = values
             # 文档 §3.1：先减暗电流，判据与 _derive_fnirs 共用同一口径。
             corrected_pair = derive.dark_correct(raw_pair)
-            # 只让本版本实际有采样槽的通道参与，版本01的占位槽不进基线/MBLL。
-            ch_mask = np.asarray(self._ch_ok[self.n_eeg:], dtype=bool)
+            # 只让本帧真实有双波长字段的槽位参与基线/MBLL；全零占位槽不进。
+            ch_mask = real_pair
             if derive.default_params().input_mode == "dod_direct":
                 # 用户指定口径：负值也是合法 ΔOD 差值，只拒绝 NaN/Inf。
                 active_pair = corrected_pair[ch_mask]
@@ -2016,7 +2163,11 @@ class Monitor14(QtWidgets.QMainWindow):
             else:
                 # 文档 §1.1：两个波长都 >0 才算合法 PD 光强。
                 self._light_valid = np.all(corrected_pair > 0, axis=1) & ch_mask
-            if not self._light_valid.any():
+            # 失败必须可见，但"没送新采样"不是失败：整帧全零占位（bit0=0）不计数，
+            # 否则 ~90% 的帧都会给 n_rawpair_invalid +1，状态栏在"无有效值"和
+            # "正常"之间按帧来回跳 —— 这本身就是闪烁的一部分。
+            # 只有真带了字段却解不出（NaN/Inf/非正光强）才算一次失败。
+            if not placeholder.all() and not self._light_valid.any():
                 self.n_rawpair_invalid += 1
             active = values[ch_mask]
             finite = active[np.isfinite(active)]
@@ -2046,7 +2197,7 @@ class Monitor14(QtWidgets.QMainWindow):
         for i in range(n_ok):
             self._ch_ok[i] = True
         if raw is not None and not firmware_fnirs:
-            for i in range(10):
+            for i in range(N_FNIRS):
                 self._ch_ok[self.n_eeg + i] = True
         if device_id is not None:
             self._device_id = int(device_id)
@@ -2069,7 +2220,10 @@ class Monitor14(QtWidgets.QMainWindow):
             self._loss_window_lost -= self._loss_window[0][1]
         self._loss_window.append((int(seq), lost_delta))
         self._loss_window_lost += lost_delta
-        # 样本计数只增不减(缓冲区是滚动的)，横轴的绝对秒数由它推出
+        # 样本计数只增不减(缓冲区是滚动的)，横轴的绝对秒数由它推出。
+        # 丢帧时必须把缺口补进缓冲：横轴是 ids/fs，丢 N 帧却只推进 1 个点，
+        # 波形会在丢包处被横向压缩 —— 现场看到的就是"时间轴一卡一卡"。
+        # 缺口写 NaN（不画线），不补 0 冒充实测值。
         self._n_eeg += 1
         self._n_fn += 1
         if battery >= 0: self.battery_pct = float(battery)
@@ -2077,15 +2231,30 @@ class Monitor14(QtWidgets.QMainWindow):
         # 不 np.roll 整段历史）。n>B 且刚跨过一块边界时归档，cursor=0：
         # EEG 是 roll 语义（列0最旧），hbo/hbr 此刻下一写入列也是 0。
         B_eeg = self.buf_eeg.shape[1]
-        if self._n_eeg > B_eeg and (self._n_eeg - 1) % B_eeg == 0:
-            self._hist_eeg.push_full(self.buf_eeg, 0)
         # 原地左移，不用 np.roll：roll 每帧新分配一份 4×15000 的数组，
-        # 500 SPS 下等于每秒 240 MB 垃圾、7% 单核，GC 一来界面就抖。
-        self.buf_eeg[:, :-1] = self.buf_eeg[:, 1:]
+        # 高采样率下这是每秒数百 MB 垃圾，GC 一来界面就抖。
+        gap = min(int(lost_delta), self._GAP_FILL_MAX)
+        if gap > 0:
+            # 一次左移 gap+1 列：前面 gap 列写 NaN 缺口，最后一列写本帧实测值。
+            # 用切片搬移而不是循环，避免丢包突发时逐帧重复搬整块缓冲。
+            self.buf_eeg[:, :-(gap + 1)] = self.buf_eeg[:, gap:-1]
+            self.buf_eeg[:, -(gap + 1):-1] = np.nan
+            self._n_eeg += gap
+            self._gap_filled += gap
+            if gap < int(lost_delta):
+                self._gap_truncated += int(lost_delta) - gap
+            # 缺口可能跨越环形块边界：补齐后再按当前列号补一次归档检查。
+            if self._n_eeg > B_eeg and self._n_eeg % B_eeg == 0:
+                self._hist_eeg.push_full(self.buf_eeg, 0)
+        else:
+            if self._n_eeg > B_eeg and (self._n_eeg - 1) % B_eeg == 0:
+                self._hist_eeg.push_full(self.buf_eeg, 0)
+            self.buf_eeg[:, :-1] = self.buf_eeg[:, 1:]
         self.buf_eeg[:, -1] = eeg_uv
         if self.wave_view and firmware_fnirs:
             # dc9909c 旧路径（现场测试视图）：两列原始字段直接进 hbo/hbr 缓冲，
             # 下拉框显示"原始码·波长1/波长2"，单位 ADC码。不写 CSV 浓度列。
+            # _fw_fnirs_latest 只在真实字段帧更新，占位帧自然保持上一份真实读数。
             latest = self._fw_fnirs_latest
             hbo = latest[:, 0].tolist()
             hbr = latest[:, 1].tolist()
@@ -2093,10 +2262,23 @@ class Monitor14(QtWidgets.QMainWindow):
         else:
             # 计算在上位机(文档 §1/§3.6)：固件帧与文本帧都走同一条 MBLL 链。
             # 算不出来(基线未建完/坏道/非光强)时 hbo/hbr 保留 NaN，不画、CSV 留空。
-            _d = self._derive_fnirs(raw, light_valid=getattr(self, "_light_valid", None))
+            _d = self._derive_fnirs(raw, light_valid=getattr(self, "_light_valid", None),
+                                    new_sample=(fnirs_new or not firmware_fnirs))
             if _d is not None:
                 hbo, hbr, self._last_od = _d
+        # 占位槽零阶保持：E3 2026-12-05 实测 ~90% 的帧是 bit0=0 的全零占位，
+        # 物理 fNIRS 只有约 100 Hz。若占位帧照写 NaN，1000 Hz 的缓冲里就有 90% 的
+        # 断点，重绘时曲线被切成一截一截 —— 现场看到的"一闪一闪"。
+        # 保持的是上一份**真实**解算值，不凭空造数；CSV 仍按本帧掩码留空。
+        if firmware_fnirs and self._slot_placeholder is not None:
+            ph = self._slot_placeholder
+            hbo = [self._hold_hbo[k] if ph[k] else hbo[k] for k in range(N_FNIRS)]
+            hbr = [self._hold_hbr[k] if ph[k] else hbr[k] for k in range(N_FNIRS)]
+        self._hold_hbo = [float(v) for v in hbo]
+        self._hold_hbr = [float(v) for v in hbr]
         # 两份浓度缓存都按绝对样本序号环形写入，切换指标时历史立刻可用。
+        # 丢帧缺口必须和 EEG 同步补 NaN：两条缓冲共用同一条时间轴，
+        # 只补 EEG 会让浓度曲线相对 EEG 平移。
         B_fn = self.buf_hbo.shape[1]
         if self._n_fn > B_fn and (self._n_fn - 1) % B_fn == 0:
             # 写指针即将回到 0：当前缓冲最旧列是 1（第 0 列已被上一轮覆盖前先归档）。
@@ -2105,6 +2287,12 @@ class Monitor14(QtWidgets.QMainWindow):
             self._hist_hbo.push_full(self.buf_hbo, fn_col)
             self._hist_hbr.push_full(self.buf_hbr, fn_col)
         fn_col = (self._n_fn - 1) % B_fn
+        for _ in range(gap):
+            # 缺口写 NaN，_n_fn 与 EEG 同步前进，列号按"已写样本数-1"算。
+            self.buf_hbo[:, fn_col] = np.nan
+            self.buf_hbr[:, fn_col] = np.nan
+            self._n_fn += 1
+            fn_col = (self._n_fn - 1) % B_fn
         self.buf_hbo[:, fn_col] = hbo
         self.buf_hbr[:, fn_col] = hbr
         if raw is not None:
@@ -2127,28 +2315,41 @@ class Monitor14(QtWidgets.QMainWindow):
                 except Exception: pass
         # 浓度由上位机解算(固件帧也一样)，算出的 ΔHbO/ΔHbR 正常写入 CSV；
         # 解不出的通道是 NaN，_rec_row 会留空，不冒充 0。
-        self._rec_row(seq, eeg_uv, hbo, hbr, acc_xyz, gyro_xyz,
+        # 原始码视图下 buf_hbo/buf_hbr 装的是波长1/波长2 的 ADC 码，不是浓度；
+        # 这两个缓冲照常驱动波形显示，但绝不能进 CSV 的 hbo_/hbr_ 列 ——
+        # 否则文件里"浓度"列全是原始码，看着像真解算结果(文档 §1/§3.6)。
+        csv_hbo = None if (self.wave_view and firmware_fnirs) else hbo
+        csv_hbr = None if (self.wave_view and firmware_fnirs) else hbr
+        self._rec_row(seq, eeg_uv, csv_hbo, csv_hbr, acc_xyz, gyro_xyz,
                       raw=raw, battery=battery,
                       ts_abs_ms=ts_abs_ms, event_type=event_type, event_ts=event_ts,
                       t_sample=t_sample)
-        # S9: 全部由真实 EEG/fNIRS 算出, ≥1Hz刷新 (每25帧≈1Hz), 推面板+存CSV/XDF
+        # S9: 按挂钟约 1 Hz 刷新，不再用"每25帧≈1Hz"——1000 SPS 下那是 40 Hz。
+        metrics_due = (time.monotonic() - self._metrics_last_t) >= 1.0
+        if metrics_due:
+            self._metrics_last_t = time.monotonic()
         try:
             if not hasattr(self, "_sm"):
                 from band_power import StateMetrics
-                self._sm = StateMetrics()
+                self._sm = StateMetrics(fs_eeg=self.fs_eeg, fs_fnirs=self.fnirs_rate)
                 self._metrics = {"brain_active": None, "brain_relax": None,
                                  "focus": None, "hr_bpm": None}
                 self.buf_met = np.full((4, 600), np.nan)   # NaN=未算出, 不是 0
+            # 实测/配置速率可能变化，状态对象跟着更新，不能锁死在构造时的 500。
+            self._sm.fs_eeg = self.fs_eeg
+            self._sm.fs_fnirs = self.fnirs_rate
             import numpy as _np
-            # 没有真实原始光强就没有 PPG: 传 NaN 让算法跳过这一路，
-            # 不再补 1000.0 的假值 —— 旧写法的心率是在假 PPG 上算出来的。
-            ppg = float(_np.mean(raw)) if raw is not None else float("nan")
+            # 没有真实原始光强就没有 PPG；非 bit0 新帧携带的是同一份最近值，
+            # 重复入队会把物理 ~100 Hz 的光学更新当成 1000 Hz 来算心率。
+            has_new_optics = fnirs_new or not firmware_fnirs
+            ppg = (float(_np.mean(raw))
+                   if raw is not None and has_new_optics else float("nan"))
             if not getattr(self, "unit_unknown", False):
                 self._sm.push(float(list(eeg_uv)[0]), float(_np.mean(hbo)),
                               float(_np.mean(hbr)), ppg)
         except Exception:
             pass
-        if self._recv % 25 == 0:
+        if metrics_due:
             try:
                 self._metrics.update(self._sm.compute())
                 self.buf_met = _np.roll(self.buf_met, -1, axis=1)
@@ -2167,7 +2368,7 @@ class Monitor14(QtWidgets.QMainWindow):
                         pass
             except Exception:
                 pass
-        if self._recv % 25 == 0:
+        if metrics_due:
             from quality import eeg_contact, fnirs_flags, fnirs_levels
             try:
                 # 只拿真实采到的样本算接触质量：缓冲区开头的 0 是没数据时的填充，
@@ -2182,10 +2383,10 @@ class Monitor14(QtWidgets.QMainWindow):
                     self.eeg_quality = [q[i] if self._ch_ok[i] else "--"
                                         for i in range(self.n_eeg)]
                 if firmware_fnirs:
-                    self.fnirs_quality = ["未标定"] * 10
+                    self.fnirs_quality = ["未标定"] * N_FNIRS
                     self._fnirs_levels = []
                 elif not self.raw_tail:
-                    self.fnirs_quality = ["--"] * 10      # 没有原始光强就不判
+                    self.fnirs_quality = ["--"] * N_FNIRS      # 没有原始光强就不判
                     self._fnirs_levels = []
                 else:
                     # 质控按十个通道计算，两个波长先取均值。
@@ -2214,12 +2415,22 @@ class Monitor14(QtWidgets.QMainWindow):
         return self._loss_window_lost / (self._loss_window_lost + n)
 
     def loss_text(self) -> str:
-        """丢包率文案唯一出处：只显示累计 seq 缺口率。"""
+        """丢包率文案唯一出处：只显示最近 LOSS_WINDOW_FRAMES 帧的瞬时缺口率。
+
+        2026-12-07 用户反馈"丢包率太高"：原来这里显示开机以来累计平均，一次
+        启动抖动就能让数值长期挂着高位，现场没法判断"现在还在不在丢"。
+        累计值移到悬停/tooltip（cumulative_loss_text），状态栏只看当下链路。
+        """
+        w = self._window_loss_rate()
+        return "丢包率 --" if w is None else f"丢包率 {w:.1%}"
+
+    def cumulative_loss_text(self) -> str:
+        """开机以来累计 seq 缺口率：只用于悬停诊断，不进状态栏主行。"""
         cumulative = self._lost / max(1, self._lost + self._recv)
-        return f"丢包率 {cumulative:.1%}"
+        return f"累计丢包 {cumulative:.1%}（丢 {self._lost} / 收 {self._recv}）"
 
     def recent_loss_text(self) -> str:
-        """瞬时丢帧率：最近 LOSS_WINDOW_FRAMES 帧(500 SPS ≈ 1 秒)的 seq 缺口率。
+        """瞬时丢帧率：最近 LOSS_WINDOW_FRAMES 帧的 seq 缺口率，时长按实测帧率换算。
 
         必须和 loss_text() 的累计平均分开看：累计值一旦被一次启动抖动污染，
         之后几十秒都会挂着那个数，现场没法判断"现在还在不在丢"。这个窗口值
@@ -2248,6 +2459,9 @@ class Monitor14(QtWidgets.QMainWindow):
             unit = "原始值" if getattr(self, "unit_unknown", False) else "μV"
             head = (f"帧率 {fps_s} | 累计帧 {self._recv} | {loss_s}"
                     f" | 量程±{self.eeg_scale:.0f}{unit}")
+            if self._gap_truncated:
+                # 失败必须可见：超上限没补的缺口要报出来，不能悄悄丢。
+                head += f" | 缺口未补 {self._gap_truncated}点"
         self.lbl.setText(f"{head} | fNIRS {self.fnirs_state()} | 电量 {bat}")
         # 横轴时刻是推算的就说清楚：文本链路没有设备时间戳，不能让人当成实测时间
         if getattr(self, "_t_axis_synth", False):
@@ -2311,9 +2525,22 @@ class Monitor14(QtWidgets.QMainWindow):
         self._hist_hbo.clear()
         self._hist_hbr.clear()
         self.fnirs_version = 0
+        self.fnirs_rate = DEFAULT_FNIRS_RATE
+        self._fnirs_new_count = 0
+        self._fnirs_new_t0 = None
+        self._metrics_last_t = 0.0
         self.fnirs_unit = "ADC码" if self.wave_view else "µM"
         self._fw_fnirs_latest[:] = np.nan
         self._light_valid = None
+        self._slot_real_now = None
+        self._slot_placeholder = None
+        self._hold_hbo = [float("nan")] * N_FNIRS
+        self._hold_hbr = [float("nan")] * N_FNIRS
+        if hasattr(self, "_od_filter"):
+            # 换源后滤波历史必须作废：上一条链路的窗口/前值不能带进新数据。
+            self._od_filter.reset()
+        self.n_motion = 0
+        self._last_motion = None
         self._set_fnirs_combo_items()
         for curve in self._overlay_curves:
             curve.setData([], [])
@@ -2325,6 +2552,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self._seq_resets = 0
         self._loss_window.clear()
         self._loss_window_lost = 0
+        self._gap_filled = 0
+        self._gap_truncated = 0
         self._ui_max_batch = 0
         self._n_eeg = 0               # 换源后绝对时间从 0 重新算
         self._n_fn = 0
@@ -2336,7 +2565,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._ch_ok = [False]*self.n_total     # 换源后重新判定哪些通道有数据
         self._t_rx = None
         self.eeg_quality = ["--"] * self.n_eeg
-        self.fnirs_quality = ["--"] * 10
+        self.fnirs_quality = ["--"] * N_FNIRS
         self._fnirs_levels = []
         self._t_axis_synth = False
         # 换源后指标一并清空: 上一台设备/上一段数据的 50 分不能留在面板上
@@ -2715,7 +2944,9 @@ class Monitor14(QtWidgets.QMainWindow):
                 # 手动档: 保持 ±量程 的绝对语义, 不跟随信号漂移
                 plot.setYRange(-self.eeg_scale, self.eeg_scale, padding=0)
         else:
-            if self.fnirs_version:
+            # 自动档：固件帧按鲁棒分位贴合（历史行为），文本帧固定 ±500。
+            # 固定档：绝对 ±量程，不随信号漂移，与 EEG 固定档语义一致。
+            if self.fnirs_scale_auto and self.fnirs_version:
                 rs = self._robust_span(y)
                 finite = np.asarray(y)[np.isfinite(y)]
                 mid = rs[0] if rs is not None else (float(np.median(finite)) if finite.size else 0.0)

@@ -110,13 +110,25 @@ class _ConnectionWorker(QtCore.QThread):
             self.failed.emit(str(exc))
 
 
+def _export_program_args(spec_path, result_path):
+    """构造独立导出进程命令行：源码运行用 main.py，打包后复用 exe 自身。"""
+    from pathlib import Path
+
+    if getattr(sys, "frozen", False):
+        return sys.executable, [
+            "--internal-export-worker", str(spec_path), str(result_path)]
+    script = Path(__file__).resolve().parents[2] / "main.py"
+    return sys.executable, [
+        str(script), "--internal-export-worker", str(spec_path), str(result_path)]
+
+
 class ClassicMainWindow(QtWidgets.QMainWindow):
     def __init__(self, protocol=None, baud=None):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-04 raw-wave-labels]")
+                            "  [build 2026-12-05 fnirs-flicker-fix]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -136,6 +148,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.setMinimumWidth(1000)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
         self._connection_worker = None
+        # 导出必须用独立进程：QThread 仍和 GUI 抢同一个 Python GIL，
+        # CPU 密集的 CSV 解析/EDF 写出会让波形像暂停一样停住。
+        self._export_process = None
+        self._export_pending = False
+        self._export_tmpdir = None
+        self._export_result_path = None
         self._link_error = None     # 打开失败的原文: 定时刷新不许把它冲掉
         self._link_t0 = time.time()
         self._loss_log_t = 0.0      # UDP 丢包归因日志上次写入时刻(monotonic)
@@ -168,7 +186,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         ch_bar = QtWidgets.QHBoxLayout()
         ch_bar.addWidget(QtWidgets.QLabel("通道开关:"))
         self._chks = []
-        labels = self.mon.eeg_names + [f"fNIRS{i+1}" for i in range(10)]
+        labels = self.mon.eeg_names + [f"fNIRS{i+1}" for i in range(contract.N_FNIRS)]
         for i, lab in enumerate(labels):
             c = QtWidgets.QCheckBox(lab); c.setChecked(True)
             c.toggled.connect(lambda v, k=i: self._toggle_ch_all(k, v))
@@ -914,18 +932,20 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 有线和无线同一个口径：右下角只要两个真机数值——丢包率 + BAT READ 电量。
         # 串口那行原来把「链路包/解出帧/Hz/丢包率/电量/下位机丢包」十来项横着排，
         # 现场得一行行找才看得到丢包率，和无线不一致。
-        # 这里的丢包率是开机以来的累计平均（2026-12-01 15:47 用户口径：判链路好坏
-        # 看平均，瞬时值只用来判断"现在还在不在丢"，放提示与 [LINK] 日志）。
+        # 2026-12-07 用户反馈"丢包率太高"：右下角已改为显示瞬时值（最近 500 帧），
+        # 累计平均移到悬停。启动期一次抖动不再长期污染主行显示。
         # 上面拼好的完整诊断不丢：移到悬停提示里，另有 [LINK] 日志每 10 秒留痕。
         if link in COMPACT_LINK_LINKS:
             instant = (self.mon.recent_loss_text()
                        if hasattr(self.mon, "recent_loss_text") else "瞬时丢包 --")
+            cum = (self.mon.cumulative_loss_text()
+                   if hasattr(self.mon, "cumulative_loss_text") else "累计丢包 --")
             # 第一行是完整诊断，后面可能跟着一行告警/等待提示；分开处理
             head, _, tail = (self.lbl_link.text() + "\n").partition("\n")
             tail = tail.strip()
             tip_text = (head
-                        + f"\n{instant}（最近 500 帧≈1 秒的 seq 缺口率，反映当下链路；"
-                          f"右下角第一行的「丢包率」是开机以来累计平均）")
+                        + f"\n{instant}（最近 500 帧≈1 秒的 seq 缺口率，反映当下链路）"
+                        + f"\n{cum}（开机以来累计，仅供判断整体损耗）")
             if tail:
                 tip_text += f"\n{tail}"
             if raw:
@@ -962,9 +982,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             for i in (0, 1):
                 self.cmb_fnirs.setItemText(i, self.mon.cmb_fnirs.itemText(i))
         # S2: 只要有CSV就保持导出可用 (修"导出按钮没反应": 内外两套记录按钮不同步)
+        # 导出进行中不能被这段定时刷新重新启用，否则用户会连点第二个导出任务。
         try:
-            if getattr(self.mon, "_csv_path", None) and not self.btn_export.isEnabled():
+            if (getattr(self.mon, "_csv_path", None)
+                    and not self.btn_export.isEnabled()
+                    and not self._export_busy()):
                 self.btn_export.setEnabled(True)
+                self.btn_export.setText("导出EDF/SNIRF/XDF (S2)")
                 self.lbl_store.setText(self.mon.lbl_store.text())
         except Exception:
             pass
@@ -1077,13 +1101,111 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _on_record(self, on):
         self.mon._toggle_record(on)
         self.lbl_store.setText(self.mon.lbl_store.text())
-        self.btn_export.setEnabled(self.mon.btn_export.isEnabled())
+        # 记录状态变化不许把正在后台运行的导出按钮重新点亮。
+        self._set_export_state(self._export_busy(), None)
         self._say(("开始记录" if on else "停止记录") + ": " + self.mon.lbl_store.text(), True)
+
+    def _export_busy(self):
+        return bool(self._export_pending or
+                    (self._export_process is not None and
+                     self._export_process.state() != QtCore.QProcess.NotRunning))
+
+    def _set_export_state(self, busy, status=None):
+        """导出按钮/状态栏只在这里改，避免定时刷新和记录按钮把它误点亮。"""
+        self.btn_export.setEnabled((not busy) and bool(getattr(self.mon, "_csv_path", None)))
+        text = "导出中…" if busy else "导出EDF/SNIRF/XDF (S2)"
+        if self.btn_export.text() != text:
+            self.btn_export.setText(text)
+        tip = ("正在独立进程导出，完成后自动恢复" if busy
+               else "从已记录CSV导出所选格式（独立进程，波形继续刷新）")
+        if self.btn_export.toolTip() != tip:
+            self.btn_export.setToolTip(tip)
+        if status is not None:
+            self.lbl_store.setText(status)
+
+    def _start_export_worker(self, src, out_dir, only):
+        import json
+        import os
+        import tempfile
+
+        self._set_export_state(True, "导出中…")
+        tmpdir = tempfile.mkdtemp(prefix="ev1_export_")
+        spec_path = os.path.join(tmpdir, "spec.json")
+        result_path = os.path.join(tmpdir, "result.json")
+        with open(spec_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "csv_path": str(src), "out_dir": str(out_dir),
+                "only": list(only), "fs_eeg": float(self.mon.fs_eeg),
+            }, f, ensure_ascii=False)
+        program, args = _export_program_args(spec_path, result_path)
+
+        proc = QtCore.QProcess(self)
+        proc.finished.connect(
+            lambda code, status, p=proc, r=result_path:
+                self._on_export_finished(code, status, p, r))
+        proc.errorOccurred.connect(self._on_export_process_error)
+        self._export_process = proc
+        self._export_pending = True
+        self._export_tmpdir = tmpdir
+        self._export_result_path = result_path
+        proc.start(program, args)
+        self._say("[INFO] S2 导出已在独立进程开始；波形继续刷新，完成后写入日志", True)
+
+    def _on_export_process_error(self, error):
+        # QThread 版本的 BUG：CPU/GIL 仍和 GUI 抢核。这里只要进程启动失败，
+        # 立刻按失败收尾，不能让按钮永远停在"导出中…"。
+        if error in (QtCore.QProcess.FailedToStart, QtCore.QProcess.Crashed):
+            self._say(f"[WARN] S2 导出进程错误: {error}", False)
+            self._on_export_finished(-1, error, self._export_process,
+                                     self._export_result_path)
+
+    @QtCore.pyqtSlot(str, bool)
+    def _on_export_done(self, status, ok):
+        # 这个槽在 GUI 线程更新 QWidget；子进程在另一个进程里写文件。
+        self.mon.lbl_store.setText(status)
+        self._set_export_state(False, status)
+        self._say(("[PASS] " if ok else "[FAIL] ") + "S2 导出: " + status, ok)
+
+    def _on_export_finished(self, exit_code, exit_status, proc=None, result_path=None):
+        if not self._export_pending:
+            return
+        import json
+        import os
+        import shutil
+
+        status = ""
+        ok = False
+        try:
+            if result_path and os.path.exists(result_path):
+                with open(result_path, "r", encoding="utf-8") as f:
+                    payload = json.loads(f.read() or "{}")
+                status = str(payload.get("status") or "")
+                ok = bool(payload.get("ok")) and int(exit_code) == 0
+            else:
+                status = f"导出进程未返回结果(exit={exit_code}, status={exit_status})"
+        except Exception as e:  # noqa: BLE001 - 结果坏掉也必须可见
+            status = f"导出结果读取失败: {type(e).__name__}: {e}"
+        if not status:
+            status = "导出进程结束但无状态文本"
+
+        self._on_export_done(status, ok)
+        self._export_pending = False
+        if proc is not None:
+            proc.deleteLater()
+        self._export_process = None
+        tmpdir = self._export_tmpdir
+        self._export_tmpdir = None
+        self._export_result_path = None
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        self._set_export_state(False, None)
 
     def _on_export(self):
         # S2: 导出格式+保存目录自选 (CSV为原始记录, EDF/SNIRF/XDF按需勾选)
-        import shutil
         from pathlib import Path
+        if self._export_busy():
+            self._say("[FAIL] S2 导出: 上一次导出还在进行，请等它完成", False)
+            return
         src = getattr(self.mon, "_csv_path", None)
         if src is None:
             # 允许直接选一个已存CSV来转格式
@@ -1114,14 +1236,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         want = [k for k, c in cks.items() if c.isChecked()]
         if not want:
             self._say("[FAIL] S2 导出: 未勾选任何格式", False); return
-        out_dir = Path(le_dir.text() or "."); out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = Path(le_dir.text() or ".")
+        # 不再在这里同步导出，也不在 GUI 线程 mkdir；两者都进独立子进程。
         try:
-            self.mon._export_all(only=want, out_dir=out_dir)
-            self.lbl_store.setText(self.mon.lbl_store.text())
-            self._say("[PASS] S2 导出: " + self.mon.lbl_store.text(), True)
-        except Exception as e:
-            import traceback; traceback.print_exc()
-            self._say(f"[FAIL] S2 导出: {e}", False)
+            self._start_export_worker(src, out_dir, want)
+        except Exception as e:  # noqa: BLE001 - 启动进程失败也要可见
+            self._set_export_state(False, f"导出启动失败: {e}")
+            self._say(f"[FAIL] S2 导出启动失败: {type(e).__name__}: {e}", False)
 
     def _toggle_ch_all(self, k, v):
         """S1/E5: 外部开关同时控制主窗+所有已开64通道窗(同序号通道)."""
@@ -1191,10 +1312,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         subprocess.Popen([sys.executable, "main.py", "--old"]); return "旧工具已另起进程"
     def check_quality(self):
         from quality import eeg_contact, fnirs_flags
-        a = eeg_contact(np.random.randn(4, 500) * 20); b = fnirs_flags(np.full((10, 50), 1000.0))
+        fs = float(contract.load_run_config().get("eeg_rate_hz") or 1000)
+        a = eeg_contact(np.random.randn(contract.N_EEG, int(fs / 2)) * 20)
+        b = fnirs_flags(np.full((contract.N_FNIRS, 50), 1000.0))
         assert set(a) == {"好"} and set(b) == {"正常"}, (a, b)
         # 判据函数自检：输入是程序造的波形，不是实测通道质量。
-        return "判据函数自检通过 EEG好×4 fNIRS正常×10（输入为自造波形，非实测）"
+        return (f"判据函数自检通过 EEG好×{contract.N_EEG} "
+                f"fNIRS正常×{contract.N_FNIRS}（输入为自造波形，非实测）")
     def open_map(self):
         """S4 通道映射图：位置取自甲方坐标表，质量列跟着当前采集走。"""
         from panels import FnirsMapPanel
@@ -1267,8 +1391,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         w = MetricsPanel(); w.show(); self._wins.append(w)
         self.mon.metrics_panel = w; return "状态指标已打开(≥1Hz联动)"
     def check_metrics(self):
-        from band_power import brain_relax_0_100
-        v = float(brain_relax_0_100(np.sin(2 * np.pi * 10 * np.arange(1000) / 500.0)))
+        from band_power import brain_relax_0_100, DEFAULT_SAMPLE_RATE
+        v = float(brain_relax_0_100(
+            np.sin(2 * np.pi * 10 * np.arange(1000) / DEFAULT_SAMPLE_RATE)))
         assert v > 90, v
         # 算法自检：10Hz 正弦是程序造的，不是被测者的脑电。
         return f"算法自检通过 脑放松={v:.1f}（输入为自造 10Hz 正弦，非实测）"

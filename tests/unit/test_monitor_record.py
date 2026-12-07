@@ -61,17 +61,20 @@ def test_quality_is_per_fnirs_channel_not_per_wavelength(app):
     界面上的通道号就对不上实物, 甲方按 CH7 去找会找到别的地方。
     """
     w = _monitor(app)
-    for i in range(100):                    # 25 帧一次判定, 100 帧保证刷到
-        raw = [1000.0] * 20
-        if i >= 50:
-            raw[4] = raw[5] = 90000.0        # CH3 两波长饱和
-            raw[12] = raw[13] = 0.0          # CH7 两波长无光
+    bad = [1000.0] * 20
+    bad[4] = bad[5] = 90000.0               # CH3 两波长饱和
+    bad[12] = bad[13] = 0.0                 # CH7 两波长无光
+    for i in range(100):
+        raw = bad if i >= 50 else [1000.0] * 20
         w.push_frame(i, [10.0] * 4, [0.0] * 10, [0.0] * 10, raw=raw)
+    # 质量/指标现在按挂钟约 1 Hz 刷新；单测连续推帧不会跨秒，强制触发一次。
+    w._metrics_last_t = 0.0
+    w.push_frame(100, [10.0] * 4, [0.0] * 10, [0.0] * 10, raw=bad)
 
     assert len(w.fnirs_quality) == contract.N_FNIRS == 10
     assert w.fnirs_quality[2] == "饱和"
     assert w.fnirs_quality[6] == "暗噪声"
-    # 质控只留最近 50 帧；旧实现每帧搬 20×3000 数组，拖慢 500 SPS 的 UDP 排空。
+    # 质控只留最近 50 帧；旧实现每帧搬 20×3000 数组，拖慢高采样率下的队列排空。
     assert len(w.raw_tail) == 50
     assert not hasattr(w, "buf_raw")
 

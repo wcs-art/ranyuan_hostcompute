@@ -138,7 +138,7 @@ class UdpEegSourceTest(unittest.TestCase):
         buf = UdpReplayBuffer(send_nack=None, latency_frames=10 ** 6, hold_s=0.02)
         self.assertEqual(buf.feed([{"seq": s} for s in range(10)]), [])
         self.assertEqual(buf.feed([{"seq": s} for s in range(11, 30)]), [])
-        time.sleep(0.03)
+        time.sleep(0.10)  # 全量并发负载下 30ms/20ms 会抖动，留足兜底窗口
         out = buf.feed([])                     # 停发兜底：整段按序放行
         self.assertEqual([f["seq"] for f in out],
                          list(range(10)) + list(range(11, 30)))

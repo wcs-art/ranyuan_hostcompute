@@ -15,7 +15,6 @@
   python main.py --source=sim                              # 仅自检: 合成数据(界面标题会标"模拟数据")
 
 默认 source=real。合成数据不再作为默认值, 必须显式写 --source=sim 才会出现。
-
 调试要点: 收不到数据时先看界面底部"链路"一行 —— 它会明确写出是端口占用、
 模组连不上、串口打不开, 还是"已连上但 0 帧"(后者才是帧格式问题)。
 """
@@ -26,7 +25,6 @@ import traceback
 from pathlib import Path
 def _app_dir() -> Path:
     """源码运行 = 项目根目录; 打包成 exe 后 = exe 所在目录。
-
     现场排障时配置和日志必须就在 exe 旁边, 不能藏在 _internal 里。
     """
     if getattr(sys, "frozen", False):
@@ -34,8 +32,6 @@ def _app_dir() -> Path:
     return Path(__file__).resolve().parent
 ROOT = _app_dir()
 LOG_DIR = ROOT / "logs"
-
-
 def _load_run_config() -> dict:
     """读 config/run.json 作为默认参数, 让"双击 exe"也能连真机。
 
@@ -132,15 +128,52 @@ def _run_dry_headless(src) -> int:
     return 0 if n > 0 else 2
 
 
+def _run_internal_export_worker(spec_path: str, result_path: str) -> int:
+    """独立进程导出入口：GUI 用 QProcess 调起，避免 CPU/GIL 拖停波形。
+
+    子进程只做两件事：读参数 JSON、把 (汇总文本, ok) 写回结果 JSON。
+    任何异常都必须落进结果文件，界面不许出现“导出完了但没提示”。
+    """
+    import json
+
+    payload = {"status": "", "ok": False}
+    try:
+        from monitor_14ch import export_record_files
+        spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+        status, ok = export_record_files(
+            spec["csv_path"], spec.get("out_dir"),
+            spec.get("only") or [], spec.get("fs_eeg"))
+        payload = {"status": status, "ok": bool(ok)}
+    except Exception as e:  # noqa: BLE001 - 失败原文必须回传
+        payload = {"status": f"导出失败: {type(e).__name__}: {e}", "ok": False}
+    try:
+        Path(result_path).write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:  # noqa: BLE001 - 结果都写不出时至少 stderr 留痕
+        print(f"[export-worker] 写结果失败: {type(e).__name__}: {e}",
+              file=sys.stderr)
+    return 0 if payload["ok"] else 1
+
+
 def main() -> None:
-    install_crash_hook()
     # ev1/ 已按职责分 7 个子目录；统一用 ev1_paths 把全部子目录加进 sys.path，
     # 这样各模块仍按平级模块名 import，不必改 25 个文件的 import 语句。
     from ev1_paths import ev1_dirs
     _ensure_on_path(*ev1_dirs())
-    from source import make_source, parse_argv
+    # 子进程导出必须在 parse_argv 之前分流；它不建数据源、不开界面。
+    if len(sys.argv) > 3 and sys.argv[1] == "--internal-export-worker":
+        raise SystemExit(_run_internal_export_worker(sys.argv[2], sys.argv[3]))
+
+    install_crash_hook()
+    from source import make_source, parse_argv, resolve_com
 
     opts = parse_argv(sys.argv[1:], base=_load_run_config())
+    # 端口动态解析：配置/命令行给的 COM 口只是预设，设备换 USB 口后编号会变。
+    # 指定口存在就用；不存在只在候选唯一时自动切换，且把切换原因写进日志。
+    com_actual, com_note = resolve_com(opts["com"])
+    if com_note:
+        log(f"[PORT] {com_note}")
+    opts["com"] = com_actual
     log(f"启动: source={opts['source']} proto={opts['proto']} port={opts['port']} "
         f"host={opts['host']} target_ip={opts['target_ip']} "
         f"com={opts['com']} baud={opts['baud']} raw_dump={opts['raw_dump']} "

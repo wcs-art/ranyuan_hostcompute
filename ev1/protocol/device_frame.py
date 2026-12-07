@@ -117,10 +117,10 @@ def _with_ratio(base: FrameLayout, ratio: int, name: str) -> FrameLayout:
                        ratio=ratio, has_counts=base.has_counts, has_abs_ts=base.has_abs_ts)
 
 
-#: 合同 F2「EEG 与 fNIRS 采样率不同，帧内复用方式须明确」的落地方案：
-#: EEG 500 SPS / fNIRS 100 SPS（判据"每通道每波长 ≥100Hz，论文上限 100Hz"）
-#: → ratio = 5，一帧 5 个 EEG 样点 + 1 组 fNIRS 样点，帧长 152 B，帧率 100 Hz。
-#: 固件真按这个发就配 "protocol": "v1r5"；仍发 104 B 就用默认 "v1"。
+#: 合同 F2「EEG 与 fNIRS 采样率不同，帧内复用方式须明确」的历史落地方案：
+#: 合同示例 500/100 SPS → ratio=5，一帧 5 个 EEG 样点 + 1 组 fNIRS，帧长 152 B。
+#: 当前 3M 板是 fw100 100 B 帧（1000 SPS EEG，fNIRS 另行附着），不走这个 ratio。
+#: 固件真按合同示例发才配 "protocol": "v1r5"；仍发 100 B 就用 "fw100"。
 LAYOUT_V1R5 = _with_ratio(LAYOUT_V1, 5, "v1r5")
 
 _LAYOUT: FrameLayout = LAYOUT_V1

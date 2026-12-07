@@ -4,6 +4,11 @@ import sys, time, traceback
 import numpy as np
 from PyQt5 import QtWidgets, QtCore
 
+import contract
+
+_CFG = contract.load_run_config()
+FS_EEG = float(_CFG.get("eeg_rate_hz") or 1000)
+
 class Worker(QtCore.QThread):
     line = QtCore.pyqtSignal(str, bool)
     def run(self):
@@ -34,23 +39,25 @@ class Worker(QtCore.QThread):
 
     def c_frame(self):
         from device_frame import pack_frame, parse_stream
-        b = pack_frame(3, 42, 12345, [1000, 2000, -3000, 4000], [[100, 200]] * 10, 1, 999)
+        b = pack_frame(3, 42, 12345, [1000, 2000, -3000, 4000],
+                       [[100, 200]] * contract.N_FNIRS, 1, 999)
         f = parse_stream(bytearray(b))[0]
         assert (f.device_id, f.seq, f.crc_ok) == (3, 42, True)
         return "dev3 seq42 crcOK"
 
     def c_metrics(self):
-        from band_power import brain_relax_0_100
-        v = float(brain_relax_0_100(np.sin(2 * np.pi * 10 * np.arange(1000) / 500.0)))
+        from band_power import brain_relax_0_100, DEFAULT_SAMPLE_RATE
+        v = float(brain_relax_0_100(
+            np.sin(2 * np.pi * 10 * np.arange(1000) / DEFAULT_SAMPLE_RATE)))
         assert v > 90, v
         return f"relax={v:.1f}"
 
     def c_quality(self):
         from quality import eeg_contact, fnirs_flags
-        a = eeg_contact(np.random.randn(4, 500) * 20)
-        b = fnirs_flags(np.full((10, 50), 1000.0))
+        a = eeg_contact(np.random.randn(contract.N_EEG, int(FS_EEG / 2)) * 20)
+        b = fnirs_flags(np.full((contract.N_FNIRS, 50), 1000.0))
         assert set(a) == {"好"} and set(b) == {"正常"}, (a, b)
-        return "EEG好×4 fNIRS正常×10"
+        return f"EEG好×{contract.N_EEG} fNIRS正常×{contract.N_FNIRS}"
 
     def c_events(self):
         from core_events import EventBus, SyncOutGen
@@ -81,26 +88,28 @@ class Worker(QtCore.QThread):
 
     def c_edf(self):
         from pyedflib import highlevel
-        n = 1000; t = np.arange(n) / 500.0
-        sigs = [20 * np.sin(2 * np.pi * 10 * t + i) for i in range(4)]
+        n = 1000; t = np.arange(n) / FS_EEG
+        sigs = [20 * np.sin(2 * np.pi * 10 * t + i) for i in range(contract.N_EEG)]
         chs = [highlevel.make_signal_header(f"EEG{i+1}", dimension="uV",
-                                            sample_frequency=500,
+                                            sample_frequency=FS_EEG,
                                             physical_min=-500, physical_max=500)
-               for i in range(4)]
+               for i in range(contract.N_EEG)]
         highlevel.write_edf("verify_center.edf", sigs, chs,
                             highlevel.make_header(patientname="aidsleep"))
         back, _, _ = highlevel.read_edf("verify_center.edf")
-        assert len(back) == 4 and len(back[0]) == n
-        return "4ch×1000回读一致"
+        assert len(back) == contract.N_EEG and len(back[0]) == n
+        return f"{contract.N_EEG}ch×{n}回读一致"
 
     def c_xdf(self):
         from exporters import export_xdf
         import pyxdf
-        export_xdf({"Aidsleep_EEG_1": (np.random.randn(4, 500).astype("float32"), 500.0, "EEG")},
+        n = int(FS_EEG / 2)
+        export_xdf({"Aidsleep_EEG_1": (
+            np.random.randn(contract.N_EEG, n).astype("float32"), FS_EEG, "EEG")},
                    "verify_center.xdf")
         s, _ = pyxdf.load_xdf("verify_center.xdf")
-        assert len(s) == 1 and s[0]["time_series"].shape == (500, 4)
-        return "pyxdf回读(500,4)"
+        assert len(s) == 1 and s[0]["time_series"].shape == (n, contract.N_EEG)
+        return f"pyxdf回读({n},{contract.N_EEG})"
 
     def c_lsl(self):
         import threading

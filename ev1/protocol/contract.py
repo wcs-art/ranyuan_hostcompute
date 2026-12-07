@@ -30,23 +30,37 @@ EEG_CHANNEL_CHOICES = (4, 6, 64)
 
 
 def _run_config_candidates() -> list[Path]:
-    """config/run.json 的查找顺序：打包内 → 源码树 → exe 旁边。
+    """config/run.json 的唯一查找顺序：exe/源码目录 → 打包内 → 源码树。
 
-    与 main.py 的 `_load_run_config()` 同序（那里是 exe 旁边优先，因为要允许
-    现场改参数；这里只读通道数，先看随包的默认值，找不到再退回源码树）。
+    现场改 exe 旁配置必须生效（main.py 也是这个顺序）。以前这里把包内配置
+    放在第一位，导致改了 exe 旁 `eeg_channels` 却仍按包内旧值切帧。
     """
     out: list[Path] = []
+    try:
+        out.append(Path(sys.argv[0]).resolve().parent / "config" / "run.json")
+    except Exception:  # noqa: BLE001 - 取不到 argv[0] 时只少了这一路候选
+        pass
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
         out.append(Path(meipass) / "config" / "run.json")
     here = Path(__file__).resolve()
     if len(here.parents) >= 3:
         out.append(here.parents[2] / "config" / "run.json")
-    try:
-        out.append(Path(sys.argv[0]).resolve().parent / "config" / "run.json")
-    except Exception:  # noqa: BLE001 - 取不到 argv[0] 时只少了这一路候选
-        pass
     return out
+
+
+def load_run_config() -> dict:
+    """全工程共用的 config/run.json 读取口；下划线开头的注释键不返回。"""
+    for p in _run_config_candidates():
+        try:
+            if not p.is_file():
+                continue
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 配置坏了不炸 import，按缺配置处理
+            continue
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if not str(k).startswith("_")}
+    return {}
 
 
 def _eeg_channels_from_config() -> tuple[int, str]:
@@ -64,16 +78,9 @@ def _eeg_channels_from_config() -> tuple[int, str]:
     source = "环境变量 EV1_EEG_CHANNELS"
     if raw is None or not str(raw).strip():
         raw, source = None, ""
-        for p in _run_config_candidates():
-            try:
-                if not p.is_file():
-                    continue
-                data = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001 - 配置坏了不该让 import 直接炸
-                continue
-            if isinstance(data, dict) and data.get("eeg_channels") is not None:
-                raw, source = data.get("eeg_channels"), f"{p}"
-                break
+        data = load_run_config()
+        if data and data.get("eeg_channels") is not None:
+            raw, source = data.get("eeg_channels"), "config/run.json"
     if raw is None or not str(raw).strip():
         return CONTRACT_N_EEG, "默认(合同基准 4)"
     try:
@@ -102,6 +109,10 @@ def battery_status_text(raw: str, limit: int = 120) -> str:
     raw = str(raw or "").strip()
     if not raw:
         return "等待 BAT READ 应答"
+    if "cached unavailable" in raw.lower():
+        # 2026-12-07 E3 真机：固件在 EEG 流式期间不给电量，回包只有这句。
+        # 直接说人话，别让现场去猜 "CACHED" 是不是缓存的旧电量。
+        return "固件拒绝：EEG 流式期间不提供电量（IP5356M CACHED unavailable）"
     m = re.search(r"\bread_result\s*=\s*(\d+)", raw, re.I)
     if m:
         return f"非电量字段 read_result={m.group(1)}"
@@ -169,15 +180,31 @@ class Frame:
 # CSV 列定义: 三组分离, 默认只出第一组
 # --------------------------------------------------------------------------
 def _raw_cols() -> list[str]:
-    return [f"fnirs{c}_{w}_raw" for c in range(1, N_FNIRS + 1) for w in FNIRS_WLS]
+    return fnirs_column_names("_raw")
 
 
 def _intensity_cols() -> list[str]:
-    return [f"fnirs{c}_{w}_intensity" for c in range(1, N_FNIRS + 1) for w in FNIRS_WLS]
+    return fnirs_column_names("_intensity")
 
 
 def _od_cols() -> list[str]:
-    return [f"fnirs{c}_{w}_od" for c in range(1, N_FNIRS + 1) for w in FNIRS_WLS]
+    return fnirs_column_names("_od")
+
+
+def eeg_column_names() -> list[str]:
+    """CSV/导出共用的 EEG 列名，通道数只有一个来源。"""
+    return [f"eeg{i}_uv" for i in range(1, N_EEG + 1)]
+
+
+def hb_column_names(prefix: str) -> list[str]:
+    """CSV/导出共用的 ΔHbO/ΔHbR 列名。"""
+    return [f"{prefix}{c}" for c in range(1, N_FNIRS + 1)]
+
+
+def fnirs_column_names(suffix: str) -> list[str]:
+    """CSV/导出共用的 fNIRS 原始/光强/OD 列名。"""
+    return [f"fnirs{c}_{w}{suffix}"
+            for c in range(1, N_FNIRS + 1) for w in FNIRS_WLS]
 
 
 #: S2 CSV 要求 + 其他合同条款点名的列, 只保留这些。
@@ -188,7 +215,7 @@ def _od_cols() -> list[str]:
 #: time_abs_ms 未对时时写空串(不是 0), 与"未标定写空"同一口径。
 REQUIRED_COLUMNS: list[str] = (
     ["timestamp_s", "time_abs_ms", "device_id", "seq", "battery_pct"]
-    + [f"eeg{i}_uv" for i in range(1, N_EEG + 1)]
+    + eeg_column_names()
     + _raw_cols()
     + _intensity_cols()
     + ["event_type", "event_ts"]
@@ -199,8 +226,8 @@ REQUIRED_COLUMNS: list[str] = (
 #: 但不再落盘(用户 2026-11-25 要求 CSV 只保留合同点名列)。
 OPTIONAL_S2_COLUMNS: list[str] = (
     _od_cols()
-    + [f"hbo_{c}" for c in range(1, N_FNIRS + 1)]
-    + [f"hbr_{c}" for c in range(1, N_FNIRS + 1)]
+    + hb_column_names("hbo_")
+    + hb_column_names("hbr_")
 )
 
 #: 交付范围外: 6 列 S8 姿态 + 4 列 S9 指标。默认不写, 由 --extra-cols 打开。

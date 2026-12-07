@@ -47,8 +47,14 @@ sleep_record_*.csv
 sleep_record_*.edf
 sleep_record_*.snirf
 sleep_record_*.xdf
+sleep_record_*.bdf
+sleep_record_*.mat
 verify_center.edf
 verify_center.xdf
+
+# 录制产物目录 (实测数据, 不入库)
+/datarecord/
+/ev1/records/
 
 # 临时草稿 (需求比对过程的中间输出)
 ctx*.txt
@@ -76,3 +82,7 @@ req_check.txt
 /tools/check_refs.py
 /tests/test_claims_discipline.py
 /tests/test_doc_refs.py
+
+# 内部问题清单与自测曲线（本地工作产物，不入库）
+/output/20261202_ev1_questions/
+/output/sim_curve_60s.txt

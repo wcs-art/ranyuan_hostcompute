@@ -6,6 +6,8 @@ import struct
 import time
 from dataclasses import dataclass, field
 
+import contract
+
 from receivers import (
     CMD_SOFT_MARK,
     CMD_SYNC_OUT_CFG,
@@ -20,10 +22,12 @@ SERIAL = "serial"
 NONE = "none"
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_UDP_PORT = 5000
-DEFAULT_TCP_PORT = 5000
-DEFAULT_SERIAL_PORT = "COM6"
-DEFAULT_SERIAL_BAUD = 921600
+#: 默认端口/波特率来自 config/run.json；不再在下行路径另写 COM6@921600。
+_RUN_CFG = contract.load_run_config()
+DEFAULT_UDP_PORT = int(_RUN_CFG.get("port") or 5000)
+DEFAULT_TCP_PORT = int(_RUN_CFG.get("port") or 5000)
+DEFAULT_SERIAL_PORT = str(_RUN_CFG.get("com") or "COM3")
+DEFAULT_SERIAL_BAUD = int(_RUN_CFG.get("baud") or 3_000_000)
 
 UDP_TIMEOUT = 0.15
 TCP_TIMEOUT = 0.2
@@ -150,7 +154,7 @@ class SerialTransport:
 class Sender:
     """下行发送器: UDP → TCP → 串口.
 
-    默认目标 127.0.0.1:5000 与 COM6@921600, 全部可构造期覆盖;
+    默认目标 127.0.0.1:<config.port> 与 <config.com>@<config.baud>, 全部可构造期覆盖;
     也可直接注入三个传输对象(测试用内存假对象), 注入的腿不再走真实 socket/串口.
     """
 

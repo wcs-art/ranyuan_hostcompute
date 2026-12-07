@@ -162,6 +162,55 @@ def test_xdf_has_third_stream_with_derived_channels(tmp_path):
 
 
 # 5 -----------------------------------------------------------------------
+def test_xdf_fnirs_stream_falls_back_to_raw_when_intensity_all_blank(tmp_path):
+    """[规格 S2] 未标定记录的 intensity 20 列全空, XDF 必须退回 raw, 不能全 NaN。
+
+    真机 `sleep_record_20261205_100732.csv` 就是这种: intensity 0/215940 有值、
+    raw 2140/215940 有值。pyxdf 打开时旧代码显示"全部通道均为 NaN"。
+    """
+    import pyxdf
+
+    csv_path = tmp_path / "uncal.csv"
+    w = CsvWriter(csv_path, header=contract.csv_header(optional=True))
+    for i in range(N):
+        t = i / FS
+        fr = contract.Frame(
+            device_id=1, seq=i, t_device_ms=int(t * 1000), t_host_s=t,
+            t_abs_ms=1_763_000_000_000 + int(t * 1000),
+            eeg_uv=[1.0] * 4,
+            fnirs_raw=[[1000.0 + c * 10 + wl for wl in (760, 850)]
+                       for c in range(10)],
+            fnirs_intensity=None,                 # 未标定: 20 列全空
+            od=[0.01 * (c + 1) for c in range(20)],
+            hbo=[0.1] * 10, hbr=[0.05] * 10,
+        )
+        w.write_row(contract.frame_to_row(fr, optional=True))
+    w.close()
+
+    out = tmp_path / "uncal.xdf"
+    export_xdf_from_csv(csv_path, out, fs_eeg=FS)
+    streams, _ = pyxdf.load_xdf(str(out), verbose=False)
+    s = next(x for x in streams if x["info"]["name"][0] == "Aidsleep_fNIRS_1")
+    import numpy as _np
+    data = _np.asarray(s["time_series"], dtype=float)
+    assert data.shape[1] == 20
+    assert _np.isfinite(data).any(), "fNIRS 流不能整条 NaN"
+    labels = [c["label"][0] for c in
+              s["info"]["desc"][0]["channels"][0]["channel"]]
+    assert labels[0] == "raw_760_ch1"
+    assert labels[-1] == "raw_850_ch10"
+
+    # 有标定值时仍优先 intensity, 标签随之切换
+    cal_path = _write_csv(tmp_path / "cal.csv")
+    out2 = tmp_path / "cal.xdf"
+    export_xdf_from_csv(cal_path, out2, fs_eeg=FS)
+    streams2, _ = pyxdf.load_xdf(str(out2), verbose=False)
+    s2 = next(x for x in streams2 if x["info"]["name"][0] == "Aidsleep_fNIRS_1")
+    labels2 = [c["label"][0] for c in
+               s2["info"]["desc"][0]["channels"][0]["channel"]]
+    assert labels2[0] == "intensity_760_ch1"
+
+
 def test_blank_od_columns_are_not_exported_as_zero(tmp_path):
     """[工程纪律] CSV 的 OD 全空时，通用格式不许写 20 列 0 冒充实测。"""
     import h5py

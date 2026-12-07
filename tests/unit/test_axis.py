@@ -144,7 +144,8 @@ def test_replay_does_not_corrupt_sample_rate(mon, tmp_path):
         mon._recv += 1                      # 越过 "样本太少不校准" 的门槛
         src.poll_frames()
         mon._update_rate()
-    assert mon.fs_eeg == 500.0              # 保持构造时的标称值, 不被回放速度覆盖
+    import monitor_14ch
+    assert mon.fs_eeg == monitor_14ch.DEFAULT_EEG_RATE  # 保持配置标称值, 不被回放速度覆盖
 
 
 def _n_points(mon, i):
@@ -915,21 +916,27 @@ def test_fnirs_switch_after_rx_stale_keeps_history(mon):
 
 
 def test_loss_status_shows_single_cumulative_rate(mon):
-    """[规格] 状态栏只显示一个丢包率；累计口径，不显示近500帧窗口。"""
+    """[规格] 状态栏只显示一个丢包率；2026-12-07 起改为瞬时口径。
+
+    用户反馈"丢包率太高"：累计值被启动期一次抖动长期污染，现场没法判断
+    当下还在不在丢。累计值改由 cumulative_loss_text() 提供（悬停可见）。
+    """
     def push(seq):
         mon.push_frame(seq=seq, eeg_uv=[0.0] * 4,
                        hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None)
 
     for seq in (1, 2, 5):          # 5 比 2 多 3，中间缺 2 帧
         push(seq)
-    for seq in range(6, 1003):     # 之后 997 帧连号，把累计值拉低
+    for seq in range(6, 1003):     # 之后 997 帧连号，把窗口里的旧缺口挤出去
         push(seq)
     mon._refresh_status()
     text = mon.lbl.text()
-    # 1000 帧、累计丢 2 帧 -> 2/(2+1000)=0.2%
     assert "累计帧 1000" in text, text
-    assert "丢包率 0.2%" in text, text
+    # 窗口内已无缺口 -> 瞬时 0.0%；累计仍记着丢 2 帧
+    assert "丢包率 0.0%" in text, text
     assert "近500帧丢包" not in text, text
+    assert "累计丢包" in mon.cumulative_loss_text()
+    assert "丢 2" in mon.cumulative_loss_text()
 
     mon.reset_buffers()
     assert mon._recv == 0 and len(mon._loss_window) == 0
@@ -951,7 +958,9 @@ def test_recent_loss_text_only_looks_at_last_second(mon):
     for seq in range(53, 1053):     # 之后 1000 帧连号，把窗口里的旧缺口挤出去
         push(seq)
     assert mon.recent_loss_text() == "瞬时丢包 0.0%", mon.recent_loss_text()
-    assert mon.loss_text() != "丢包率 0.0%", mon.loss_text()   # 累计仍挂着旧账
+    assert mon.loss_text() == "丢包率 0.0%", mon.loss_text()
+    # 累计口径仍挂着旧账，悬停可见
+    assert "丢 50" in mon.cumulative_loss_text()
 
     push(1059)                      # 现在真丢 6 帧
     assert mon.recent_loss_text() == "瞬时丢包 1.2%", mon.recent_loss_text()

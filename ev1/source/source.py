@@ -12,6 +12,55 @@ import device_frame
 import contract
 from receivers import DEFAULT_BAUD
 
+_RUN_CFG = contract.load_run_config()
+DEFAULT_COM = str(_RUN_CFG.get("com") or "")
+DEFAULT_PORT = int(_RUN_CFG.get("port") or 5000)
+
+#: 自动选口时用于识别 USB-UART 的描述关键字。只做候选排序，不猜多个设备。
+_USB_UART_HINTS = ("cp210x", "ch340", "ch9102", "usb to uart", "usb uart",
+                   "usb serial")
+
+
+def resolve_com(preferred: str = "") -> tuple[str, str]:
+    """把配置里的 COM 口预设解析成当前机器上真实存在的口。
+
+    设备换 USB 口后 COM 编号会变，配置里的口名只是"上次用过的"，不能当
+    启动条件。规则：指定口存在就用；不存在且**只有一个**候选才自动选；
+    多个候选宁可交给界面选，也不猜错设备。任何自动切换都返回说明文字，
+    由调用方写日志 —— 失败和降级都必须可见。
+
+    返回 (实际口名, 说明)；说明为空表示按原预设走，无需额外日志。
+    """
+    preferred = str(preferred or "").strip()
+    try:
+        from serial.tools import list_ports
+        ports = [(p.device, str(getattr(p, "description", "") or ""))
+                 for p in list_ports.comports()]
+    except Exception as e:  # noqa: BLE001 - 没装 pyserial 时不能假装口还在
+        return preferred, (f"串口列表不可用({type(e).__name__})，"
+                           f"无法校验预设口 {preferred or '空'}")
+    devices = [d for d, _ in ports]
+    if not devices:
+        return "", (f"未发现任何串口；预设口 {preferred or '空'} 当前不可用，"
+                    "请在界面插好后点「刷新端口」")
+    if preferred and preferred.upper() in [d.upper() for d in devices]:
+        return preferred, ""
+    note = (f"预设串口 {preferred} 当前不存在" if preferred
+            else "配置未预设控制串口")
+    note += f"（本机：{', '.join(devices)}）"
+    if len(ports) == 1:
+        dev, desc = ports[0]
+        return dev, f"{note}；自动选用唯一串口 {dev}（{desc}）"
+    matches = [(d, desc) for d, desc in ports
+               if any(h in desc.lower() for h in _USB_UART_HINTS)]
+    if len(matches) == 1:
+        dev, desc = matches[0]
+        return dev, f"{note}；按 USB-UART 描述自动选用 {dev}（{desc}）"
+    return "", f"{note}；多个候选无法自动判定，请在界面明确选择，避免猜错设备"
+DEFAULT_HOST = str(_RUN_CFG.get("host") or "0.0.0.0")
+DEFAULT_EEG_FS = float(_RUN_CFG.get("eeg_rate_hz") or 1000)
+DEFAULT_FNIRS_FS = float(_RUN_CFG.get("fnirs_rate_hz") or 100)
+
 
 # --------------------------------------------------------------------------
 # 基类
@@ -38,7 +87,7 @@ class Source:
 #: 《燃元PCB上下位机通信20261123》V00R01:279-281）。NACK 只请求这个窗口内的帧，
 #: 更早的缺口请求了也补不回，只会给 2.4G 链路添堵。
 NACK_REPLAY_WINDOW_FRAMES = 64 * 10
-#: 固定延迟(帧)。500 SPS 下 30 帧 = 60 ms = 3 个数据报，够固件穿插重传。
+#: 固定延迟(帧)。按 config 的 EEG 速率折算毫秒（旧注释写死 500 SPS）。
 #: 这里是"恒定延迟"而不是"有缺口才等"：延迟恒定，波形节拍就不会一顿一顿。
 NACK_REPLAY_LATENCY_FRAMES = 30
 #: 时间兜底：链路速率很低或彻底停发时，按时间把已收帧放出去，不能永久扣住。
@@ -62,7 +111,7 @@ class UdpReplayBuffer:
     关键设计：**延迟恒定**，不是"发现缺口才等"。
     旧写法一遇缺口就把后面所有帧扣住、等 250 ms 超时才一次性放出，
     实测 87% 的取帧节拍拿到 0 帧、单拍一次灌 641 帧，现场就是"一卡一卡"。
-    现在缓冲深度恒定在 ``latency_frames`` 帧（500 SPS ≈ 60 ms），每一拍都稳定出帧；
+    现在缓冲深度恒定在 ``latency_frames`` 帧（按 config 的 EEG 速率折算毫秒），每一拍都稳定出帧；
     缺口在这 60 ms 内补到就插回，补不到就直接跳过去往前推，绝不为了等一帧停住波形。
     """
 
@@ -261,7 +310,8 @@ class SimSource(Source):
 
     kind = "sim"
 
-    def __init__(self, eeg_fs: float = 500.0, fnirs_fs: float = 100.0, seed: int = 0):
+    def __init__(self, eeg_fs: float = DEFAULT_EEG_FS,
+                 fnirs_fs: float = DEFAULT_FNIRS_FS, seed: int = 0):
         self.eeg_fs = float(eeg_fs)
         self.fnirs_fs = float(fnirs_fs)
         self._ratio = max(1, int(round(self.eeg_fs / self.fnirs_fs)))
@@ -368,8 +418,9 @@ class RealSource(Source):
 
     kind = "real"
 
-    def __init__(self, port: int = 5000, proto: str = "udp", host: str = "0.0.0.0",
-                 com: str = "COM3", baud: int = DEFAULT_BAUD,
+    def __init__(self, port: int = DEFAULT_PORT, proto: str = "udp",
+                 host: str = DEFAULT_HOST,
+                 com: str = DEFAULT_COM, baud: int = DEFAULT_BAUD,
                  raw_dump: Optional[Union[str, Path]] = None,
                  target_ip: Optional[str] = None,
                  udp_replay: bool = True):
@@ -426,16 +477,20 @@ class RealSource(Source):
         # 会被 Monitor14 当成"序号复位"，丢包窗口和波形都被打乱。
         if self._replay is not None:
             frames = self._replay.feed(frames)
-        if self.proto == "udp" and self.target_ip:
-            # UDP 一包含 10 帧；按包到达的挂钟间隔估计会让 500 SPS 虚高。
-            # 只统计真正出队的帧，补包迟到/重复不能改首末序号。
-            for fr in frames:
-                seq, tick = fr["seq"], fr["t_dev_ms"]
-                if self._first_dev_seq is None:
-                    self._first_dev_seq, self._first_dev_tick = seq, tick
-                elif ((seq - self._last_dev_seq) & 0xFFFFFFFF) > 0x7FFFFFFF:
-                    self._first_dev_seq, self._first_dev_tick = seq, tick
-                self._last_dev_seq, self._last_dev_tick = seq, tick
+        # 所有真机链路都用帧内设备时钟统计帧率：fw100 帧自带 1ms 设备单调时钟，
+        # 比挂钟 (n_frames-1)/(t_last-t_first) 更接近真实采样率。挂钟 span 会被
+        # UI 逐帧处理抖动/成批出队拉长，真机 1000SPS 板卡被显示成 993.9Hz。
+        # 只认真正出队且带有效设备时间的帧；补包迟到/重复不能改首末序号。
+        # t_dev_ms<=0 视为老协议未填设备时间，本帧不进设备时钟口径，回退挂钟。
+        for fr in frames:
+            seq, tick = int(fr["seq"]), int(fr.get("t_dev_ms") or 0)
+            if tick <= 0:
+                continue
+            if self._first_dev_seq is None:
+                self._first_dev_seq, self._first_dev_tick = seq, tick
+            elif ((seq - self._last_dev_seq) & 0xFFFFFFFF) > 0x7FFFFFFF:
+                self._first_dev_seq, self._first_dev_tick = seq, tick
+            self._last_dev_seq, self._last_dev_tick = seq, tick
         if frames:
             self.n_frames += len(frames)
             now = time.time()
@@ -445,8 +500,17 @@ class RealSource(Source):
         return frames
 
     def measured_fps(self) -> float:
-        """实测帧率。帧格式/节拍还没冻结时, 以它为准而不是代码里的假设值。"""
-        if self.proto == "udp" and self.target_ip and self._first_dev_seq is not None:
+        """实测帧率：优先用帧内设备时钟, 没有才回退挂钟。
+
+        设备时钟口径 = 帧序号跨度 / 帧内单调毫秒跨度, 反映设备真实出帧率,
+        与 PC 侧 UI 调度/成批出队无关。旧实现只对 UDP+target_ip 用它,
+        串口链路退回挂钟, 真机 1000SPS 板卡被显示成 993.9Hz —— 现场误判
+        为下位机丢帧, 但同段记录 seq 零缺口、设备时钟算出 998Hz。
+
+        注意这里不把值凑到 1000：设备真发多少就显示多少。要改变真实采样率
+        是下位机固件的事, 上位机只能准确测量, 不能伪造帧或抹平抖动。
+        """
+        if self._first_dev_seq is not None:
             seq_span = (self._last_dev_seq - self._first_dev_seq) & 0xFFFFFFFF
             tick_span = (self._last_dev_tick - self._first_dev_tick) & 0xFFFFFFFF
             if seq_span and tick_span:
@@ -543,7 +607,7 @@ def make_source(kind: str = "real", **kw) -> Source:
             from text_source import TextFileSource
             return TextFileSource(kw["path"])
         from text_source import TextSource
-        return TextSource(com=kw.get("com") or "COM3", baud=kw.get("baud") or DEFAULT_BAUD,
+        return TextSource(com=kw.get("com") or DEFAULT_COM, baud=kw.get("baud") or DEFAULT_BAUD,
                           raw_dump=kw.get("raw_dump"))
     if kind in ("text-file", "textfile"):
         from text_source import TextFileSource
@@ -562,9 +626,9 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
     # 默认 real/serial/fw100: 对应当前固件 USART1 的 100 字节二进制帧。
     # 合成数据必须显式 --source=sim,
     # 避免现场"看到波形在动就以为板子通了"。(2026-11-12)
-    out = {"source": "real", "port": 5000, "proto": "serial", "replay": None,
+    out = {"source": "real", "port": DEFAULT_PORT, "proto": "serial", "replay": None,
            "extra_cols": False, "headless": False,
-           "host": "0.0.0.0", "target_ip": "", "com": "COM3", "baud": DEFAULT_BAUD,
+           "host": DEFAULT_HOST, "target_ip": "", "com": DEFAULT_COM, "baud": DEFAULT_BAUD,
            "raw_dump": None,
            # 帧布局与 ADS1299 增益: 合同 F2 要求折算系数随增益联动, 所以增益必须是配置项
            "protocol": "fw100", "eeg_gain": 24.0, "eeg_vref": 4.5,

@@ -157,7 +157,7 @@ def test_serial_link_line_is_loss_and_battery(win):
 
     原实现把「链路包/解出帧/Hz/丢包率/电量/下位机丢包」横着排一行，现场得
     一行行找才看得到丢包率，和无线不一致（2026-12-01 用户要求统一）。
-    丢包率取累计平均（判链路好坏看平均）；瞬时值只作诊断，放悬停提示与 [LINK] 日志。
+    2026-12-07 用户反馈"丢包率太高"：右下角改为瞬时值，累计移到悬停。
     """
     win.mon._loss_window.clear()
     win.mon._loss_window_lost = 0
@@ -180,12 +180,13 @@ def test_serial_link_line_is_loss_and_battery(win):
     win.source = _Fake()
     win._refresh_link()
     text = win.lbl_link.text()
-    assert text == "丢包率 20.0% | 电量 3%", text
+    assert text == "丢包率 1.0% | 电量 3%", text
     for extra in ("链路", "链路包", "解出帧", "Hz", "下位机", "CRC", "帧头"):
         assert extra not in text, (extra, text)
     tip = win.lbl_link.toolTip()
-    # 瞬时值与回包原文都在提示里，现场能自证这两个数从哪来
+    # 累计值与回包原文都在提示里，现场能自证这两个数从哪来
     assert "瞬时丢包 1.0%" in tip, tip
+    assert "累计丢包 20.0%" in tip, tip
     assert "BAT原文: IP5356M CHARGE DISABLED" in tip, tip
     assert "最近状态查询: BAT READ" in tip, tip
     # 有线也要留诊断日志（10 秒一条），只是不占右下角
@@ -211,12 +212,12 @@ def test_serial_warning_survives_compact_line(win):
     win.source = _Fake()
     win._refresh_link()
     lines = win.lbl_link.text().split("\n")
-    assert lines[0] == "丢包率 0.0% | 电量 88%", lines
+    assert lines[0] == "丢包率 -- | 电量 88%", lines
     assert "解不出帧" in lines[1], lines
 
 
 def test_udp_link_line_only_loss_and_battery(win):
-    """[规格] UDP 右下角只给真机两项：丢包率(累计平均) + BAT READ 电量。"""
+    """[规格] UDP 右下角只给真机两项：丢包率(2026-12-07 起为瞬时) + BAT READ 电量。"""
     win.mon._recv = 998
     win.mon._lost = 2                       # 累计 2/(2+998)=0.2%
     win.mon._loss_window.clear()
@@ -239,7 +240,7 @@ def test_udp_link_line_only_loss_and_battery(win):
     win._refresh_link()
     lines = win.lbl_link.text().split("\n")
     text = lines[0]
-    assert text == "丢包率 0.2% | 电量 95%", lines
+    assert text == "丢包率 0.0% | 电量 95%", lines
     # hdr_bad=1 的告警另起一行保留，不因为精简两字段而消失
     assert "帧头" in lines[1], lines
     for extra in ("链路", "链路包", "解出帧", "下位机", "UDP缓冲", "测试包",
@@ -249,8 +250,9 @@ def test_udp_link_line_only_loss_and_battery(win):
     assert "下位机丢包" not in text
     assert "UDP缓冲 1024KB" in win.lbl_link.toolTip()
     assert "MCU 发送失败 1" in win.lbl_link.toolTip()
-    # 瞬时值只作诊断，不进右下角
+    # 累计值只作诊断，不进右下角
     assert "瞬时丢包 0.0%" in win.lbl_link.toolTip()
+    assert "累计丢包 0.2%" in win.lbl_link.toolTip()
     # 电量必须能追到真实 BAT READ 回包；原文只进悬停提示，不进右下角。
     assert "BAT原文: IP5356M CHARGE STANDBY soc=95%" in win.lbl_link.toolTip()
 
@@ -260,7 +262,7 @@ def test_udp_link_line_only_loss_and_battery(win):
     assert bat_rows == ["[BAT] IP5356M CHARGE STANDBY soc=95%"], log
     diag = [t for t in log if t.startswith("[LINK]")]
     assert len(diag) == 1, log
-    for part in ("丢包率 0.2%", "瞬时丢包", "内核缓冲 1024KB", "本机队列溢出 12",
+    for part in ("丢包率 0.0%", "瞬时丢包", "内核缓冲 1024KB", "本机队列溢出 12",
                  "UDP无效包 5", "CRC错 3", "帧头不符 1", "下位机丢包 4",
                  "重连 2"):
         assert part in diag[0], (part, diag[0])
