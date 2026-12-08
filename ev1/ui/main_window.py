@@ -821,6 +821,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
                 f"解出帧 {frames} | {fps:.1f} Hz")
+        # 队列溢出丢的整包不进解析器，seq 看不到缺口 —— 必须并进丢包口径，
+        # 否则"3177 包只解出 43 帧、溢出 2126 包"现场仍报 0.0%（2026-12-08 实测）。
+        if hasattr(self.mon, "note_queue_dropped"):
+            self.mon.note_queue_dropped(st.get("queue_dropped_bytes", 0))
         # 右下角链路行同步波形区状态栏的丢包口径，现场不用上下来回找。
         loss = self.mon.loss_text() if hasattr(self.mon, "loss_text") else "丢包率 --%"
         base += " | " + loss

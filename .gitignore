@@ -88,3 +88,7 @@ req_check.txt
 # 内部问题清单与自测曲线（本地工作产物，不入库）
 /output/20261202_ev1_questions/
 /output/sim_curve_60s.txt
+
+# 安装包产物与下载缓存（本地交付物，不入库）
+/output/installer/
+/tools/_installer/

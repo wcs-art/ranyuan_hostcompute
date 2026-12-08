@@ -1,7 +1,7 @@
 """S2「数据存储」代码层 + 功能层验收自检（[E1] 本机自测，非真机、非第三方 GUI 工具本体）。
 
 逐项对应合同 S2 六条测试点（用户 2026-11-24 截图原文）：
-  ① CSV 必需列（时间戳/4×EEG µV/20×fNIRS 原始码值/换算光强）；未标定的地方留空
+  ① CSV 必需列（时间戳/4×EEG µV/20×fNIRS 原始码值/暗修正 ADC 光强）；占位/非正点留空
   ② CSV 可选存 OD 与 ΔHbO/ΔHbR，按通道分开存
   ③ 换算系数随协议交付，甲方凭系数从原始码值独立复算，跟 CSV 对得上
   ④ EDF/BDF 导出，回读通道数/采样率/时长
@@ -66,10 +66,11 @@ def test_s2_1a_csv_required_columns_present(tmp_path):
     assert not missing, f"S2① 缺列: {missing}"
 
 
-def test_s2_1b_uncalibrated_intensity_blank(tmp_path):
-    """[规格 S2①] 实际录制路径未标定时 20 列 intensity 必须留空。
+def test_s2_1b_uncalibrated_intensity_is_adc_dark_corrected(tmp_path):
+    """[文档 §3.1] 未标定时 intensity 写暗修正 ADC，不乘 lux_per_lsb。
 
-    走按钮/帧推送路径，不再模拟 _rec_row 的旧写法。
+    验收标准 S2① 原文「换算光强/光功率密度」用户已确认可再改；算法口径
+    以 fnirs_760_850_HbO_HbR.docx §3.1 为准：I=Raw-Dark，单位 ADC。
     """
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     QtWidgets = pytest.importorskip("PyQt5.QtWidgets")
@@ -84,6 +85,9 @@ def test_s2_1b_uncalibrated_intensity_blank(tmp_path):
     for i in range(3):
         w.push_frame(i, [1.0, 2.0, 3.0, 4.0], [0.0] * 10, [0.0] * 10,
                      raw=[1000.0 + i for _ in range(20)])
+    # §3.1：修正后 <=0 的点无效，必须留空，不能写 0 或钳制成曲线。
+    w.push_frame(3, [1.0, 2.0, 3.0, 4.0], [0.0] * 10, [0.0] * 10,
+                 raw=[-27.0] * 20)
     w.btn_record.setChecked(False)
 
     path = w._csv_path
@@ -91,9 +95,17 @@ def test_s2_1b_uncalibrated_intensity_blank(tmp_path):
         rows = list(csv.DictReader(f))
     cols = [c for c in rows[0] if c.endswith("_intensity")]
     assert len(cols) == 20
-    assert all(r[c] == "" for r in rows for c in cols), (
-        "未标定时实际写入了光强，不能把 raw×占位系数冒充光功率密度"
-    )
+    for row in rows:
+        seq = int(row["seq"])
+        if seq < 0:          # 墙钟占位行, 不是采样帧
+            continue
+        if seq == 3:
+            assert all(row[c] == "" for c in cols), "负码点必须留空"
+        else:
+            want = 1000.0 + int(row["seq"])
+            assert all(float(row[c]) == pytest.approx(want) for c in cols), (
+                "intensity 必须是 §3.1 的暗修正 ADC，不是 lux/占位系数"
+            )
     path.unlink(missing_ok=True)
 
 

@@ -34,7 +34,6 @@ ROOT = _app_dir()
 LOG_DIR = ROOT / "logs"
 def _load_run_config() -> dict:
     """读 config/run.json 作为默认参数, 让"双击 exe"也能连真机。
-
     优先级: 命令行参数 > config/run.json > 内置默认值。
     打包后先找 exe 旁边的 config/, 再退回包内自带的那份。
     """
@@ -84,19 +83,14 @@ def popup(title: str, msg: str) -> None:
     except Exception:  # noqa: BLE001 - 非 Windows 或无 GUI 时忽略
         pass
 
-
 def install_crash_hook() -> None:
     """兜底: 未捕获异常写日志 + 弹窗, 而不是静默退出。"""
-
     def _hook(exc_type, exc, tb):
         text = "".join(traceback.format_exception(exc_type, exc, tb))
         log("[CRASH] 未捕获异常:\n" + text)
         popup("上位机异常退出", f"{exc_type.__name__}: {exc}\n\n详细日志: {_log_file()}")
         sys.__excepthook__(exc_type, exc, tb)
-
     sys.excepthook = _hook
-
-
 def _run_dry_headless(src) -> int:
     """脱机回放: 不开窗口, 只统计帧数/序号连续性。B1 脱机门禁的入口。"""
     import time as _t
@@ -126,8 +120,6 @@ def _run_dry_headless(src) -> int:
     print(f"[dry] 序号断点  : {gaps}")
     print(f"[dry] 耗时      : {dt*1000:.1f} ms")
     return 0 if n > 0 else 2
-
-
 def _run_internal_export_worker(spec_path: str, result_path: str) -> int:
     """独立进程导出入口：GUI 用 QProcess 调起，避免 CPU/GIL 拖停波形。
 

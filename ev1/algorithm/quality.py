@@ -11,13 +11,36 @@ SAT_LUX = 60000.0           # fNIRS光强饱和上限(待甲方确认)
 DARK_LUX = 50.0             # 暗噪声基线下限(待甲方确认)
 DARK_SIGMA_K = 3.0          # 暗判据 μ_dark + k·σ_dark 的 k(文档未给, 待定标)
 
-def eeg_contact(eeg_uv: np.ndarray, impedance_kohm: Optional[np.ndarray] = None) -> list[str]:
-    """返回每导联状态: 好/接触差/坏道."""
+#: ADS1299 24bit 补码的满量程码值绝对值(0x800000 = 负满量程)。
+#: 现场 2026-12-08：EEG1 恒为 ADC 0x800000(折算后约 -187.5µV)，
+#: 旧判据只看 RMS>1.0，这种"恒定满量程"反而被判成"好"。
+ADC_FULL_SCALE_CODE = 1 << 23
+#: 判定饱和的余量：码值达到满量程的 99.9% 就算顶格。
+#: 不取 100%，因为折算回 µV 再比会引入浮点误差，正好等于满量程时可能漏判。
+RAIL_FRACTION = 0.999
+
+
+def eeg_contact(eeg_uv: np.ndarray, impedance_kohm: Optional[np.ndarray] = None,
+                uv_per_lsb: Optional[float] = None) -> list[str]:
+    """返回每导联状态: 好 / 接触差 / 坏道 / 饱和。
+
+    uv_per_lsb 给定时才判饱和：把满量程码值折算成 µV 与实测峰值比。
+    不给(文本链路、单位未定)就不判 —— 那条链路的值域和 µV 差上千倍，
+    拿满量程阈值去套会全判成饱和。
+    """
     out = []
     for i, v in enumerate(np.atleast_2d(eeg_uv)):
         if impedance_kohm is not None and impedance_kohm[i] > IMPEDANCE_BAD_KOHM:
             out.append("坏道"); continue
-        rms = float(np.sqrt(np.mean(v**2)))
+        a = np.asarray(v, dtype=float).reshape(-1)
+        a = a[np.isfinite(a)]          # 丢包缺口补的是 NaN，不能算进峰值/RMS
+        if a.size == 0:
+            out.append("接触差"); continue
+        if uv_per_lsb is not None and uv_per_lsb > 0:
+            rail_uv = ADC_FULL_SCALE_CODE * float(uv_per_lsb) * RAIL_FRACTION
+            if float(np.max(np.abs(a))) >= rail_uv:
+                out.append("饱和"); continue
+        rms = float(np.sqrt(np.mean(a**2)))
         out.append("好" if rms > 1.0 else "接触差")
     return out
 

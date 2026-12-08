@@ -2,6 +2,7 @@
 from __future__ import annotations
 import sys, time, math, numpy as np
 from collections import deque
+from typing import Optional
 from PyQt5 import QtWidgets, QtCore, QtGui
 import pyqtgraph as pg
 
@@ -58,6 +59,31 @@ REC_IDLE = "idle"           # ● 开始记录
 REC_RUNNING = "recording"   # ● 记录中（再点一次=结束记录）
 REC_DONE = "done"           # ✓ 已结束记录（短暂确认后回到 idle）
 REC_DONE_MS = 1800
+
+
+def _current_uv_per_lsb() -> Optional[float]:
+    """当前生效的电极端 µV/LSB（单一事实源：device_frame）。
+
+    质量判据要拿满量程码值折算成 µV 才能比，不能在界面里另算一份增益。
+    device_frame 导入失败时返回 None = 不判饱和（宁可漏报也不误杀全部通道）。
+    """
+    try:
+        import device_frame
+        v = float(device_frame.EEG_GAIN_UV_PER_LSB)
+        return v if v > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _current_frame_len() -> Optional[int]:
+    """当前帧长（字节），用于把队列溢出的字节数折算成丢帧数。"""
+    try:
+        import device_frame
+        v = int(device_frame.get_layout().frame_len)
+        return v if v > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
 
 class _MinZoomViewBox(pg.ViewBox):
     """滚轮只缩放 X 轴时间；上滚/下滚每格都生效，不再有最小窗拦截。
@@ -842,6 +868,12 @@ class Monitor14(QtWidgets.QMainWindow):
         self._gap_filled = 0           # 已补进缓冲的丢帧缺口点数（时间轴连续性）
         self._gap_truncated = 0       # 超过 _GAP_FILL_MAX 未补的缺口点数（失败必须可见）
         self._GAP_FILL_MAX = _GAP_FILL_MAX
+        #: 接收队列溢出折算出的丢帧数。队列丢的整包不进解析器，seq 看不到缺口，
+        #: 不并进丢包率就会把"成片丢数据"报成 0.0%（2026-12-08 现场实测）。
+        self._queue_dropped_frames = 0
+        self._queue_dropped_bytes_seen = 0
+        self._queue_dropped_window = 0    # 窗口内的溢出丢帧数（随窗口滚动）
+        self._queue_dropped_pending = 0   # 还没并入窗口的溢出丢帧数
         self._writer = None; self._csv_path = None; self._n_saved = 0
         self._t0 = time.time()
         self._rec_state = REC_IDLE
@@ -1649,7 +1681,7 @@ class Monitor14(QtWidgets.QMainWindow):
             fields[key] = le
 
         add("lux_per_lsb", "lux_per_lsb (lux/LSB)", opt.get("lux_per_lsb"),
-            "原始码值→光强定标系数；留空=未定标，CSV 光强列不写")
+            "原始码值→绝对光强/光功率密度定标系数；留空=未定标。CSV intensity 列按 §3.1 写暗修正 ADC，不用此系数")
         add("dark_760", "暗电流 Dark760 (ADC)", opt["dark_760"],
             "文档 §3.1：遮光测得的 760nm 暗电流；当前默认是调试值 0")
         add("dark_850", "暗电流 Dark850 (ADC)", opt["dark_850"],
@@ -1908,6 +1940,17 @@ class Monitor14(QtWidgets.QMainWindow):
                 return v
             return [x if ok else None for ok, x in zip(m, v)]
 
+        # 文档 fnirs_760_850_HbO_HbR.docx §3.1：I = Raw - Dark，单位仍是 ADC。
+        # 验收标准 S2① 的"换算光强"按这条口径落盘；lux_per_lsb 属于绝对
+        # 光功率密度定标，系数未交付，不参与这一列，也不把 ADC 冒充 mW/cm²。
+        # §3.1 同时要求修正后 <=0 的点无效：占位帧/非正/NaN/Inf 写 None。
+        intensity = derive.dark_correct(np.asarray(raw20, dtype=float))
+        intensity_ok = np.isfinite(intensity) & (intensity > 0)
+        if real_now is not None:
+            intensity_ok &= np.repeat(np.asarray(real_now, dtype=bool), 2)
+        intensity_out = [round(float(v), 4) if ok else None
+                         for v, ok in zip(intensity, intensity_ok)]
+
         fr = contract.Frame(
             # 合同 F2 要求"支持上位机区分 ≥8 台设备同时在线" —— 必须写帧头里的真实编号,
             # 不能写死 1: 两台设备同时录制会混成一份无法分辨的记录。
@@ -1916,11 +1959,7 @@ class Monitor14(QtWidgets.QMainWindow):
             t_host_s=t, t_abs_ms=int(ts_abs_ms or 0),
             eeg_uv=[float(v) for v in (eeg_uv or [])],
             fnirs_raw=contract.unnest_raw(raw20),
-            # 光强列只在"能换算成物理量"时才写：固件原始码(fnirs_version>0)、
-            # 或 lux_per_lsb 未定标时，一律留空 —— 拿占位系数乘出来的数不是实测光强。
-            fnirs_intensity=(None if (self.fnirs_version or
-                                      not getattr(self, "optical_calibrated", False)) else
-                             [round(v*self.lux_per_lsb, 4) for v in raw20]),
+            fnirs_intensity=intensity_out,
             od=list(getattr(self, "_last_od", None) or []) or None,   # 已建基线即写真值
             hbo=_by_ch(hbo),
             hbr=_by_ch(hbr),
@@ -2056,9 +2095,12 @@ class Monitor14(QtWidgets.QMainWindow):
             all_placeholder = bool(ph is not None and ph.all())
             if (lv is not None and not any(lv) and not all_placeholder
                     and self.n_rawpair_invalid > 0):
+                # 文档 §7：非正/NaN/Inf 要报具体原因，不能只说"无有效值"。
+                reason = ("信号非正" if getattr(self, "n_signal_nonpositive", 0) > 0
+                          else "无有效值")
                 return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
                         f"{contract.N_FNIRS}"
-                        f"（{tag}：无有效值，未解算×{self.n_rawpair_invalid}）")
+                        f"（{tag}：{reason}，未解算×{self.n_rawpair_invalid}）")
             if self.n_all_zero_raw > 0:
                 return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
                         f"{contract.N_FNIRS}"
@@ -2079,6 +2121,8 @@ class Monitor14(QtWidgets.QMainWindow):
             bits.append(f"质控排除{self.n_mbll_masked}")
         if getattr(self, "n_motion", 0) > 0:
             bits.append(f"运动疑似{self.n_motion}")
+        if getattr(self, "n_signal_nonpositive", 0) > 0:
+            bits.append(f"信号非正×{self.n_signal_nonpositive}")
         if getattr(self, "n_derive_error", 0) > 0:
             bits.append(f"解算异常{self.n_derive_error}")
         return f"正常({'、'.join(bits)})" if bits else "正常"
@@ -2130,8 +2174,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self._light_valid = None
         self._slot_real_now = None
         self._slot_placeholder = None
-        if (firmware_fnirs and raw is not None and
-                (fnirs_new or derive.default_params().input_mode == "dod_direct")):
+        # 2026-12-08 折中：intensity 口径也不再丢非新帧的 raw。现场板子 ~90%
+        # 帧 bit0=0，旧逻辑把 raw 置 None 导致界面无曲线；基线和因果滤波的推进
+        # 仍由下面 new_sample=(fnirs_new) 门控，重复值不会污染状态。
+        if firmware_fnirs and raw is not None:
             values = np.asarray(raw, dtype=float).reshape(contract.N_FNIRS, len(contract.FNIRS_WLS))
             real_pair = np.all(np.isfinite(values) & (values != 0.0), axis=1)
             # E3 2026-12-05 真机抓帧（COM3@3M，8098 帧/8s）：
@@ -2161,8 +2207,15 @@ class Monitor14(QtWidgets.QMainWindow):
                     self.n_all_zero_raw += 1
                 self._light_valid = np.isfinite(corrected_pair).all(axis=1) & ch_mask
             else:
-                # 文档 §1.1：两个波长都 >0 才算合法 PD 光强。
+                # 文档 §3.1：暗修正后两路都必须 >0，<=0 当前点无效不能取对数；
+                # §7 状态码"信号非正、NaN、Inf 或溢出"。非正帧不画、CSV 留空，
+                # 计数只用于状态栏说明原因，绝不钳制成合法值。
                 self._light_valid = np.all(corrected_pair > 0, axis=1) & ch_mask
+                n_nonpos = int(np.count_nonzero(
+                    (~np.all(corrected_pair > 0, axis=1)) & ch_mask))
+                if n_nonpos:
+                    self.n_signal_nonpositive = (
+                        getattr(self, "n_signal_nonpositive", 0) + n_nonpos)
             # 失败必须可见，但"没送新采样"不是失败：整帧全零占位（bit0=0）不计数，
             # 否则 ~90% 的帧都会给 n_rawpair_invalid +1，状态栏在"无有效值"和
             # "正常"之间按帧来回跳 —— 这本身就是闪烁的一部分。
@@ -2215,10 +2268,19 @@ class Monitor14(QtWidgets.QMainWindow):
                 # 序号段断了，窗口里的旧缺口不再代表当前链路，整体作废
                 self._loss_window.clear()
                 self._loss_window_lost = 0
+                self._queue_dropped_window = 0
         self._seq_last = seq; self._recv += 1
+        # 队列溢出攒下的丢帧数在这一帧并入窗口，之后随窗口滚出去 ——
+        # 丢包率是"最近 500 帧"的瞬时口径，累计值留在 cumulative_loss_text()。
+        q_pending = int(getattr(self, "_queue_dropped_pending", 0))
+        if q_pending:
+            self._queue_dropped_pending = 0
+            self._queue_dropped_window = (
+                int(getattr(self, "_queue_dropped_window", 0)) + q_pending)
         if len(self._loss_window) == self._loss_window.maxlen:
             self._loss_window_lost -= self._loss_window[0][1]
-        self._loss_window.append((int(seq), lost_delta))
+            self._queue_dropped_window -= int(self._loss_window[0][2])
+        self._loss_window.append((int(seq), lost_delta, q_pending))
         self._loss_window_lost += lost_delta
         # 样本计数只增不减(缓冲区是滚动的)，横轴的绝对秒数由它推出。
         # 丢帧时必须把缺口补进缓冲：横轴是 ids/fs，丢 N 帧却只推进 1 个点，
@@ -2377,7 +2439,11 @@ class Monitor14(QtWidgets.QMainWindow):
                 if n_real <= 0:
                     self.eeg_quality = ["--"] * self.n_eeg
                 else:
-                    q = eeg_contact(self.buf_eeg[:, -n_real:])
+                    # 饱和判据要满量程 µV 阈值：只有做过增益折算的链路才有，
+                    # 文本链路(原始值/单位未定)传 None，不判饱和。
+                    uv_lsb = (None if getattr(self, "unit_unknown", False)
+                              else _current_uv_per_lsb())
+                    q = eeg_contact(self.buf_eeg[:, -n_real:], uv_per_lsb=uv_lsb)
                     # 本帧没带这一路 EEG（文本链路只传 1 路）就写 "--"，
                     # 不能拿补 0 的通道去判质量。
                     self.eeg_quality = [q[i] if self._ch_ok[i] else "--"
@@ -2408,11 +2474,52 @@ class Monitor14(QtWidgets.QMainWindow):
             self._refresh_status()
 
     def _window_loss_rate(self):
-        """最近 LOSS_WINDOW_FRAMES 帧的丢包率；窗口还没填满也按已有帧算。"""
+        """最近 LOSS_WINDOW_FRAMES 帧的丢包率；窗口还没填满也按已有帧算。
+
+        口径必须含队列溢出：被丢的包根本不进解析器，seq 序列看不到缺口，
+        只按 seq 算会把"正在成片丢数据"报成 0.0%（2026-12-08 现场实测：
+        3177 包只解出 43 帧、溢出 2126 包，丢包率仍显示 0.0%）。
+
+        溢出必须按**窗口增量**并入，不能用累计值：累计值除进 500 帧窗口
+        会让分子远大于分母（1993/(1993+500)=79.9%），而且永远降不下来。
+        """
         n = len(self._loss_window)
-        if n == 0:
+        q = int(getattr(self, "_queue_dropped_window", 0))
+        if n == 0 and q == 0:
             return None
-        return self._loss_window_lost / (self._loss_window_lost + n)
+        lost = self._loss_window_lost + q
+        return lost / (lost + n)
+
+    def note_queue_dropped(self, dropped_bytes: int) -> None:
+        """把接收队列溢出的累计字节数折算成丢帧数，并入丢包口径。
+
+        dropped_bytes 是接收器的**累计**值（只增不减），这里自己记增量，
+        重复调用不会重复累加。队列溢出丢的是整包，包里可能含多帧；
+        按帧长向下取整折算，是保守估计（宁可少报，不虚报）。
+        帧长取不到就不折算，只留日志计数。
+
+        折算出的帧数先进 pending，push_frame 时才计入窗口 —— 丢包率是
+        "最近 500 帧"的瞬时口径，累计值只能进累计文案。
+        """
+        try:
+            total = int(dropped_bytes or 0)
+        except (TypeError, ValueError):
+            return
+        seen = int(getattr(self, "_queue_dropped_bytes_seen", 0))
+        if total <= seen:          # 首次为 0；换源后计数器归零也走这里
+            self._queue_dropped_bytes_seen = total
+            return
+        self._queue_dropped_bytes_seen = total
+        fl = _current_frame_len()
+        if not fl:
+            return
+        frames = (total - seen) // fl
+        if frames <= 0:
+            return
+        self._queue_dropped_frames = (
+            int(getattr(self, "_queue_dropped_frames", 0)) + frames)
+        self._queue_dropped_pending = (
+            int(getattr(self, "_queue_dropped_pending", 0)) + frames)
 
     def loss_text(self) -> str:
         """丢包率文案唯一出处：只显示最近 LOSS_WINDOW_FRAMES 帧的瞬时缺口率。
@@ -2420,14 +2527,28 @@ class Monitor14(QtWidgets.QMainWindow):
         2026-12-07 用户反馈"丢包率太高"：原来这里显示开机以来累计平均，一次
         启动抖动就能让数值长期挂着高位，现场没法判断"现在还在不在丢"。
         累计值移到悬停/tooltip（cumulative_loss_text），状态栏只看当下链路。
+
+        2026-12-08 起并入队列溢出（note_queue_dropped），否则溢出丢的包
+        不产生 seq 缺口，"0.0%" 会骗人。
         """
         w = self._window_loss_rate()
-        return "丢包率 --" if w is None else f"丢包率 {w:.1%}"
+        base = "丢包率 --" if w is None else f"丢包率 {w:.1%}"
+        # 只在窗口内真有溢出时才标注。瞬时已回 0 还挂着历史累计数，
+        # 现场会误以为"此刻还在丢"；历史账目在 cumulative_loss_text() 里。
+        q = int(getattr(self, "_queue_dropped_window", 0))
+        return f"{base}（窗口内队列溢出 {q} 帧）" if q else base
 
     def cumulative_loss_text(self) -> str:
-        """开机以来累计 seq 缺口率：只用于悬停诊断，不进状态栏主行。"""
-        cumulative = self._lost / max(1, self._lost + self._recv)
-        return f"累计丢包 {cumulative:.1%}（丢 {self._lost} / 收 {self._recv}）"
+        """开机以来累计丢包率：只用于悬停诊断，不进状态栏主行。
+
+        分子含队列溢出折算的帧数；两个来源分开列出，现场能分清是链路丢的
+        还是本机队列丢的（后者要关导出/减界面卡顿，不是换 WiFi）。
+        """
+        q = int(getattr(self, "_queue_dropped_frames", 0))
+        total_lost = self._lost + q
+        cumulative = total_lost / max(1, total_lost + self._recv)
+        return (f"累计丢包 {cumulative:.1%}（seq 缺口丢 {self._lost} / 收 {self._recv}"
+                f"；队列溢出折算 {q} 帧）")
 
     def recent_loss_text(self) -> str:
         """瞬时丢帧率：最近 LOSS_WINDOW_FRAMES 帧的 seq 缺口率，时长按实测帧率换算。
@@ -2500,8 +2621,8 @@ class Monitor14(QtWidgets.QMainWindow):
         if self._quality_error:
             self.lbl_quality.setText(line + f"<br><span style='color:#c62828'>{self._quality_error}</span>")
             return
-        # S3: 暗噪声基线（每通道中位光强）。未标定时显示原始码值并明确
-        # CSV intensity 留空；已标定时才显示 lux 换算结果和真实系数。
+        # S3: 暗噪声基线（每通道中位光强）。未标定时显示原始码值；
+        # CSV intensity 按文档 §3.1 写暗修正 ADC，不乘 lux_per_lsb。
         if self._fnirs_levels:
             if getattr(self, "optical_calibrated", False):
                 med = " ".join(f"{i+1}:{v[1]*self.lux_per_lsb:.0f}"
@@ -2512,7 +2633,7 @@ class Monitor14(QtWidgets.QMainWindow):
                 med = " ".join(f"{i+1}:{v[1]:.0f}"
                                for i, v in enumerate(self._fnirs_levels))
                 line += ("<br><span style='color:#8e8e8e'>暗噪声基线(中位, 原始码值; "
-                         f"光强未标定, CSV intensity 留空): {med}</span>")
+                         f"CSV intensity=暗修正 ADC): {med}</span>")
         self.lbl_quality.setText(line)
 
     def reset_buffers(self):
@@ -2554,6 +2675,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self._loss_window_lost = 0
         self._gap_filled = 0
         self._gap_truncated = 0
+        self._queue_dropped_frames = 0   # 换源后队列溢出计数归零，不带上一条链路的账
+        self._queue_dropped_bytes_seen = 0
+        self._queue_dropped_window = 0
+        self._queue_dropped_pending = 0
         self._ui_max_batch = 0
         self._n_eeg = 0               # 换源后绝对时间从 0 重新算
         self._n_fn = 0

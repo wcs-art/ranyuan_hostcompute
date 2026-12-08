@@ -186,7 +186,7 @@ def test_quality_panel_shows_dark_noise_baseline(app):
     assert len(w._fnirs_levels) == 10
     text = w.lbl_quality.text()
     assert "暗噪声基线" in text, f"界面上没有基线读数: {text[:200]}"
-    assert "光强未标定, CSV intensity 留空" in text, "未标定时必须显式提示 CSV 留空"
+    assert "CSV intensity=暗修正 ADC" in text, "必须显式提示 intensity 列口径"
 
 
 def test_lux_coefficient_has_single_source(app):

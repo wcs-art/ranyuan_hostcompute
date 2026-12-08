@@ -159,7 +159,7 @@ class Frame:
     t_abs_ms: int = 0                     # 设备侧绝对时间(Unix ms, 对时后有效; 0=未对时)
     eeg_uv: list[float] = field(default_factory=list)          # 4 路, 已折算 uV
     fnirs_raw: list[list[int]] = field(default_factory=list)   # [10][2], 原始码值
-    fnirs_intensity: Optional[list[float]] = None              # 20 路光强, None=未标定
+    fnirs_intensity: Optional[list[float]] = None              # 20 路暗修正 ADC 光强(文档 §3.1), None=无效/占位; 光功率密度需另一定标系数
     od: Optional[list[float]] = None                           # 20 路光密度, None=未算
     hbo: Optional[list[float]] = None                          # 10 通道 dHbO
     hbr: Optional[list[float]] = None                          # 10 通道 dHbR
@@ -283,15 +283,10 @@ def frame_to_ui_dict(fr: Frame) -> dict:
     tests/test_contract.py 用 ast 解析 push_frame 签名做交叉校验:
     本函数改了键、或 push_frame 改了形参名, 测试立刻红。
     """
+    # 2026-12-08 折中：intensity 口径也不再因 bit0=0 丢掉 raw。现场板子 ~90%
+    # 的帧 flags=2(bit0=0)，旧逻辑把所有 raw 置 None 导致界面无曲线；基线与
+    # 因果滤波的推进在 push_frame 里仍由 fnirs_new 门控，重复值不会污染状态。
     raw = _flatten_raw(fr.fnirs_raw)
-    if fr.fnirs_version and not fr.fnirs_new:
-        # 用户 2026-12-04 指定 dod_direct 口径：不能因为固件没置 bit0
-        # 就把两路字段扔掉。现场板子当前 flags=2(bit0=0)，旧逻辑会把
-        # 所有 raw 置 None，界面必然“无数据”，即使字段里有值也看不到。
-        # 文档合规的 intensity 口径仍只认新采样帧，避免重复/PD 保持值。
-        from derive import default_params
-        if default_params().input_mode != "dod_direct":
-            raw = None
     return {
         "device_id": int(fr.device_id),
         "seq": fr.seq,

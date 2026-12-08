@@ -7,26 +7,27 @@
     "display_placeholder": 1.0,
     "dark_760": 0.0,
     "dark_850": 0.0,
-    "input_mode": "dod_direct",
-    "note": "积分球定标未做。display_placeholder 只供界面把原始码值显示出来，不作为 lux 写入 CSV；未标定时 CSV intensity 列必须留空。dark_760/dark_850 是文档 §3.1 暗电流（ADC 单位），默认是调试值 0，正式使用前必须用遮光实测值替换。input_mode=dod_direct 是用户 2026-12-04 指定：用 ΔOD≈(I0-I)/|I0| 把下位机两路波长字段线性近似成 ΔOD，允许负值，不取 log10；此口径不符合文档 §1.1 光强输入定义，只作趋势显示，界面必须显式标注。"
+    "input_mode": "intensity",
+    "note": "积分球定标未做。display_placeholder 只供界面显示，不作为 lux 写入 CSV；lux_per_lsb 未定标只影响绝对光功率密度，不再让 CSV intensity 列留空。2026-12-08 17:12 按文档 §3.1 将 CSV 20 列 intensity 改为暗修正后 ADC 光强 I=Raw-Dark（dark_760/dark_850 默认调试值 0，正式使用前须遮光实测替换），占位帧和非正/NaN/Inf 点留空；验收标准 S2① 原文为「换算光强/光功率密度」，用户 2026-12-08 确认验收文字可再改，先把光强列按 §3.1 落盘，光功率密度定标系数仍作为待交付资料，不把 ADC 冒充 mW/cm²。历史留痕：2026-12-04 曾按用户指定设为 dod_direct（ΔOD≈(I0-I)/|I0| 线性近似、允许负值、非文档口径）；2026-12-08 改回 intensity 并严格走 §3.3 log10(I0/I)；同日曾加 od_floor_ratio 有界钳制，因违背 §3.1 第27行「≤0 无效、不能取对数」已撤销，非正点返回 NaN。"
   },
   "mbll": {
-    "status": "confirmed_by_partner",
-    "source": "Prahl / Scholkmann & Wolf；VR002 未给数值表",
-    "e_hbo_760": 1.4866,
-    "e_hbr_760": 3.8437,
-    "e_hbo_850": 2.5264,
-    "e_hbr_850": 1.798,
-    "dpf_760": 5.6835,
-    "dpf_850": 4.6213,
+    "status": "values_filled_pending_partner_confirmation",
+    "source": "fnirs_760_850_HbO_HbR.docx §5 默认调试值（ε=0.586/1.548/1.058/0.691 mM^-1·cm^-1；原文注明正式使用前须替换为经确认数据）",
+    "e_hbo_760": 0.586,
+    "e_hbr_760": 1.548,
+    "e_hbo_850": 1.058,
+    "e_hbr_850": 0.691,
+    "dpf_760": 6.0,
+    "dpf_850": 6.0,
     "src_det_cm": 3.0,
-    "dpf_source": "Scholkmann & Wolf 2013: DPF(λ,A) = 223.3 + 0.05624*A^0.8493 - 5.723e-7*λ^3 + 0.001245*λ^2 - 0.9025*λ",
-    "dpf_age_years": 10.0,
+    "dpf_source": "fnirs_760_850_HbO_HbR.docx §5 默认调试值 6.0/6.0；§8 验证向量 HbO=11.6253µM / HbR=6.40275µM 即在此参数下给出",
+    "dpf_age_years": null,
     "dpf_wavelengths_nm": [
       760.0,
       850.0
     ],
-    "dpf_calibrated_at": "2026-12-04T10:45:31"
+    "dpf_calibrated_at": "2026-12-08T16:31:00",
+    "change_note": "2026-12-08 16:31 按用户决定 A：ε 从 Prahl 系（1.4866/3.8437/2.5264/1.798）回退为甲方文档 §5 默认调试值，DPF 从 50 岁公式值（6.8455/5.7832）回退为文档 §5 默认 6.0/6.0。依据：fnirs_760_850_HbO_HbR.docx §5/§8；回退后 §8 验证向量本机复算 HbO=11.6253 / HbR=6.4027 µM 与文档参考值一致（E1）。dpf_age_years 置 null 表示当前 DPF 非年龄公式产出；年龄公式仍保留在 dpf_model 段，可随时按受试者重新标定。两套数值均非甲方确认值，状态仍为待确认。"
   },
   "dpf_model": {
     "status": "reference_formula_not_active",
