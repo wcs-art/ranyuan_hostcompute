@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Optional
 
-CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
+CONFIG_DIR = (Path(sys.executable).resolve().parent / "ev1" / "config"
+              if getattr(sys, "frozen", False)
+              else Path(__file__).resolve().parents[1] / "config")
 CALIBRATION_FILE = CONFIG_DIR / "fnirs_calibration.json"
 PROBE_FILE = CONFIG_DIR / "probe_coordinates.json"
 

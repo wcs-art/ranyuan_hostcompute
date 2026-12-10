@@ -100,6 +100,10 @@ class LinkError(RuntimeError):
     """链路打开失败。message 是给现场看的中文原因。"""
 
 
+class CommandTimeoutError(LinkError):
+    """命令已发送，但固件未在限定时间内确认。"""
+
+
 class ChargeLockError(LinkError):
     """固件明确拒绝 EEG 传输，因为充电禁传正在生效。"""
 
@@ -197,6 +201,8 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
             return bytes(received)
         if b"ERR DEVICE" in received:
             raise LinkError(f"固件拒绝 {command}: {bytes(received[-160:])!r}")
+        if command.startswith("FNIRS ") and b"ERR FNIRS" in received:
+            raise LinkError(f"固件拒绝 {command}: {bytes(received[-160:])!r}")
         if b"ERR EEG UART blocked by charge lock" in received or \
                 b"ERR EEG OUTPUT UDP result=6" in received:
             raise ChargeLockError("充电禁传正在生效")
@@ -207,9 +213,9 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
             line = received.split(b"CHARGE OFF result=", 1)[1].split(b"\n", 1)[0].strip()
             raise LinkError(f"CHARGE OFF 未实际生效 (result={line.decode('ascii', 'replace')})；请检查电源管理芯片")
         del received[:-4096]
-    raise LinkError(f"{command} 已发送，但 {timeout_s:g}s 内没有收到固件确认"
-                    f"（期间收到 {total_bytes} 字节，尾部原文: {bytes(received[-160:])!r}）；"
-                    "请检查控制串口和波特率")
+    raise CommandTimeoutError(f"{command} 已发送，但 {timeout_s:g}s 内没有收到固件确认"
+                              f"（期间收到 {total_bytes} 字节，尾部原文: {bytes(received[-160:])!r}）；"
+                              "请检查控制串口和波特率")
 
 
 def _device_id_for_uid(uid: str) -> tuple[int, dict[str, int]]:
@@ -279,6 +285,34 @@ def _start_eeg_with_charge_unlock(ser, command: str, expected: bytes,
             _send_eeg_command(ser, command, expected, timeout_s, capture, reset)
         except ChargeLockError as exc:
             raise LinkError("已发送 CHARGE OFF，但固件仍禁止 EEG 传输；请检查 BAT READ 和电源状态") from exc
+
+
+def _boot_log_offset(raw: bytes) -> int:
+    """定位最近一次启动自检日志，避免把旧的 CMD READY 当成这次启动完成。"""
+    return max(raw.rfind(marker) for marker in
+               (b"BOOT reset=", b"AFE4404 BOOT RESET", b"LED_VISUAL"))
+
+
+def _wait_for_command_ready(ser, observed: bytes, capture: bytearray,
+                            timeout_s: float = 45.0) -> None:
+    """固件点灯自检期间不能处理命令；等待 AppUartCommand_Init 的就绪行。"""
+    trace = bytearray(observed)
+    marker = _boot_log_offset(trace)
+    if marker >= 0 and b"CMD READY;" in trace[marker:]:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        chunk = ser.read(min(max(ser.in_waiting, 1), 512))
+        if not chunk:
+            continue
+        capture.extend(chunk)
+        trace.extend(chunk)
+        marker = _boot_log_offset(trace)
+        if marker >= 0 and b"CMD READY;" in trace[marker:]:
+            return
+        del trace[:-4096]
+    raise LinkError("固件正在启动光学板自检，但未等到 CMD READY；"
+                    f"请检查固件是否完成启动（日志尾部: {bytes(trace[-160:])!r}）")
 
 
 def request_eeg_udp_mode(com: str, baud: int) -> None:
@@ -908,6 +942,10 @@ class SerialReceiver(_ByteReceiver):
     def __init__(self, com: str = "COM3", baud: int = DEFAULT_BAUD, bufsize: int = MAX_DGRAM,
                  retry_s: float = 2.0):
         super().__init__(bufsize)
+        optical_mode = str(contract.load_run_config().get("optical_mode") or "").strip().upper()
+        if optical_mode not in ("", "SEQ3", "PAR3"):
+            raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ3 或 PAR3")
+        self.optical_mode = optical_mode
         self.com = com
         self.baud = int(baud)
         self._ser = None
@@ -919,7 +957,15 @@ class SerialReceiver(_ByteReceiver):
         self.battery_pct = -1.0
         self.battery_raw = ""
         self.mcu_dropped = None
+        self.mcu_missed_drdy = None
         self.status_raw = ""
+        self.optical_status_raw = ""
+        self.optical_anchor_raw = ""
+        self.optical_time_raw = ""
+        self._optical_status_tail = b""
+        self._optical_status_queried = False
+        self._eeg_status_queried = False
+        self._opened_at = 0.0
         self.query_error = ""
         self.last_query = ""         # 最近发出的查询命令，现场核对固件是否支持
         self._force_battery = False  # UI 点"读电量"后下一轮强制问 BAT READ
@@ -1103,9 +1149,19 @@ class SerialReceiver(_ByteReceiver):
             probe_size = len(pre)
             streaming = pre.count(frame_head) >= 2
             cmd_bytes = bytearray()
-            _start_eeg_with_charge_unlock(
-                ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
-                3.0, capture=cmd_bytes, reset=not streaming)
+            try:
+                _start_eeg_with_charge_unlock(
+                    ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
+                    3.0, capture=cmd_bytes, reset=not streaming)
+            except CommandTimeoutError:
+                boot_trace = pre + bytes(cmd_bytes)
+                if _boot_log_offset(boot_trace) < 0:
+                    raise
+                _wait_for_command_ready(ser, boot_trace, cmd_bytes)
+                # 自检前发出的命令可能根本没有进入固件接收器，必须重发。
+                _start_eeg_with_charge_unlock(
+                    ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
+                    3.0, capture=cmd_bytes, reset=not streaming)
             _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
                               3.0, capture=cmd_bytes, reset=not streaming)
             # Discard frames produced before this session's ID assignment.
@@ -1116,6 +1172,22 @@ class SerialReceiver(_ByteReceiver):
             sync_cmd = "TIME SYNC %d" % (time.time_ns() // 1_000_000)
             _send_eeg_command(ser, sync_cmd, b"OK TIME SYNC", 3.0,
                               capture=cmd_bytes)
+            if self.optical_mode:
+                # The optical starter requires an active EEG stream. A charge lock
+                # stops acquisition, so clear it before asking firmware to start
+                # optical timing. Keep UART frames off during optical I2C setup.
+                _start_eeg_with_charge_unlock(
+                    ser, "EEG UART ON", b"OK EEG UART ON", 3.0,
+                    capture=cmd_bytes)
+                _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
+                                  3.0, capture=cmd_bytes)
+                # 可选三板试验；只配置采集时序，不擅自设置 LED 电流码。
+                for command in ("FNIRS OPTICAL STOP",
+                                f"FNIRS MODE {self.optical_mode}",
+                                "FNIRS OPTICAL START"):
+                    _send_eeg_command(ser, command,
+                                      f"OK {command}".encode("ascii"), 3.0,
+                                      capture=cmd_bytes)
             _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON",
                                           3.0, capture=cmd_bytes)
             self._pre_bytes = bytes(pre) + bytes(cmd_bytes)
@@ -1123,6 +1195,11 @@ class SerialReceiver(_ByteReceiver):
                               f"（探测 {probe_size} B）；设备 ID={self.device_id}，已重新校时并开流"
                               if streaming else
                               f"{self.com} @{self.baud} 设备 ID={self.device_id}，模式/校时/开流已确认")
+            if self.optical_mode:
+                self.mode_note += (f"；三板光学 {self.optical_mode} 启动命令已确认"
+                                   "（等待固件 DRDY 同步；LED 码未由上位机设置）")
+            else:
+                self.mode_note += "；未请求三板光学模式"
         except Exception as exc:
             ser.close()
             if isinstance(exc, LinkError):
@@ -1135,6 +1212,13 @@ class SerialReceiver(_ByteReceiver):
             return
         self._ser = self._open()      # 启动即失败要同步抛出, 现场才能弹窗看见原因
         self._status_tail = b""
+        self._opened_at = time.monotonic()
+        self._optical_status_queried = False
+        self._eeg_status_queried = False
+        self.optical_status_raw = ""
+        self.optical_anchor_raw = ""
+        self.optical_time_raw = ""
+        self._optical_status_tail = b""
         self.running = True
         self.error = None
         pre, self._pre_bytes = self._pre_bytes, b""
@@ -1146,6 +1230,18 @@ class SerialReceiver(_ByteReceiver):
 
     def _consume_bytes(self, d: bytes) -> None:
         """从混有 AA55 帧的字节流里摘出 ASCII 状态回包。"""
+        if self.optical_mode:
+            optical_text = self._optical_status_tail + d
+            matches = re.findall(rb"FNIRS OPTICAL active=[ -~]*\r?\n", optical_text)
+            if matches:
+                self.optical_status_raw = matches[-1].decode("ascii").strip()
+            anchors = re.findall(rb"FNIRS EEG_ANCHOR pending=[ -~]*\r?\n", optical_text)
+            if anchors:
+                self.optical_anchor_raw = anchors[-1].decode("ascii").strip()
+            times = re.findall(rb"FNIRS TIME rounds=[ -~]*\r?\n", optical_text)
+            if times:
+                self.optical_time_raw = times[-1].decode("ascii").strip()
+            self._optical_status_tail = optical_text[-512:]
         tail, bat_raw, pct, status_raw, dropped = _extract_status_fields(
             d, self._ascii_tail)
         self._ascii_tail = tail
@@ -1156,6 +1252,9 @@ class SerialReceiver(_ByteReceiver):
             self.status_raw = status_raw
             if dropped is not None:
                 self.mcu_dropped = dropped
+            missed = re.search(r"\bmissed_drdy=(\d+)", status_raw)
+            if missed:
+                self.mcu_missed_drdy = int(missed.group(1))
 
     def _query_commands(self, ser, force_battery: bool = False) -> None:
         """在同一句柄上轮换发 BAT READ / EEG STATUS；回包由 _consume_bytes 解析。
@@ -1188,6 +1287,30 @@ class SerialReceiver(_ByteReceiver):
         """
         if self._text_waiter is not None:
             return                      # CHARGE 命令事务期间不插别的文本命令
+        if (self.optical_mode and not self._force_battery and
+                self._opened_at > 0.0 and not self._optical_status_queried and
+                now - self._opened_at >= 0.5):
+            self._optical_status_queried = True
+            try:
+                with self._w_lock:
+                    ser.write(b"FNIRS STATUS\r\n")
+                    ser.flush()
+                self.last_query = "FNIRS STATUS"
+            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+                self.query_error = f"FNIRS STATUS 发送失败: {exc}"
+            return
+        if (self.optical_mode and not self._force_battery and
+                self._opened_at > 0.0 and not self._eeg_status_queried and
+                now - self._opened_at >= 1.0):
+            self._eeg_status_queried = True
+            try:
+                with self._w_lock:
+                    ser.write(b"EEG STATUS\r\n")
+                    ser.flush()
+                self.last_query = "EEG STATUS"
+            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+                self.query_error = f"EEG STATUS 发送失败: {exc}"
+            return
         if not (self._force_battery or
                 now - self._last_query_t >= STATUS_QUERY_INTERVAL_S):
             return
@@ -1254,6 +1377,13 @@ class SerialReceiver(_ByteReceiver):
                     continue          # 具体原因(被占用/找不到口)仍留在 self.error
                 self._ser = ser
                 self.error = None
+                self._opened_at = time.monotonic()
+                self._optical_status_queried = False
+                self._eeg_status_queried = False
+                self.optical_status_raw = ""
+                self.optical_anchor_raw = ""
+                self.optical_time_raw = ""
+                self._optical_status_tail = b""
                 break
 
     def request_battery(self) -> None:
@@ -1269,7 +1399,11 @@ class SerialReceiver(_ByteReceiver):
             "battery_pct": self.battery_pct,
             "battery_raw": self.battery_raw,
             "mcu_dropped": self.mcu_dropped,
+            "mcu_missed_drdy": self.mcu_missed_drdy,
             "status_raw": self.status_raw,
+            "optical_status_raw": self.optical_status_raw,
+            "optical_anchor_raw": self.optical_anchor_raw,
+            "optical_time_raw": self.optical_time_raw,
             "query_error": self.query_error,
             "last_query": self.last_query,
         })

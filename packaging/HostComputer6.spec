@@ -25,38 +25,19 @@ if EV1_DIR.is_dir():
     SOURCE_DIRS += sorted(p for p in EV1_DIR.iterdir() if p.is_dir() and not p.name.startswith("__"))
 
 datas = []
-# 运行参数（数据源 / 协议 / 端口 / 增益），main.py 从 config/run.json 读
-for _rel in (("config", "config"),):
-    _src = PROJECT_ROOT / _rel[0]
-    if _src.exists():
-        datas.append((str(_src), _rel[1]))
+# 只分发默认配置，不把本机的 device_ids.json 带到其它测试电脑。
+for _source, _destination in (
+    (PROJECT_ROOT / "config" / "run.json", "config"),
+    (PROJECT_ROOT / "ev1" / "config" / "fnirs_calibration.json", "ev1/config"),
+    (PROJECT_ROOT / "ev1" / "config" / "probe_coordinates.json", "ev1/config"),
+):
+    if not _source.is_file():
+        raise FileNotFoundError(_source)
+    datas.append((str(_source), _destination))
 
 # 平级模块由 main.py 在运行时拼 sys.path，静态分析看不到，必须显式声明
-hiddenimports = [
-    # 本项目（ev1/ 全部模块）
-    "band_power",
-    "contract",
-    "core_events",
-    "derive",
-    "device_frame",
-    "device_manager",
-    "exporters",
-    "fnirs",
-    "frame_slicer",
-    "imu",
-    "lsl_outlet",
-    "lsl_sync",
-    "main_window",
-    "monitor_14ch",
-    "panels",
-    "quality",
-    "receivers",
-    "replay_panel",
-    "source",
-    "test_panel",
-    "tx",
-    "verify_center",
-    "xdf_writer",
+hiddenimports = sorted({p.stem for folder in SOURCE_DIRS[1:]
+                        for p in folder.glob("*.py") if p.name != "__init__.py"}) + [
     # Qt
     "PyQt5.QtCore",
     "PyQt5.QtGui",
@@ -122,14 +103,10 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    contents_directory=".",
 )
 
 coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    name=APP_NAME,
+    exe, a.binaries, a.datas,
+    strip=False, upx=True, upx_exclude=[], name=APP_NAME,
 )

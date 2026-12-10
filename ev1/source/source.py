@@ -437,6 +437,10 @@ class RealSource(Source):
         self.n_frames = 0
         self.n_crc_bad = 0
         self.n_hdr_bad = 0        # 帧头自报的通道数与配置不符: 说明切帧边界本身就是错的
+        self.fnirs_version_seen = 0
+        self.fnirs_new_frames = 0
+        self.fnirs_phase_unlocked = False
+        self.fnirs_phase_unlocked_frames = 0
         self._t_first = None
         self._t_last = None
         self._first_dev_seq = self._first_dev_tick = None
@@ -471,6 +475,11 @@ class RealSource(Source):
             if not getattr(df, "header_ok", True):
                 self.n_hdr_bad += 1
                 continue
+            self.fnirs_phase_unlocked = bool(
+                int(getattr(df, "proto_ver", 0)) == 3 and
+                int(getattr(df, "flags", 0)) & device_frame.FLAG_FNIRS_EEG_UNLOCKED)
+            if self.fnirs_phase_unlocked:
+                self.fnirs_phase_unlocked_frames += 1
             fr = contract.from_protocol(df, t_host_s=time.time())
             frames.append(contract.frame_to_ui_dict(fr))
         # 先按 seq 排序/去重，再把补回的帧交给界面；否则固件穿插的重传帧
@@ -483,6 +492,10 @@ class RealSource(Source):
         # 只认真正出队且带有效设备时间的帧；补包迟到/重复不能改首末序号。
         # t_dev_ms<=0 视为老协议未填设备时间，本帧不进设备时钟口径，回退挂钟。
         for fr in frames:
+            if fr.get("fnirs_version"):
+                self.fnirs_version_seen = int(fr["fnirs_version"])
+            if fr.get("fnirs_new"):
+                self.fnirs_new_frames += 1
             seq, tick = int(fr["seq"]), int(fr.get("t_dev_ms") or 0)
             if tick <= 0:
                 continue
@@ -526,6 +539,10 @@ class RealSource(Source):
             "frames": self.n_frames,
             "crc_bad": self.n_crc_bad,
             "hdr_bad": self.n_hdr_bad,
+            "fnirs_version": self.fnirs_version_seen,
+            "fnirs_new_frames": self.fnirs_new_frames,
+            "fnirs_phase_unlocked": self.fnirs_phase_unlocked,
+            "fnirs_phase_unlocked_frames": self.fnirs_phase_unlocked_frames,
             "fps": round(self.measured_fps(), 1),
             "buffered_bytes": len(self._buf),
             "dump": str(self._dump.path) if self._dump else None,

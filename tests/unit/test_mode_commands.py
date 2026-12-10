@@ -75,6 +75,11 @@ class ModeCommandTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        # 基础握手用例不依赖现场的三板试验配置。
+        config_patcher = mock.patch.object(receivers_module.contract, "load_run_config",
+                                           return_value={"optical_mode": ""})
+        config_patcher.start()
+        self.addCleanup(config_patcher.stop)
         patcher = mock.patch.object(receivers_module, "DEVICE_ID_MAP_PATH",
                                     Path(directory.name) / "device_ids.json")
         patcher.start()
@@ -93,6 +98,47 @@ class ModeCommandTest(unittest.TestCase):
                           b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
                           sync[0], b"EEG UART ON\r\n"])
         self.assertFalse(port.closed)
+
+    def test_uart_mode_retries_after_optical_boot_self_test(self):
+        class BootingSerial(FakeSerial):
+            def __init__(self):
+                super().__init__()
+                self.first_output = True
+                self.ready_sent = False
+
+            def write(self, data):
+                if data == b"EEG OUTPUT UART\r\n" and self.first_output:
+                    self.first_output = False
+                    self.writes.append(data)
+                    self.pending = (b"BOOT reset=OTHER\r\n"
+                                    b"AFE4404 CH2 CN14 LED_VISUAL START tx=1\r\n")
+                    return len(data)
+                return super().write(data)
+
+            def read(self, size):
+                if not self.pending and not self.ready_sent and not self.first_output:
+                    self.ready_sent = True
+                    self.pending = b"CMD READY; send HELP + Enter\r\n"
+                return super().read(size)
+
+        port = BootingSerial()
+        ticks = iter(i * 0.1 for i in range(10000))
+        with mock.patch("serial.Serial", return_value=port), \
+             mock.patch.object(receivers_module.time, "monotonic",
+                               side_effect=lambda: next(ticks)):
+            SerialReceiver(com="COM17")._open()
+        self.assertEqual(port.writes.count(b"EEG OUTPUT UART\r\n"), 2)
+        self.assertIn(b"EEG UART ON\r\n", port.writes)
+
+    def test_uart_mode_does_not_retry_timeout_without_boot_log(self):
+        port = FakeSerial({b"EEG OUTPUT UART\r\n": b"unrelated noise\r\n"})
+        ticks = iter(i * 0.1 for i in range(10000))
+        with mock.patch("serial.Serial", return_value=port), \
+             mock.patch.object(receivers_module.time, "monotonic",
+                               side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(LinkError, "没有收到固件确认"):
+                SerialReceiver(com="COM17")._open()
+        self.assertEqual(port.writes.count(b"EEG OUTPUT UART\r\n"), 1)
 
     def test_udp_mode_releases_control_port(self):
         port = FakeSerial()
@@ -184,6 +230,28 @@ class ModeCommandTest(unittest.TestCase):
                                        b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
                                        sync[0], b"EEG UART ON\r\n",
                                        b"CHARGE OFF\r\n", b"EEG UART ON\r\n"])
+
+    def test_optical_start_waits_for_charge_unlock(self):
+        port = FakeSerial({
+            b"EEG UART ON\r\n": [
+                b"ERR EEG UART blocked by charge lock; send CHARGE OFF\r\n",
+                b"OK EEG UART ON\r\n",
+                b"OK EEG UART ON\r\n"],
+            b"CHARGE OFF\r\n": b"OK CHARGE OFF result=0\r\n",
+            b"FNIRS OPTICAL STOP\r\n": b"OK FNIRS OPTICAL STOP hal=0\r\n",
+            b"FNIRS MODE SEQ3\r\n": b"OK FNIRS MODE SEQ3 prf_hz=400\r\n",
+            b"FNIRS OPTICAL START\r\n": b"OK FNIRS OPTICAL START mode=3 prf_hz=400 hal=0\r\n",
+        })
+        with mock.patch.object(receivers_module.contract, "load_run_config",
+                               return_value={"optical_mode": "SEQ3"}), \
+             mock.patch("serial.Serial", return_value=port):
+            SerialReceiver(com="COM17", baud=3_000_000)._open()
+        commands = port.writes
+        self.assertLess(commands.index(b"CHARGE OFF\r\n"),
+                        commands.index(b"FNIRS OPTICAL START\r\n"))
+        self.assertLess(commands.index(b"FNIRS OPTICAL START\r\n"),
+                        len(commands) - 1)
+        self.assertEqual(commands[-1], b"EEG UART ON\r\n")
 
     def test_udp_charge_lock_is_cleared_before_retry(self):
         port = FakeSerial({

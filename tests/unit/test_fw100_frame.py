@@ -83,10 +83,10 @@ class FirmwareFrameTest(unittest.TestCase):
         optical[3] = 2
         optical[98:100] = device_frame.crc16_modbus(optical[2:98]).to_bytes(2, "little")
         unknown = bytearray(optical)
-        unknown[3] = 3
+        unknown[3] = 4
         unknown[98:100] = device_frame.crc16_modbus(unknown[2:98]).to_bytes(2, "little")
         parsed = device_frame.parse_stream(bytearray(dark + optical + unknown))
-        self.assertEqual([f.proto_ver for f in parsed], [1, 2, 3])
+        self.assertEqual([f.proto_ver for f in parsed], [1, 2, 4])
         self.assertEqual([f.header_ok for f in parsed], [True, True, False])
         self.assertTrue(all(f.crc_ok and f.eeg_raw == [11, 22, 33, 44] for f in parsed))
 
@@ -100,6 +100,31 @@ class FirmwareFrameTest(unittest.TestCase):
         self.assertEqual([f["fnirs_version"] for f in ui_frames], [1, 2])
         self.assertEqual([f["eeg_n"] for f in ui_frames], [4, 4])
         self.assertEqual([f["raw"][0] for f in ui_frames], [0.0, 0.0])
+
+    def test_three_board_version_uses_same_100_byte_layout(self):
+        raw = bytearray(device_frame.pack_frame(
+            dev=1, seq=5, ts=100, ts_abs=0x0102030405060708, eeg=[1, 2, 3, 4],
+            fnirs=[[100 + i, 200 + i] for i in range(10)], flags=1))
+        raw[3] = 3
+        raw[98:100] = device_frame.crc16_modbus(raw[2:98]).to_bytes(2, "little")
+        source = RealSource(proto="serial")
+
+        class FakeReceiver:
+            chunks = [b"OK FNIRS OPTICAL START\r\n" + raw[:41], raw[41:]]
+            def pop(self):
+                return self.chunks.pop(0) if self.chunks else None
+
+        source._rx = FakeReceiver()
+        frames = source.poll_frames()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["fnirs_version"], 3)
+        self.assertEqual(len(raw), 100)
+        self.assertEqual(raw[13:21], bytes.fromhex("0807060504030201"))
+        self.assertEqual(frames[0]["ts_abs_ms"], 0x0102030405060708)
+        self.assertTrue(frames[0]["fnirs_new"])
+        self.assertEqual(frames[0]["raw"][:14],
+                         [float(x) for i in range(7) for x in (100 + i, 200 + i)])
+        self.assertEqual(frames[0]["raw"][14:], [0.0] * 6)
 
     def test_direct_mode_keeps_raw_without_new_sample_bit(self):
         """用户指定直算：flags bit0=0 也不能把两路字段扔掉（现场板子 flags=2）。"""

@@ -382,7 +382,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 轴单位: 二进制链路是折算后的 μV / µM; 文本链路的单位还没确认, 只能标"原始值"
         self.eeg_unit = "μV"
         self.fnirs_unit = "µM"
-        self.fnirs_version = 0  # fw100: 1=暗场通道，2=光学 S-D 槽
+        self.fnirs_version = 0  # fw100: 1=暗场，2=十槽，3=三板七槽
         self._fw_fnirs_latest = np.full((N_FNIRS, len(contract.FNIRS_WLS)), np.nan)
         self._light_valid = None  # 本帧双波长是否全为正(合法 PD 光强), push_frame 每帧刷新
         # 本帧哪些槽真带双波长字段 / 哪些是固件"没有新光学采样"的全零占位。
@@ -1575,7 +1575,9 @@ class Monitor14(QtWidgets.QMainWindow):
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             # 固定落在程序目录的 records/ 下。原先是相对路径, 从开始菜单快捷方式
             # 双击时工作目录可能是 system32, 录完就找不着文件了。
-            rec_dir = Path(__file__).resolve().parent.parent / "records"
+            rec_dir = (Path(sys.executable).resolve().parent / "records"
+                       if getattr(sys, "frozen", False)
+                       else Path(__file__).resolve().parent.parent / "records")
             rec_dir.mkdir(parents=True, exist_ok=True)
             self._csv_path = rec_dir / f"sleep_record_{ts}.csv"
             from exporters import CsvWriter
@@ -2037,15 +2039,17 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def fnirs_state(self) -> str:
         """状态栏用的 fNIRS 计算状态, 用于区分"没数据""非光强"和"没算完"。"""
+        total = 7 if self.fnirs_version == 3 else contract.N_FNIRS
         if self.wave_view:
-            valid = sum(self._ch_ok[self.n_eeg:])
-            total = contract.N_FNIRS
+            valid = sum(self._ch_ok[self.n_eeg:self.n_eeg + total])
             ch = self.cmb_fnirs.currentText()
-            return (f"原始码 {ch}: 字段 {valid}/{total} "
+            kind = "三板七槽试验 " if self.fnirs_version == 3 else ""
+            return (f"{kind}原始码 {ch}: 字段 {valid}/{total} "
                     "（两路波长原值，ADC码，非 Hb 浓度）")
         if self.fnirs_version:
-            valid = sum(self._ch_ok[self.n_eeg:])
-            kind = "单板暗场" if self.fnirs_version == 1 else "十槽光学"
+            valid = sum(self._ch_ok[self.n_eeg:self.n_eeg + total])
+            kind = ("单板暗场" if self.fnirs_version == 1 else
+                    "三板七槽试验" if self.fnirs_version == 3 else "十槽光学")
             lv = getattr(self, "_light_valid", None)
             mode = _derive_default_params().input_mode
             tag = "原始码当ΔOD直算" if mode == "dod_direct" else "双波长光强直算"
@@ -2057,11 +2061,11 @@ class Monitor14(QtWidgets.QMainWindow):
             if (lv is not None and not any(lv) and not all_placeholder
                     and self.n_rawpair_invalid > 0):
                 return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
-                        f"{contract.N_FNIRS}"
+                        f"{total}"
                         f"（{tag}：无有效值，未解算×{self.n_rawpair_invalid}）")
             if self.n_all_zero_raw > 0:
                 return (f"0{self.fnirs_version} {kind} 原始码 {valid}/"
-                        f"{contract.N_FNIRS}"
+                        f"{total}"
                         f"（{tag}：全零字段×{self.n_all_zero_raw}，无有效光强变化）")
             if self._base_rows is None:
                 return (f"0{self.fnirs_version} {kind} {tag} 基线 "
@@ -2081,13 +2085,14 @@ class Monitor14(QtWidgets.QMainWindow):
             bits.append(f"运动疑似{self.n_motion}")
         if getattr(self, "n_derive_error", 0) > 0:
             bits.append(f"解算异常{self.n_derive_error}")
-        return f"正常({'、'.join(bits)})" if bits else "正常"
+        state = f"正常({'、'.join(bits)})" if bits else "正常"
+        return f"{self.fnirs_version:02d} 三板七槽试验 {state}" if self.fnirs_version == 3 else state
 
     def push_frame(self, seq, eeg_uv, hbo, hbr, raw=None, battery=-1.0, acc_xyz=None, gyro_xyz=None,
                    ts_abs_ms=0, event_type=0, event_ts=0, device_id=1, eeg_n=None, t_dev_ms=None,
                    fnirs_version=0, fnirs_new=False):
         self._t_rx = time.time()
-        firmware_fnirs = fnirs_version in (1, 2)
+        firmware_fnirs = fnirs_version in (1, 2, 3)
         if firmware_fnirs and self.fnirs_version != fnirs_version:
             self.fnirs_version = fnirs_version
             # 默认 S1：ΔHbO2/ΔHbR，浓度由上位机 MBLL 解出，单位 µM。
@@ -2126,14 +2131,20 @@ class Monitor14(QtWidgets.QMainWindow):
         # 固件原始码按槽位存好(给状态栏/CSV 追溯用), 但不再直接写入 hbo/hbr。
         # 浓度一律走下面的 _derive_fnirs —— 计算在上位机, 固件不送浓度。
         # 有效槽位按本帧真实字段判定：760/850 两项都有限且非 0 才算一路有采样。
-        # 版本 01/02 只标注暗场/光学类型，不写死哪几路有效（HANDOFF 2026-12-03）。
+        # 版本 03 只允许槽 1..7；版本 01/02 仍按实际字段判定有效槽。
         self._light_valid = None
         self._slot_real_now = None
         self._slot_placeholder = None
+        if firmware_fnirs and raw is None and not fnirs_new:
+            # 无新光学样本的 EEG 帧保留上一份波形；CSV 本帧不写光学采样。
+            self._slot_real_now = np.zeros(N_FNIRS, dtype=bool)
+            self._slot_placeholder = np.ones(N_FNIRS, dtype=bool)
         if (firmware_fnirs and raw is not None and
                 (fnirs_new or derive.default_params().input_mode == "dod_direct")):
             values = np.asarray(raw, dtype=float).reshape(contract.N_FNIRS, len(contract.FNIRS_WLS))
             real_pair = np.all(np.isfinite(values) & (values != 0.0), axis=1)
+            if fnirs_version == 3:
+                real_pair[7:] = False
             # E3 2026-12-05 真机抓帧（COM3@3M，8098 帧/8s）：
             #   flags=3(bit0 新光学帧) 807 帧 -> 槽6 有非零字段 802 帧
             #   flags=2(bit0=0)      7291 帧 -> 20 个字段全是 0 占位
@@ -2143,6 +2154,8 @@ class Monitor14(QtWidgets.QMainWindow):
             # 修法：_ch_ok 只能由"真实字段"置真，占位帧不得把它清掉。
             # 占位 = 有限且全 0（固件没送新采样）；NaN/Inf 不算占位，那是坏数据，要计数。
             placeholder = np.all(values == 0.0, axis=1)
+            if fnirs_version == 3:
+                placeholder[7:] = True
             self._slot_real_now = real_pair
             self._slot_placeholder = placeholder
             if real_pair.any():

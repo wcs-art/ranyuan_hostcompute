@@ -172,7 +172,7 @@ class Frame:
     event_type: int = 0
     event_ts: int = 0
     crc_ok: bool = False
-    fnirs_version: int = 0                # 固件 fw100: 1=暗场, 2=光学；0=其它来源
+    fnirs_version: int = 0                # fw100: 1=暗场, 2=十槽, 3=三板七槽；0=其它
     fnirs_new: bool = False               # 固件 flags bit0；填零帧不是新采样
 
 
@@ -258,6 +258,13 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
     不传则暂用设备时间戳换算, 并置 0 起点 —— 这属于未完成的时间映射, 见 clock_mapper。
     """
     ts = getattr(df, "timestamp_ms", 0)
+    fnirs_version = (int(getattr(df, "proto_ver", 0))
+                     if getattr(df, "fw100", False) else 0)
+    fnirs_raw = [list(ch) for ch in (getattr(df, "fnirs_raw", []) or [])]
+    if fnirs_version == 3:
+        # 三板试验协议只有槽 1..7；即使异常固件写入后三槽也不交给显示/导出。
+        for slot in range(7, min(10, len(fnirs_raw))):
+            fnirs_raw[slot] = [0, 0]
     return Frame(
         device_id=getattr(df, "device_id", 0),
         seq=getattr(df, "seq", 0),
@@ -265,11 +272,11 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
         t_host_s=float(t_host_s) if t_host_s is not None else ts / 1000.0,
         t_abs_ms=int(getattr(df, "timestamp_abs_ms", 0) or 0),
         eeg_uv=list(getattr(df, "eeg_uv", []) or []),
-        fnirs_raw=[list(ch) for ch in (getattr(df, "fnirs_raw", []) or [])],
+        fnirs_raw=fnirs_raw,
         event_type=getattr(df, "event_type", 0),
         event_ts=getattr(df, "event_ts", 0),
         crc_ok=bool(getattr(df, "crc_ok", False)),
-        fnirs_version=int(getattr(df, "proto_ver", 0)) if getattr(df, "fw100", False) else 0,
+        fnirs_version=fnirs_version,
         fnirs_new=bool(getattr(df, "flags", 0) & 1),
     )
 

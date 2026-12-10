@@ -9,10 +9,11 @@ from frame_slicer import FrameSlicer
 
 FRAME_HEAD = b"\xAA\x55"
 PROTO_VER = 1
-FW100_VERSIONS = (1, 2)  # 01=单板暗场；02=十个光学 S-D 槽，帧长均为 100 B
+FW100_VERSIONS = (1, 2, 3)  # 01=暗场；02=十槽光学；03=三板七槽，均为 100 B
 
 #: flags 位定义
 FLAG_FNIRS_NEW = 0x01
+FLAG_FNIRS_EEG_UNLOCKED = 0x08  # v03 三板试验：EEG/光学相位曾超过 1 ms
 
 
 # --------------------------------------------------------------------------

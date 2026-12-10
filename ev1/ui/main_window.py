@@ -128,7 +128,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-05 fnirs-flicker-fix]")
+                            "  [build 2026-12-09b]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -686,6 +686,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 p.setTitle(f"CH{i+1}（原始值）")
         self.setWindowTitle(title)
         self.btn_conn.setText("■ 断开")
+        note = getattr(getattr(src, "_rx", None), "mode_note", "")
+        if note:
+            self._say("[MODE] " + note)
 
     def _sync_ui_to_source(self, src):
         """把界面下拉框对齐到实际在跑的链路，否则点了「断开」再「连接」会换错链路。"""
@@ -821,6 +824,25 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
                 f"解出帧 {frames} | {fps:.1f} Hz")
+        requested_optical = getattr(getattr(self.source, "_rx", None), "optical_mode", "")
+        optical_status = str(st.get("optical_status_raw") or "").strip()
+        if optical_status and optical_status != getattr(self, "_last_optical_status_log", ""):
+            self._last_optical_status_log = optical_status
+            self._say("[FNIRS STATUS] " + optical_status, True)
+        optical_anchor = str(st.get("optical_anchor_raw") or "").strip()
+        if optical_anchor and optical_anchor != getattr(self, "_last_optical_anchor_log", ""):
+            self._last_optical_anchor_log = optical_anchor
+            self._say("[FNIRS SYNC] " + optical_anchor, True)
+        optical_time = str(st.get("optical_time_raw") or "").strip()
+        if optical_time and optical_time != getattr(self, "_last_optical_time_log", ""):
+            self._last_optical_time_log = optical_time
+            self._say("[FNIRS TIME] " + optical_time, True)
+        if link == "serial" and frames:
+            version = int(st.get("fnirs_version") or 0)
+            base += (f" | 光学 {requested_optical or '未请求'} / 帧版本 {version:02d}"
+                     f" / 新光学帧 {int(st.get('fnirs_new_frames') or 0)}")
+            if st.get("fnirs_phase_unlocked"):
+                base += " | ⚠ EEG/光学相位失锁"
         # 右下角链路行同步波形区状态栏的丢包口径，现场不用上下来回找。
         loss = self.mon.loss_text() if hasattr(self.mon, "loss_text") else "丢包率 --%"
         base += " | " + loss
@@ -854,6 +876,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         dropped = st.get("mcu_dropped")
         if dropped is not None:
             base += f" | 下位机丢包 {dropped}"
+        missed_drdy = st.get("mcu_missed_drdy")
+        if missed_drdy is not None:
+            base += f" | EEG DRDY 漏读 {missed_drdy}"
         sraw = str(st.get("status_raw") or "").strip()
         if sraw:
             base += f" [状态回包: {sraw[:40]}]"
@@ -889,6 +914,18 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
+        elif requested_optical and frames >= 100 and int(st.get("fnirs_version") or 0) != 3:
+            self.lbl_link.setText(
+                base + f"\n⚠ EEG 帧仍是版本 {int(st.get('fnirs_version') or 0):02d}；"
+                "三板光学尚未持续运行。" +
+                (f"FNIRS STATUS: {optical_status}" if optical_status else
+                 "正在等待 FNIRS STATUS 诊断回包"))
+            self.lbl_link.setStyleSheet("color:#c25e00;")
+        elif requested_optical and st.get("fnirs_phase_unlocked"):
+            self.lbl_link.setText(
+                base + "\n⚠ 三板七槽继续采集，但 EEG/光学相位超过 1 ms；"
+                "此数据只供试验，尚不满足同步验收")
+            self.lbl_link.setStyleSheet("color:#c25e00;")
         elif hdr_bad:
             self.lbl_link.setText(base + "\n⚠ 帧头自报的通道数/版本/ratio 与上位机配置不一致 → "
                                         "固件布局和代码里的 FrameLayout 不是同一套, "
