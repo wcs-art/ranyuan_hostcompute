@@ -14,11 +14,10 @@ import pytest
 import derive
 import fnirs as legacy
 
-# [规格] 2026-12-08 按用户决定 A 改用甲方 fnirs_760_850_HbO_HbR.docx §5 默认调试值，
-#        单位 mM^-1·cm^-1；原文注明正式使用前须替换为经确认数据。
-#        旧 Prahl 系 1.4866/3.8437/2.5264/1.798 与 §8 参考值差 ~2 倍，已弃用。
-E_HBO_760, E_HBR_760 = 0.586, 1.548
-E_HBO_850, E_HBR_850 = 1.058, 0.691
+# [规格] Prahl / Oregon Medical Laser Center 摩尔消光表, cm^-1·M^-1 ÷ 1000 -> 1/(mM·cm)
+#        760nm: HbO2 1486, HbR 3843; 850nm: HbO2 2526, HbR 1798
+E_HBO_760, E_HBR_760 = 1.4866, 3.8437
+E_HBO_850, E_HBR_850 = 2.5264, 1.798
 # [规格] 成对正弦激励参数: 生理量级 ΔHbO 幅值 2 µM, ΔHbR -0.5 µM
 HB_SINE_UA = (2.0, -0.5)
 FS_HB = 10.0
@@ -72,14 +71,10 @@ def test_od_follows_constructed_extinction_change():
     assert np.isclose(od[0, 1], np.log10(2.0), atol=1e-12)
 
 
-def test_zero_lux_gives_nan_per_document():
-    """[规格 文档§3.1 第27行/§7] 0 光强(断纤)无效、不能取对数。
-
-    2026-12-08 用户决定严格按文档：<=0 返回 NaN 而不是夹到 od_eps 得有限值。
-    NaN 不画、CSV 留空，状态栏报"信号非正"。
-    """
+def test_zero_lux_gives_finite_od():
+    """0 光强(断纤)不得产生 -inf, 只能被 od_eps 夹住。[规格] 数值下限"""
     od = derive.od_delta(np.zeros((10, 4)), np.full((10, 1), 1000.0))
-    assert np.all(np.isnan(od))
+    assert np.all(np.isfinite(od))
 
 
 def test_baseline_window_is_parameterised():

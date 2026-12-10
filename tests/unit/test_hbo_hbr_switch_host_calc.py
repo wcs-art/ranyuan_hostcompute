@@ -82,11 +82,8 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.assertEqual(m.fnirs_unit, "µM")  # 文档 §3.6：MBLL mM ×1000 后显示
         # 唯一出口 ×1000：曲线/CSV 的数值必须等于"滤波后 ΔOD → MBLL mM ×1000"。
         # 这里用公开 API 独立复算同一条链，不复用 monitor 内部状态。
-        # 2026-12-08 口径改回文档 §3.3 log10(I0/I)：独立复算必须走同一条链
-        # raw_to_lux -> od_delta，不能拿旧 od_delta_direct 当期望（那会把
-        # 钳制后的 ΔOD 和线性近似的 ΔOD 混在一起，差 1.3 是口径差不是 bug）。
-        from derive import od_delta, raw_to_lux, mbll_batch, CausalOdFilter
-        od = od_delta(raw_to_lux(drop), m._base_rows)
+        from derive import od_delta_direct, mbll_batch, CausalOdFilter
+        od = od_delta_direct(derive.dark_correct(drop), m._base_rows)
         ref = CausalOdFilter()
         for k in range(8):
             r = ref.push(od, k * 0.01)
@@ -95,7 +92,7 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         np.testing.assert_allclose(hbr_last, expected.hbr_mM * 1000.0, rtol=1e-9)
 
     def test_firmware_uncalibrated_quality_does_not_block_direct_calc(self):
-        """文档口径双波长直算：固件的"未标定"质检不能再把全部通道 mask 掉。"""
+        """用户指定双波长直算：固件的"未标定"质检不能再把全部通道 mask 掉。"""
         m = self.m
         m.fnirs_quality = ["未标定"] * 10
         base = np.full(20, 100000.0)
@@ -105,23 +102,18 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         last = m._n_fn - 1
         self.assertTrue(np.all(np.isfinite(m.buf_hbo[:, last])))
         self.assertTrue(np.all(np.isfinite(m.buf_hbr[:, last])))
-        self.assertIn("双波长光强直算", m.fnirs_state())
+        self.assertIn("原始码当ΔOD直算", m.fnirs_state())
 
-    def test_dark_negative_codes_are_rejected_per_document(self):
-        """[规格 文档§3.1 第27行/§7] 暗修正后<=0 的点无效、不能取对数。
-
-        负码必须留空并计数报"信号非正"，不钳制、不补数冒充浓度。
-        2026-12-08 16:46 用户决定"严格按文档"，撤销此前的钳制折中。
-        """
+    def test_dark_negative_codes_are_solved_in_user_direct_mode(self):
+        """用户指定直算：暗场负码也按 ΔOD 线性近似进 MBLL，不再拒解。"""
         m = self.m
         dark = [-27.0, 92.0] * 10
         for i in range(6):
             self._push(i + 1, dark)  # 全帧都一样, 含负数
         last = m._n_fn - 1
-        self.assertTrue(np.all(np.isnan(m.buf_hbo[:, last])))
-        self.assertTrue(np.all(np.isnan(m.buf_hbr[:, last])))
-        self.assertGreater(getattr(m, "n_signal_nonpositive", 0), 0)
-        self.assertIn("信号非正", m.fnirs_state())
+        self.assertTrue(np.all(np.isfinite(m.buf_hbo[:, last])))
+        self.assertTrue(np.all(np.isfinite(m.buf_hbr[:, last])))
+        self.assertIn("原始码当ΔOD直算", m.fnirs_state())
 
     def test_non_finite_codes_are_still_rejected(self):
         """直算不是造数：NaN/Inf 仍留空并计数，不冒充浓度。"""

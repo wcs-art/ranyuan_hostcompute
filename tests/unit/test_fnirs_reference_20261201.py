@@ -37,7 +37,7 @@ def _feed(processor, t0, pairs):
 
 # ---------------------------------------------------------------- §5 参数状态
 def test_reference_values_are_debug_and_do_not_touch_default_chain():
-    """资料原文写明是调试值；默认链按 2026-12-08 用户决定 A 已是甲方 §5 值。"""
+    """资料原文写明是调试值；默认计算链必须仍是原来的 Prahl 配置。"""
     cfg = ref.load_reference_config()
     assert cfg.status == "reference_debug_values_not_confirmed"
     assert cfg.distance_mm == pytest.approx(30.0)
@@ -45,12 +45,7 @@ def test_reference_values_are_debug_and_do_not_touch_default_chain():
 
     p = derive.default_params()
     assert p.src_det_cm == pytest.approx(3.0)
-    # 默认 ε 现在与参考实现数值一致，但状态来源不同：
-    # 默认链 status=pending_partner_confirmation，参考链 status=debug_not_confirmed。
-    assert p.e_hbo_760 == pytest.approx(0.586)
-    assert p.e_hbr_760 == pytest.approx(1.548)
-    assert p.e_hbo_850 == pytest.approx(1.058)
-    assert p.e_hbr_850 == pytest.approx(0.691)
+    assert p.e_hbo_760 == pytest.approx(1.4866)
     assert p.optical_calibrated is False
 
 

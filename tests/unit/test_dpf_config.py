@@ -143,10 +143,10 @@ def test_apply_writes_mbll_with_trace(cfg_copy):
     mb = cfg["mbll"]
     assert mb["dpf_760"] == pytest.approx(_literature_dpf(760, 25))
     assert mb["dpf_850"] == pytest.approx(_literature_dpf(850, 25))
-    # 2026-12-08 起默认 ε 改为甲方 §5 值；这里只验证 DPF 标定"不碰 ε"，
-    # 期望值取标定前的配置本身，不再硬编码任何一套系数（避免改口径就要改测试）。
-    for k in ("e_hbo_760", "e_hbr_760", "e_hbo_850", "e_hbr_850"):
-        assert mb[k] == pytest.approx(orig_mbll[k])
+    assert mb["e_hbo_760"] == pytest.approx(1.4866)
+    assert mb["e_hbr_760"] == pytest.approx(3.8437)
+    assert mb["e_hbo_850"] == pytest.approx(2.5264)
+    assert mb["e_hbr_850"] == pytest.approx(1.798)
     assert mb["dpf_age_years"] == pytest.approx(25.0)
     assert "Scholkmann" in mb["dpf_source"]
     assert mb["source"] == orig_source, "原数值来源不许被公式标定抹掉"

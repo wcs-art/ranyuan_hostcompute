@@ -70,8 +70,7 @@ class FnirsOpticalParams:
     hbt_eps: float = 1e-12
 
     # ---- 标定状态门控 ----
-    # 与 lux_per_lsb 分离：不能用系数值判断标定。CSV intensity 写 §3.1 暗修正
-    # ADC（不依赖本字段）；本字段只门控绝对光功率密度的 lux 换算显示。
+    # 与 lux_per_lsb 分离：不能用系数值判断标定。False 时 CSV intensity 必须留空。
     optical_calibrated: bool = bool(_OPT["calibrated"])
 
 
@@ -329,19 +328,13 @@ def od_delta(
     """ΔOD = log10(I0/I)，无量纲（文档 §3.3 明确用 log10，不是自然对数）。
 
     baseline 可传外部暗帧/参考帧, 也可用 leading_mean_baseline。
+    分子分母都夹到 od_eps 以上, 保证暗场时返回有限值而非 -inf。
     写成 ln 会把 HbO/HbR 放大 ln(10)=2.3026 倍，属于静默数值错误。
-
-    2026-12-08 按用户决定"严格按文档"：文档 §3.1 规定暗修正后光强必须 >0，
-    <=0 的点无效、不能取对数；§7 状态码要求报"信号非正、NaN、Inf 或溢出"
-    并给出 FNIRS_ML_ERR_SIGNAL。因此 I<=0 / I0<=0 / NaN / Inf 一律返回 NaN：
-    不画、CSV 留空，不钳制、不补数。允许负值的折中口径已删除。
     """
+    e = _p(params).od_eps
     i = np.asarray(lux, dtype=float)
     b = np.asarray(baseline, dtype=float)
-    ok = np.isfinite(i) & np.isfinite(b) & (i > 0.0) & (b > 0.0)
-    out = np.full(np.broadcast(i, b).shape, np.nan, dtype=float)
-    np.divide(b, i, out=out, where=ok)
-    return np.log10(out)
+    return np.log10(np.maximum(b, e) / np.maximum(i, e))
 
 
 def od_delta_direct(
