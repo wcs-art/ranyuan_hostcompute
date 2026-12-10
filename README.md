@@ -12,6 +12,8 @@ fNIRS 与 EEG 共用时间轴；标定浓度数据使用右侧 mM 轴，当前�
 底部选择“二进制串口”并点击连接时，上位机会通过所选 COM 口依次发送
 `EEG OUTPUT UART`、`EEG UART OFF`、`DEVICE UID`、`DEVICE ID SET <1..8>`、
 `TIME SYNC <unix_ms>`、`EEG UART ON`，逐条确认后开始读取 100 字节帧。
+若连接时固件仍在逐板进行点灯自检，上位机识别启动日志，等待 `CMD READY` 后重发首条命令；
+自检期间的 `LED_VISUAL` 日志不是 `EEG OUTPUT UART` 的确认回包。
 上位机根据 STM32 UID 自动分配 1～8 号，记录在本地
 `config/device_ids.json`（打包版保存在 `%LOCALAPPDATA%/RanYuan/EV1/device_ids.json`）；
 断线重连和重启后，同一 UID 继续使用原编号。
@@ -53,8 +55,12 @@ LED 波长、光强和 MBLL 标定，不能解读为 ΔHbO₂、ΔHbR 或血氧�
 
 ### 打包
 ```
-.venv\Scripts\python.exe -m PyInstaller packaging/HostComputer6.spec --noconfirm
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging/HostComputer6.spec
 ```
+双击 `dist/HostComputer6/HostComputer6.exe` 即可打开测试界面，无需安装 Python。
+分发时复制整个 `dist/HostComputer6/` 文件夹；`config/run.json` 与
+`ev1/config/` 光学参数随包提供，运行生成的 `logs/` 和 `records/` 保存在 exe 旁。
+
 ### ev1/ 分层模块（25 个）
 
 | 子目录 | 类别 | 模块 | 职责 |

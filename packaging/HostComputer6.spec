@@ -25,22 +25,21 @@ if EV1_DIR.is_dir():
     SOURCE_DIRS += sorted(p for p in EV1_DIR.iterdir() if p.is_dir() and not p.name.startswith("__"))
 
 datas = []
-# 运行参数（数据源 / 协议 / 端口 / 增益），main.py 从 config/run.json 读；
-# 光学配置（DPF / 消光系数 / 滤波窗）由 config_loader 从 ev1/config/ 读。
-# 两处都按目录整体打包，新增配置文件不会再漏。
-for _rel in (("config", "config"), ("ev1/config", "ev1/config")):
-    _src = PROJECT_ROOT / _rel[0]
-    if _src.exists():
-        datas.append((str(_src), _rel[1]))
+# 只分发默认配置，不把本机的 device_ids.json 带到其它测试电脑。
+# 目标路径与冻结后的 config_loader.CONFIG_DIR（exe/ev1/config）一致。
+for _source, _destination in (
+    (PROJECT_ROOT / "config" / "run.json", "config"),
+    (PROJECT_ROOT / "ev1" / "config" / "fnirs_calibration.json", "ev1/config"),
+    (PROJECT_ROOT / "ev1" / "config" / "probe_coordinates.json", "ev1/config"),
+):
+    if not _source.is_file():
+        raise FileNotFoundError(_source)
+    datas.append((str(_source), _destination))
 
 # 平级模块由 main.py 在运行时拼 sys.path，静态分析看不到，必须显式声明。
-# 单一事实源：直接扫描 ev1/ 下所有 .py，新增模块不用改 spec（手写列表曾漏掉
-# config_loader/text_source/fnirs_reference/sync_audit，打包后运行才报 ModuleNotFoundError）。
-hiddenimports = sorted(
-    p.stem for p in EV1_DIR.rglob("*.py")
-    if p.is_file() and not p.name.startswith("_")
-) if EV1_DIR.is_dir() else []
-hiddenimports += [
+# SOURCE_DIRS 已覆盖 ev1/ 各子目录；额外的根模块与第三方依赖在此列全。
+hiddenimports = sorted({p.stem for folder in SOURCE_DIRS[1:]
+                        for p in folder.glob("*.py") if p.name != "__init__.py"}) + [
     # 项目根模块的路径引导（main.py 顶层 import，静态可见，这里显式保底）
     "ev1_paths",
     # Qt
@@ -109,26 +108,10 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    contents_directory=".",
 )
 
 coll = COLLECT(
-    exe,
-    a.binaries,
-    a.datas,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    name=APP_NAME,
+    exe, a.binaries, a.datas,
+    strip=False, upx=True, upx_exclude=[], name=APP_NAME,
 )
-
-# PyInstaller 6 把 datas 统一放进 _internal/，但 main.py 的 ROOT 与
-# config_loader.CONFIG_DIR 都指向 exe 旁的 config/（现场要能直接改配置）。
-# 打包末尾把两份配置同步到 exe 旁，避免新增配置文件后只在 _internal 里有一份、
-# 运行才报"光学配置缺失"。这个坑由打包后导出子进程实测暴露。
-import shutil as _shutil
-_exe_cfg = PROJECT_ROOT / "dist" / APP_NAME / "config"
-_exe_cfg.mkdir(parents=True, exist_ok=True)
-for _src_dir in (PROJECT_ROOT / "config", EV1_DIR / "config"):
-    if _src_dir.is_dir():
-        for _f in sorted(_src_dir.glob("*.json")):
-            _shutil.copy2(_f, _exe_cfg / _f.name)
