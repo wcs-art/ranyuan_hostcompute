@@ -47,6 +47,13 @@ MAX_DRAW = 20000
 MIN_SPAN_S = 0.2
 #: 量程回差: 变化不到 ±15% 就不改档, 否则每帧跟着噪声跳
 AUTO_HYST = 1.15
+#: EEG 固定幅度档(µV)。下拉框文本与 _set_eeg_scale 的量程**必须同源**：
+#: 以前是 addItems 里写一份、_set_eeg_scale 里再写一份 (100,200,500)，
+#: 加档位时漏改一处就会出现"选了 ±1000 却按 ±200 画"。
+#: 2026-12-10 用户要求多加档：从 3 档扩到 8 档，覆盖小信号(25/50 µV 看
+#: 低幅脑电与噪声底)到饱和(2000/5000 µV 看电极脱落/运动伪迹不削顶)。
+EEG_SCALE_CHOICES: tuple[float, ...] = (25.0, 50.0, 100.0, 200.0, 500.0,
+                                        1000.0, 2000.0, 5000.0)
 #: 丢包率观察窗口(帧)。累计丢包看历史均值，启动期几个 seq 缺口会长期抬高它；
 #: 判断“此刻传输是否正常”必须看窗口值。按帧不按秒，避免帧率变化时窗口长度漂移。
 LOSS_WINDOW_FRAMES = 500
@@ -471,8 +478,12 @@ class Monitor14(QtWidgets.QMainWindow):
         # 默认自动量程：真机增益未知时固定量程会把波形画到框外
         self.eeg_scale_auto = True
         self.cmb_scale = QtWidgets.QComboBox()
-        self.cmb_scale.addItems(["幅度: EEG 自动(按实测峰值)", "幅度: EEG±100μV",
-                                 "幅度: EEG±200μV", "幅度: EEG±500μV"])
+        self.cmb_scale.addItems(
+            ["幅度: EEG 自动(按实测峰值)"]
+            + [f"幅度: EEG±{v:g}μV" for v in EEG_SCALE_CHOICES])
+        self.cmb_scale.setToolTip(
+            "只调整 EEG 波形显示的纵轴量程，不改采集数据或 CSV；"
+            "固定档是绝对 ±量程，切档后强制重绘一次。")
         self.cmb_scale.setCurrentIndex(0)
         self.cmb_scale.currentIndexChanged.connect(self._set_eeg_scale)
         # fNIRS 幅度档位（2026-12-05 用户明确要求加，与 EEG 的 cmb_scale 并列）。
@@ -1258,10 +1269,15 @@ class Monitor14(QtWidgets.QMainWindow):
         self.btn_solo.setText("⤢ 单通道放大")
         self._tick(force=True)
     def _set_eeg_scale(self, i: int):
-        """幅度标尺: 0=自动, 1~3=固定 ±100/±200/±500μV。"""
+        """幅度标尺: 0=自动, 1..N=固定 EEG_SCALE_CHOICES[i-1] µV。
+
+        档位表只有 EEG_SCALE_CHOICES 一份；切固定档后立刻重绘，否则要等
+        下一个 40ms tick 才生效，现场会以为按钮没反应。
+        """
         self.eeg_scale_auto = (i == 0)
         if not self.eeg_scale_auto:
-            self.eeg_scale = (100.0, 200.0, 500.0)[max(0, min(i - 1, 2))]
+            self.eeg_scale = EEG_SCALE_CHOICES[max(0, min(i - 1, len(EEG_SCALE_CHOICES) - 1))]
+            self._tick(force=True)
 
     def _set_fnirs_scale(self, i: int):
         """fNIRS 幅度标尺: 0=自动, 1~5=固定 ±50/±100/±500/±1000/±2000。

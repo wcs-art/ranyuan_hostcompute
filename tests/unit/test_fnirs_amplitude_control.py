@@ -25,7 +25,6 @@ from PyQt5 import QtWidgets  # noqa: E402
 
 from monitor_14ch import Monitor14  # noqa: E402
 
-
 @pytest.fixture
 def mon():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -104,3 +103,24 @@ def test_switching_scale_does_not_change_data(mon):
     np.testing.assert_allclose(mon.buf_hbo[:, last], before)
     if od_before is not None:
         np.testing.assert_allclose(np.asarray(mon._last_od), od_before)
+
+
+def test_eeg_scale_steps_follow_table(mon):
+    """[规格] EEG 固定档逐档生效，下拉框文本与 EEG_SCALE_CHOICES 同源。
+
+    2026-12-10 用户要求加 EEG 幅度档位（3 档 -> 8 档）。这里锁死
+    "文本 = 表"、"选中 N 档 = 表里第 N 个值"，防止以后只在 addItems 里加
+    却忘了 _set_eeg_scale，出现选了 ±1000 却按 ±200 画。
+    """
+    from monitor_14ch import EEG_SCALE_CHOICES
+
+    assert mon.cmb_scale.count() == len(EEG_SCALE_CHOICES) + 1
+    assert mon.cmb_scale.currentIndex() == 0
+    assert mon.eeg_scale_auto is True
+    for i, want in enumerate(EEG_SCALE_CHOICES, start=1):
+        assert mon.cmb_scale.itemText(i) == f"幅度: EEG±{want:g}μV"
+        mon.cmb_scale.setCurrentIndex(i)          # 走真实 currentIndexChanged 信号
+        assert mon.eeg_scale_auto is False
+        assert mon.eeg_scale == pytest.approx(want)
+    mon.cmb_scale.setCurrentIndex(0)
+    assert mon.eeg_scale_auto is True

@@ -234,7 +234,10 @@ def test_s1_four_controls_all_respond(app, tmp_path):
         assert w.mon.ch_enable[0] is True
 
         # 3) 幅度标尺：切到固定 ±200μV，纵轴必须变成该量程
-        w.mon.cmb_scale.setCurrentIndex(2)
+        #    按文本找档位，不写死下标 —— 档位表会增删（2026-12-10 从 3 档扩到 8 档）
+        idx200 = w.mon.cmb_scale.findText("幅度: EEG±200μV")
+        assert idx200 > 0
+        w.mon.cmb_scale.setCurrentIndex(idx200)
         assert w.mon.eeg_scale == 200.0
         w._tick_proxy()
         ylo, yhi = w.mon.plots[0].getViewBox().viewRange()[1]
