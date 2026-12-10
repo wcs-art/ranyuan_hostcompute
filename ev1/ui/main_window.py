@@ -829,6 +829,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if hasattr(self.mon, "note_queue_dropped"):
             self.mon.note_queue_dropped(st.get("queue_dropped_bytes", 0))
         requested_optical = getattr(getattr(self.source, "_rx", None), "optical_mode", "")
+        # 期望帧版本随请求模式变：SEQ/PAR=02（四板十槽），SEQ3/PAR3=03（三板七槽）。
+        # 用 != 3 一把尺子会把正确的 02 误报成"三板未运行"（2026-12-10 交接文档 §4.4）。
+        expected_version = int(getattr(getattr(self.source, "_rx", None),
+                                       "expected_version", 0) or 0)
         optical_status = str(st.get("optical_status_raw") or "").strip()
         if optical_status and optical_status != getattr(self, "_last_optical_status_log", ""):
             self._last_optical_status_log = optical_status
@@ -846,7 +850,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             base += (f" | 光学 {requested_optical or '未请求'} / 帧版本 {version:02d}"
                      f" / 新光学帧 {int(st.get('fnirs_new_frames') or 0)}")
             if st.get("fnirs_phase_unlocked"):
-                base += " | ⚠ EEG/光学相位失锁"
+                if st.get("fnirs_sync_ok"):
+                    # 2026-12-10：I²C 竞态暂时不修，容差内的同步偏移放行照常显示。
+                    # 只报数值，不报"故障"；容差外的照样红字，别把两者混成一句。
+                    base += (f" | 光学相位偏移 {st.get('fnirs_sync_offset_us')} µs"
+                             f"（容差 {st.get('fnirs_sync_tolerance_us')} µs 内放行）")
+                else:
+                    base += " | ⚠ EEG/光学相位失锁"
         # 右下角链路行同步波形区状态栏的丢包口径，现场不用上下来回找。
         loss = self.mon.loss_text() if hasattr(self.mon, "loss_text") else "丢包率 --%"
         base += " | " + loss
@@ -918,17 +928,24 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
-        elif requested_optical and frames >= 100 and int(st.get("fnirs_version") or 0) != 3:
+        elif (requested_optical and expected_version
+              and frames >= 100 and int(st.get("fnirs_version") or 0) != expected_version):
+            seen_ver = int(st.get("fnirs_version") or 0)
+            # 版本 01 = 暗场/光学已停：说清楚"停了"，而不是让旧十槽曲线看着还在刷新。
+            what = ("光学已停止（暗场版本 01），旧曲线不再更新"
+                    if seen_ver == 1 else f"光学尚未按 {requested_optical} 模式持续运行")
             self.lbl_link.setText(
-                base + f"\n⚠ EEG 帧仍是版本 {int(st.get('fnirs_version') or 0):02d}；"
-                "三板光学尚未持续运行。" +
+                base + f"\n⚠ EEG 帧版本 {seen_ver:02d}，期望 {expected_version:02d}；{what}。" +
                 (f"FNIRS STATUS: {optical_status}" if optical_status else
                  "正在等待 FNIRS STATUS 诊断回包"))
             self.lbl_link.setStyleSheet("color:#c25e00;")
-        elif requested_optical and st.get("fnirs_phase_unlocked"):
+        elif (requested_optical and st.get("fnirs_phase_unlocked")
+              and not st.get("fnirs_sync_ok")):
             self.lbl_link.setText(
-                base + "\n⚠ 三板七槽继续采集，但 EEG/光学相位超过 1 ms；"
-                "此数据只供试验，尚不满足同步验收")
+                base + "\n⚠ 光学继续采集，但 EEG/光学相位偏移超过容差 "
+                f"{st.get('fnirs_sync_tolerance_us')} µs"
+                f"（实测 {st.get('fnirs_sync_offset_us')} µs）；"
+                "数据按原名次保存，未做任何时间补偿")
             self.lbl_link.setStyleSheet("color:#c25e00;")
         elif hdr_bad:
             self.lbl_link.setText(base + "\n⚠ 帧头自报的通道数/版本/ratio 与上位机配置不一致 → "

@@ -934,6 +934,38 @@ def _open_serial_handle(com: str, baud: int):
         raise LinkError(f"{why} 原始错误: {raw}") from e
 
 
+def _led_codes(raw) -> list[tuple[int, int]]:
+    """把 config 的 fnirs_led_code 归一成 [(W1码, W2码)] × 4 源。
+
+    接受三种写法（2026-12-10 交接文档 §4.3：正式光学取值必须来自可见配置，
+    不能把某次试验用的 25/25 静默写成所有设备的永久默认）：
+      - 整数 N        → S1..S4 全部 [N, N]
+      - [N, M]        → S1..S4 全部 [N, M]
+      - [[a,b],[c,d],[e,f],[g,h]] → 逐源
+    留空/0 视为不下发；非法值报错而不是猜。
+    """
+    if raw is None or raw == "" or raw == 0:
+        return []
+    vals = raw
+    if isinstance(vals, (int, float)):
+        vals = [[int(vals), int(vals)]] * 4
+    elif isinstance(vals, (list, tuple)) and len(vals) == 2 and \
+            all(isinstance(v, (int, float)) for v in vals):
+        vals = [[int(vals[0]), int(vals[1])]] * 4
+    if not isinstance(vals, (list, tuple)) or len(vals) != 4:
+        raise LinkError(
+            "config/run.json 的 fnirs_led_code 只能是整数、[W1,W2] 或 4 组 [W1,W2]")
+    out: list[tuple[int, int]] = []
+    for pair in vals:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise LinkError("fnirs_led_code 每源必须是 [W1码, W2码]")
+        w1, w2 = int(pair[0]), int(pair[1])
+        if not (0 <= w1 <= 255 and 0 <= w2 <= 255):
+            raise LinkError(f"fnirs_led_code 电流码必须在 0..255，收到 {w1}/{w2}")
+        out.append((w1, w2))
+    return [] if all(p == (0, 0) for p in out) else out
+
+
 class SerialReceiver(_ByteReceiver):
     """Type-C(USB转串口) 有线链路。需 pyserial。"""
 
@@ -943,9 +975,16 @@ class SerialReceiver(_ByteReceiver):
                  retry_s: float = 2.0):
         super().__init__(bufsize)
         optical_mode = str(contract.load_run_config().get("optical_mode") or "").strip().upper()
-        if optical_mode not in ("", "SEQ3", "PAR3"):
-            raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ3 或 PAR3")
+        if optical_mode not in ("", "SEQ", "PAR", "SEQ3", "PAR3"):
+            raise LinkError(
+                "config/run.json 的 optical_mode 只能留空、SEQ/PAR（四板十槽）"
+                "或 SEQ3/PAR3（三板七槽）")
         self.optical_mode = optical_mode
+        #: 该模式应看到的帧版本：SEQ/PAR=02（四板十槽），SEQ3/PAR3=03（三板七槽），留空=不判定。
+        #: 界面按它判"光学是否真的跑起来了"，不能再拿 version != 3 一把尺子量两种模式。
+        self.expected_version = {"SEQ": 2, "PAR": 2, "SEQ3": 3, "PAR3": 3}.get(optical_mode, 0)
+        #: 本次要下发的 LED 电流码：[(W1, W2)] × 4 源；空=不下发（固件上电默认为 0=暗场）。
+        self.fnirs_led = _led_codes(contract.load_run_config().get("fnirs_led_code"))
         self.com = com
         self.baud = int(baud)
         self._ser = None
@@ -1181,13 +1220,27 @@ class SerialReceiver(_ByteReceiver):
                     capture=cmd_bytes)
                 _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
                                   3.0, capture=cmd_bytes)
-                # 可选三板试验；只配置采集时序，不擅自设置 LED 电流码。
-                for command in ("FNIRS OPTICAL STOP",
-                                f"FNIRS MODE {self.optical_mode}",
-                                "FNIRS OPTICAL START"):
-                    _send_eeg_command(ser, command,
-                                      f"OK {command}".encode("ascii"), 3.0,
-                                      capture=cmd_bytes)
+                # 交接文档 §5 的命令顺序：STOP（hal=2 暂忙要重试到 hal=0）
+                # → MODE → 逐源 LED 码 → START。LED 码不设就只读到暗场，不能省。
+                stop_reply = b""
+                for _ in range(6):
+                    stop_reply = _send_eeg_command(
+                        ser, "FNIRS OPTICAL STOP", b"OK FNIRS OPTICAL STOP", 3.0,
+                        capture=cmd_bytes)
+                    if not re.search(rb"hal\s*=\s*2\b", stop_reply):
+                        break
+                    time.sleep(0.3)
+                _send_eeg_command(ser, f"FNIRS MODE {self.optical_mode}",
+                                  f"OK FNIRS MODE {self.optical_mode}".encode("ascii"),
+                                  3.0, capture=cmd_bytes)
+                for src, (w1, w2) in enumerate(self.fnirs_led, 1):
+                    # 回包精确格式固件未在文档里给出，按前缀 OK FNIRS LED 匹配；
+                    # 若固件不认这条会抛 LinkError（可见失败），不会静默继续。
+                    _send_eeg_command(ser, f"FNIRS LED {src} {w1} {w2}",
+                                      b"OK FNIRS LED", 3.0, capture=cmd_bytes)
+                _send_eeg_command(ser, "FNIRS OPTICAL START",
+                                  b"OK FNIRS OPTICAL START", 3.0,
+                                  capture=cmd_bytes)
             _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON",
                                           3.0, capture=cmd_bytes)
             self._pre_bytes = bytes(pre) + bytes(cmd_bytes)
@@ -1196,10 +1249,13 @@ class SerialReceiver(_ByteReceiver):
                               if streaming else
                               f"{self.com} @{self.baud} 设备 ID={self.device_id}，模式/校时/开流已确认")
             if self.optical_mode:
-                self.mode_note += (f"；三板光学 {self.optical_mode} 启动命令已确认"
-                                   "（等待固件 DRDY 同步；LED 码未由上位机设置）")
+                led_txt = ("；LED 码 " + "/".join(f"S{i}{p}" for i, p in
+                                                  enumerate(self.fnirs_led, 1))
+                           if self.fnirs_led else "；未设 LED 码（固件默认 0=暗场）")
+                self.mode_note += (f"；光学 {self.optical_mode} 启动命令已确认"
+                                   f"（期望帧版本 {self.expected_version:02d}）" + led_txt)
             else:
-                self.mode_note += "；未请求三板光学模式"
+                self.mode_note += "；未请求光学模式"
         except Exception as exc:
             ser.close()
             if isinstance(exc, LinkError):

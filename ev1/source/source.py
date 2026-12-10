@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import time
 from pathlib import Path
 from typing import Optional, Union
@@ -19,6 +20,41 @@ DEFAULT_PORT = int(_RUN_CFG.get("port") or 5000)
 #: 自动选口时用于识别 USB-UART 的描述关键字。只做候选排序，不猜多个设备。
 _USB_UART_HINTS = ("cp210x", "ch340", "ch9102", "usb to uart", "usb uart",
                    "usb serial")
+
+
+def sync_tolerance_us(default: int = 2000) -> int:
+    """允许的 EEG/光学同步偏移容差(µs)，来自 config/run.json。
+
+    2026-12-10：下位机主循环与 I²C 完成中断存在超时竞态（交接文档 §1/§7），
+    同步抖动会偶尔超差。用户决定先**接收容差内的偏移照常显示**，把竞态排查
+    留到后面；这里只是给显示层一个"多大偏移算可接受"的判据，
+    **不改任何采样值，也不隐藏超差**——超容差照样告警，只是不再把
+    容差内的偏移报成故障。写 0 或留空=关闭容差（任何偏移都算不合格）。
+    """
+    raw = contract.load_run_config().get("fnirs_sync_tolerance_us", default)
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+_SYNC_KEYS = (r"phase_err_us", r"phase_max_us",
+              r"skew2_us", r"skew3_us", r"skew4_us")
+
+
+def parse_sync_offset_us(text: str) -> Optional[int]:
+    """从 FNIRS STATUS 回包里取本轮最大同步偏移(µs)；取不到返回 None。
+
+    实测回包字段名见交接文档 §1：`phase_err_us=2`、`phase_max_us=2`、
+    `skew2..skew4_us=-2..4`。取各字段绝对值的最大值，任缺一项不影响其余。
+    """
+    if not text:
+        return None
+    vals = []
+    for key in _SYNC_KEYS:
+        for m in re.finditer(rf"\b{key}\s*=\s*(-?\d+)", str(text)):
+            vals.append(abs(int(m.group(1))))
+    return max(vals) if vals else None
 
 
 def resolve_com(preferred: str = "") -> tuple[str, str]:
@@ -441,6 +477,8 @@ class RealSource(Source):
         self.fnirs_new_frames = 0
         self.fnirs_phase_unlocked = False
         self.fnirs_phase_unlocked_frames = 0
+        #: 容差内放行：多大同步偏移算可接受（µs），0=关闭容差
+        self.sync_tolerance_us = sync_tolerance_us()
         self._t_first = None
         self._t_last = None
         self._first_dev_seq = self._first_dev_tick = None
@@ -535,6 +573,10 @@ class RealSource(Source):
 
     def stats(self) -> dict:
         d = self._rx.stats()
+        # 同步偏移容差判据：只在"固件报了偏移"时说话，报不出偏移不算合格。
+        off_us = parse_sync_offset_us(d.get("optical_status_raw") or "")
+        tol = int(getattr(self, "sync_tolerance_us", 0) or 0)
+        sync_ok = off_us is not None and (tol <= 0 or off_us <= tol)
         d.update({
             "frames": self.n_frames,
             "crc_bad": self.n_crc_bad,
@@ -543,6 +585,9 @@ class RealSource(Source):
             "fnirs_new_frames": self.fnirs_new_frames,
             "fnirs_phase_unlocked": self.fnirs_phase_unlocked,
             "fnirs_phase_unlocked_frames": self.fnirs_phase_unlocked_frames,
+            "fnirs_sync_offset_us": off_us,
+            "fnirs_sync_tolerance_us": tol,
+            "fnirs_sync_ok": sync_ok,
             "fps": round(self.measured_fps(), 1),
             "buffered_bytes": len(self._buf),
             "dump": str(self._dump.path) if self._dump else None,
