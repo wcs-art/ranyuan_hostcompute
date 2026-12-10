@@ -47,6 +47,9 @@ MAX_DRAW = 20000
 MIN_SPAN_S = 0.2
 #: 量程回差: 变化不到 ±15% 就不改档, 否则每帧跟着噪声跳
 AUTO_HYST = 1.15
+#: 算分位用的最大样本数（等间隔抽稀到这么多再 np.percentile）。
+#: 30 s×1000 SPS 的段有 3 万点，全量算分位每拍 14 路要 2 ms 级；抽稀后量程结论不变。
+_ROBUST_MAX = 512
 #: EEG 固定幅度档(µV)。下拉框文本与 _set_eeg_scale 的量程**必须同源**：
 #: 以前是 addItems 里写一份、_set_eeg_scale 里再写一份 (100,200,500)，
 #: 加档位时漏改一处就会出现"选了 ±1000 却按 ±200 画"。
@@ -1482,6 +1485,11 @@ class Monitor14(QtWidgets.QMainWindow):
             a = a[np.isfinite(a)]
             if a.size < 8:
                 return None
+            # 分位数不必在全量上算：30 s×1000 SPS 有 3 万点，每拍 14 路各算一次
+            # np.percentile 就是 2 ms 级开销，而分位值对等间隔抽稀几乎不敏感
+            # （波形显示本身也按 MAX_DRAW 抽稀）。抽到 ≤2048 点，量程结论不变。
+            if a.size > _ROBUST_MAX:
+                a = a[:: int(np.ceil(a.size / _ROBUST_MAX))]
             lo, hi = np.percentile(a, [AUTO_Q_LO, AUTO_Q_HI])
             if not (hi > lo):
                 return None                 # 常数通道 = 没有数据
@@ -2352,10 +2360,18 @@ class Monitor14(QtWidgets.QMainWindow):
         else:
             # 计算在上位机(文档 §1/§3.6)：固件帧与文本帧都走同一条 MBLL 链。
             # 算不出来(基线未建完/坏道/非光强)时 hbo/hbr 保留 NaN，不画、CSV 留空。
-            _d = self._derive_fnirs(raw, light_valid=getattr(self, "_light_valid", None),
-                                    new_sample=(fnirs_new or not firmware_fnirs))
-            if _d is not None:
-                hbo, hbr, self._last_od = _d
+            # 2026-12-10 提速：占位帧(bit0=0)的 raw 是重复的全零字段，解出来立刻被
+            # 下面的零阶保持覆盖，但 _derive_fnirs 要跑暗修正+滤波+MBLL 一遍。
+            # 1000 SPS 里这是 90% 的帧，白烧约 8% 单核 —— 直接用上一份真实解算值。
+            # CSV 不受影响：_rec_row 按本帧 _slot_real_now 掩码，占位帧本来就写 NaN。
+            if (firmware_fnirs and not fnirs_new and raw is not None
+                    and self._hold_hbo[0] == self._hold_hbo[0]):   # NaN 也算"没有上一份"
+                hbo, hbr = self._hold_hbo, self._hold_hbr
+            else:
+                _d = self._derive_fnirs(raw, light_valid=getattr(self, "_light_valid", None),
+                                        new_sample=(fnirs_new or not firmware_fnirs))
+                if _d is not None:
+                    hbo, hbr, self._last_od = _d
         # 占位槽零阶保持：E3 2026-12-05 实测 ~90% 的帧是 bit0=0 的全零占位，
         # 物理 fNIRS 只有约 100 Hz。若占位帧照写 NaN，1000 Hz 的缓冲里就有 90% 的
         # 断点，重绘时曲线被切成一截一截 —— 现场看到的"一闪一闪"。
@@ -2981,7 +2997,8 @@ class Monitor14(QtWidgets.QMainWindow):
             return self._hist_eeg
         return None
 
-    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int):
+    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int,
+              max_pts: Optional[int] = None):
         """取绝对样本区间 [i0, i0+cnt) 的 (x 秒, 二维切片)，支持回看全程历史。
 
         环形缓冲只有最近 B 个样本；更早的按块压进 HistoryArchive。这里先把
@@ -3022,8 +3039,9 @@ class Monitor14(QtWidgets.QMainWindow):
         ids = np.concatenate([p[0] for p in parts])
         seg = np.concatenate([p[1] for p in parts], axis=1)
         x = ids / fs
-        if seg.shape[1] > MAX_DRAW:
-            step = int(np.ceil(seg.shape[1] / MAX_DRAW))
+        cap = int(max_pts) if max_pts else MAX_DRAW
+        if seg.shape[1] > cap:
+            step = int(np.ceil(seg.shape[1] / cap))
             x = x[::step]; seg = seg[:, ::step]
         return x, seg
 
@@ -3082,20 +3100,41 @@ class Monitor14(QtWidgets.QMainWindow):
             if 0 <= i < len(arr):
                 arr[i].hide()
 
+    def _set_y_range(self, plot, lo: float, hi: float) -> bool:
+        """Y 范围只在真的变了才设。返回是否设过。
+
+        每拍对 14 张图各调一次 setYRange，即使范围一模一样，pyqtgraph 也会走
+        ViewBox.setRange -> 一串信号 emit（实测每拍 30 次 setRange、占 _tick 的
+        五分之一）。fNIRS 平整时上下限常常连续几拍不动，这里先比一次再决定调不调。
+        门限按量程的 0.1%：小于一个像素的差别不重设，视觉上看不出来。
+        """
+        try:
+            cur_lo, cur_hi = plot.getViewBox().viewRange()[1]
+        except Exception:  # noqa: BLE001 - 还没布局时读不到范围，直接设
+            plot.setYRange(lo, hi, padding=0)
+            return True
+        span = max(abs(hi - lo), 1e-12)
+        if abs(cur_lo - lo) <= span * 1e-3 and abs(cur_hi - hi) <= span * 1e-3:
+            return False
+        plot.setYRange(lo, hi, padding=0)
+        return True
+
     def _fit_y(self, plot, i: int, y):
         """按这一路可见数据的鲁棒中心/半幅设 Y 范围（与横轴是否手动缩放无关）。"""
+        changed = True
         if i < self.n_eeg:
             if self.eeg_scale_auto and y.size:
                 rs = self._robust_span(y)
                 mid = rs[0] if rs is not None else float(np.median(y))
                 if np.isfinite(mid):
                     # padding=0: pyqtgraph 默认再给 2% 边距，叠上自己的余量就更扁了
-                    plot.setYRange(mid - self.eeg_scale, mid + self.eeg_scale, padding=0)
+                    changed = self._set_y_range(plot, mid - self.eeg_scale,
+                                                mid + self.eeg_scale)
                 else:
-                    plot.setYRange(-self.eeg_scale, self.eeg_scale, padding=0)
+                    changed = self._set_y_range(plot, -self.eeg_scale, self.eeg_scale)
             else:
                 # 手动档: 保持 ±量程 的绝对语义, 不跟随信号漂移
-                plot.setYRange(-self.eeg_scale, self.eeg_scale, padding=0)
+                changed = self._set_y_range(plot, -self.eeg_scale, self.eeg_scale)
         else:
             # 自动档：固件帧按鲁棒分位贴合（历史行为），文本帧固定 ±500。
             # 固定档：绝对 ±量程，不随信号漂移，与 EEG 固定档语义一致。
@@ -3104,10 +3143,13 @@ class Monitor14(QtWidgets.QMainWindow):
                 finite = np.asarray(y)[np.isfinite(y)]
                 mid = rs[0] if rs is not None else (float(np.median(finite)) if finite.size else 0.0)
                 half = max(rs[1] * 1.1 if rs is not None else 0.0, 10.0)
-                plot.setYRange(mid - half, mid + half, padding=0)
+                changed = self._set_y_range(plot, mid - half, mid + half)
             else:
-                plot.setYRange(-self.fnirs_scale, self.fnirs_scale, padding=0)
-        self._mark_grid_ticks(plot)
+                changed = self._set_y_range(plot, -self.fnirs_scale, self.fnirs_scale)
+        # 上下限读数只在范围真变了才重写：每拍刷 28 个 QLabel 的 setText 也是开销，
+        # 而且字号/位置不变时纯属重复。
+        if changed:
+            self._mark_grid_ticks(plot)
 
     def _mark_grid_ticks(self, plot):
         """网格小图在图内左上/左下写出纵轴上下限（六位原值，7pt）。
