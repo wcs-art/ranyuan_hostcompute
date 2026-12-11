@@ -870,7 +870,9 @@ class Monitor14(QtWidgets.QMainWindow):
         self.battery_pct = -1.0
         self.battery_raw = ""            # 固件回包原文(格式未确认, 用于现场诊断)
         self.eeg_quality = ["--"]*self.n_eeg; self.fnirs_quality = ["--"]*10
+        self._fnirs_quality_detail = ["--"]*10   # 仅显示用的逐通道质量(不参与 mask)
         self._fnirs_levels = []          # S3: 每通道(最小,中位,最大)光强，暗噪声基线显示用
+        self._fnirs_raw_levels = []      # 每通道(最小,中位,最大,相对峰峰)，未定标时显示
         self._quality_error = ""         # 计算失败必须可见，不许静默 pass
         self.timer = QtCore.QTimer(); self.timer.timeout.connect(self._tick); self.timer.start(40)
         self._seq_last = -1; self._lost = 0; self._recv = 0; self._sim_seq = 0
@@ -2077,9 +2079,9 @@ class Monitor14(QtWidgets.QMainWindow):
             q = getattr(self, "fnirs_quality", None)
             if q is not None and len(q) == contract.N_FNIRS:
                 from quality import mask_from_flags
-                # "未标定"/"--" 是没有判定, 不是判定为坏道。固件帧此前被
+                # "未标定"/"--"/"无数据" 是没有判定, 不是判定为坏道。固件帧此前被
                 # fnirs_quality=["未标定"]*10 全量 mask 掉, 导致永远不进 MBLL。
-                no_info = np.array([str(f) in ("--", "未标定", "")
+                no_info = np.array([str(f) in ("--", "未标定", "", "无数据")
                                     for f in q], dtype=bool)
                 valid = mask_from_flags(q) | no_info
             # 数值合法性(暗修正后必须 >0) 与 质控 取交集。
@@ -2475,7 +2477,8 @@ class Monitor14(QtWidgets.QMainWindow):
             except Exception:
                 pass
         if metrics_due:
-            from quality import eeg_contact, fnirs_flags, fnirs_levels
+            from quality import (eeg_contact, fnirs_flags, fnirs_levels,
+                                 fnirs_flags_raw, fnirs_raw_levels)
             try:
                 # 只拿真实采到的样本算接触质量：缓冲区开头的 0 是没数据时的填充，
                 # 把它们算进 RMS 会把"还没采到"误判成"接触差"（假阴性）。
@@ -2492,13 +2495,16 @@ class Monitor14(QtWidgets.QMainWindow):
                     # 不能拿补 0 的通道去判质量。
                     self.eeg_quality = [q[i] if self._ch_ok[i] else "--"
                                         for i in range(self.n_eeg)]
-                if firmware_fnirs:
-                    self.fnirs_quality = ["未标定"] * N_FNIRS
-                    self._fnirs_levels = []
-                elif not self.raw_tail:
+                if not self.raw_tail:
                     self.fnirs_quality = ["--"] * N_FNIRS      # 没有原始光强就不判
+                    self._fnirs_quality_detail = ["--"] * N_FNIRS
                     self._fnirs_levels = []
+                    self._fnirs_raw_levels = []
                 else:
+                    # 分两套状态，避免"看得见"反过来改变解算行为：
+                    #   fnirs_quality        参与 MBLL mask，口径保持原样
+                    #                        (固件=未标定→放行，文本=按判定)
+                    #   _fnirs_quality_detail 只用于界面逐通道显示
                     # 质控按十个通道计算，两个波长先取均值。
                     # 用 50 帧零基线补齐，保持旧 buf_raw[:, -50:] 的口径。
                     n_raw = contract.N_FNIRS * len(contract.FNIRS_WLS)
@@ -2508,8 +2514,20 @@ class Monitor14(QtWidgets.QMainWindow):
                     r[:, -take:] = vals[:, -take:]
                     if r.shape[0] == contract.N_FNIRS * len(contract.FNIRS_WLS):
                         r = r.reshape(contract.N_FNIRS, len(contract.FNIRS_WLS), -1).mean(axis=1)
-                    self.fnirs_quality = fnirs_flags(r)
+                    if firmware_fnirs:
+                        # mask 依赖"未标定=放行"，这条不能动，否则会把现场
+                        # 本来能解算的通道一起判掉(表现就是 ΔHbO/ΔHbR 全空)。
+                        self.fnirs_quality = ["未标定"] * N_FNIRS
+                    else:
+                        self.fnirs_quality = fnirs_flags(r)
+                    # 每通道质量(仅显示)：已定标走文档 §5 的 lux 口径；
+                    # 未定标时 ADC 码套 50/60000 会全判"正常"，改用码值口径。
+                    if getattr(self, "optical_calibrated", False):
+                        self._fnirs_quality_detail = fnirs_flags(r)
+                    else:
+                        self._fnirs_quality_detail = fnirs_flags_raw(r)
                     self._fnirs_levels = fnirs_levels(r)
+                    self._fnirs_raw_levels = fnirs_raw_levels(r)
                 self._quality_error = ""
             except Exception as e:
                 self._quality_err_n = getattr(self, "_quality_err_n", 0) + 1
@@ -2634,7 +2652,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self._refresh_quality()
 
     _Q_COLOR = {"好": "#2e7d32", "接触差": "#e08a00", "坏道": "#c62828",
-                "正常": "#2e7d32", "饱和": "#e08a00", "暗噪声": "#1565c0", "异常": "#c62828"}
+                "正常": "#2e7d32", "饱和": "#e08a00", "暗噪声": "#1565c0",
+                "异常": "#c62828", "无数据": "#757575"}
 
     def _refresh_quality(self):
         """把各通道信号质量显示出来（EEG 坏道、fNIRS 暗噪声/饱和）。"""
@@ -2650,17 +2669,19 @@ class Monitor14(QtWidgets.QMainWindow):
 
         eeg = " ".join(seg(self.eeg_names[i] if i < len(self.eeg_names) else f"EEG{i+1}", s)
                        for i, s in enumerate(self.eeg_quality))
-        # fNIRS 通道多, 只把非"正常"的点名, 正常的给个计数
-        if set(self.fnirs_quality) <= {"--", "未标定"}:
+        # 每通道都点名。只报异常时，"全部正常"与"某几路根本没数据"在界面上
+        # 长得一样，现场无法定位是哪一路不进 MBLL —— 这正是要补的可观测性。
+        # 显示用 detail：固件链路的 fnirs_quality 恒为"未标定"(为了 mask 放行)，
+        # 拿它渲染等于永远一行"未判定"。
+        qd = getattr(self, "_fnirs_quality_detail", None) or self.fnirs_quality
+        if set(qd) <= {"--", "未标定", "无数据"}:
             # 全是"--/未标定"就是还没有判据结果，不能说成"正常 0/10"
-            fs = seg("未判定", self.fnirs_quality[0] if self.fnirs_quality else "--")
+            fs = seg("未判定", qd[0] if qd else "--")
         else:
-            bad = [(i + 1, s) for i, s in enumerate(self.fnirs_quality) if s != "正常"]
-            if bad:
-                fs = " ".join(seg(f"CH{n}", s) for n, s in bad)
-                fs = f"正常 {len(self.fnirs_quality) - len(bad)}/{len(self.fnirs_quality)} | {fs}"
-            else:
-                fs = f'<span style="color:{c["正常"]}">全部正常 {len(self.fnirs_quality)}/{len(self.fnirs_quality)}</span>'
+            parts = [seg(f"CH{i+1}", s) for i, s in enumerate(qd)]
+            fs = " ".join(parts[:5])
+            if len(parts) > 5:
+                fs += "<br>" + " ".join(parts[5:])
         line = f"<b>EEG</b> {eeg} &nbsp;|&nbsp; <b>fNIRS</b> {fs}"
         if self._quality_error:
             self.lbl_quality.setText(line + f"<br><span style='color:#c62828'>{self._quality_error}</span>")
@@ -2678,6 +2699,16 @@ class Monitor14(QtWidgets.QMainWindow):
                                for i, v in enumerate(self._fnirs_levels))
                 line += ("<br><span style='color:#8e8e8e'>暗噪声基线(中位, 原始码值; "
                          f"CSV intensity=暗修正 ADC): {med}</span>")
+                # 判"正常"只说明中位数不为 0，不代表这一路有可用的变化。
+                # 峰峰值摆出来，死线(0)和真在动的一眼能分开，不用等曲线。
+                raw_lv = getattr(self, "_fnirs_raw_levels", None) or []
+                if raw_lv:
+                    amp = " ".join(
+                        f"{i+1}:{v[2]-v[0]:.0f}"
+                        + (f"({v[3]*100:.1f}%)" if v[3] == v[3] else "")
+                        for i, v in enumerate(raw_lv))
+                    line += (f"<br><span style='color:#8e8e8e'>"
+                             f"峰峰值(原始码, 括号=相对波动): {amp}</span>")
         self.lbl_quality.setText(line)
 
     def reset_buffers(self):
@@ -2735,7 +2766,9 @@ class Monitor14(QtWidgets.QMainWindow):
         self._t_rx = None
         self.eeg_quality = ["--"] * self.n_eeg
         self.fnirs_quality = ["--"] * N_FNIRS
+        self._fnirs_quality_detail = ["--"] * N_FNIRS
         self._fnirs_levels = []
+        self._fnirs_raw_levels = []
         self._t_axis_synth = False
         # 换源后指标一并清空: 上一台设备/上一段数据的 50 分不能留在面板上
         self._metrics = {"brain_active": None, "brain_relax": None,

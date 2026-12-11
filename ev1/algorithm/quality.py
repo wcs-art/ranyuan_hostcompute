@@ -135,3 +135,67 @@ def fnirs_flags_by_dark(lux, ref: DarkReference,
 def mask_from_flags(flags) -> np.ndarray:
     """只让"正常"通道进入 MBLL; 其余按文档 §1.5 不做处理。"""
     return np.array([f == "正常" for f in flags], dtype=bool)
+
+
+# --------------------------------------------------------------------------
+# 未定标时的 fNIRS 通道质量：只用与单位无关的判据
+# --------------------------------------------------------------------------
+#
+# fnirs_flags() 的 50/60000 是 lux(光功率密度)口径，来自文档 §5。未定标时
+# 送进来的是 ADC 码(现场约 1000)，落在 50~60000 区间是必然结果，套 lux 阈值
+# 会把十路全判"正常"—— 等于没有判别力，现场看不出哪一路真有问题。
+# 所以未定标时改用下面这套判据，它不依赖 lux_per_lsb，也不声称光强合规。
+
+
+def fnirs_flags_raw(raw, sat_code: float = 65535.0) -> list[str]:
+    """未定标时按 ADC 码判每通道质量: 正常 / 暗噪声 / 饱和 / 异常 / 无数据。
+
+    判据只用与标定无关的量：
+      无数据 —— 空窗口(这一路没有可判样本)
+      异常   —— 含 NaN/Inf(坏数据，不是"没送")
+      暗噪声 —— 中位数 <= 0，物理上不可能有光；固件全零占位帧也落在这里
+      饱和   —— 中位数 >= sat_code。默认取 16bit 满量程 65535，是码值口径
+                的占位上限；甲方给出真实 ADC 位宽/满量程后应替换此默认值。
+      正常   —— 其余
+
+    仍用中位数而非均值：暗基线是持续低电平，均值会被个别尖峰拉回正常区。
+    """
+    out: list[str] = []
+    for v in np.atleast_2d(raw):
+        a = np.asarray(v, dtype=float).reshape(-1)
+        if a.size == 0:
+            out.append("无数据")
+            continue
+        finite = a[np.isfinite(a)]
+        if finite.size != a.size:
+            out.append("异常")
+            continue
+        med = float(np.median(a))
+        if med <= 0.0:
+            out.append("暗噪声")
+        elif sat_code > 0 and med >= sat_code:
+            out.append("饱和")
+        else:
+            out.append("正常")
+    return out
+
+
+def fnirs_raw_levels(raw) -> list[tuple[float, float, float, float]]:
+    """每通道 (最小, 中位, 最大, 峰峰值/中位) 原始码可观测量。
+
+    质量判"正常"不等于信号好用，把这三个数一起摆出来，现场能自己判断
+    这一路是不是"有光但没变化"。相对峰峰值无量纲，未定标也能比较通道间
+    谁在动、谁是死线。
+    """
+    out: list[tuple[float, float, float, float]] = []
+    for v in np.atleast_2d(raw):
+        a = np.asarray(v, dtype=float).reshape(-1)
+        a = a[np.isfinite(a)]
+        if a.size == 0:
+            out.append((float("nan"),) * 4)
+            continue
+        med = float(np.median(a))
+        p2p = float(a.max() - a.min())
+        rel = p2p / abs(med) if med else float("nan")
+        out.append((float(a.min()), med, float(a.max()), rel))
+    return out
