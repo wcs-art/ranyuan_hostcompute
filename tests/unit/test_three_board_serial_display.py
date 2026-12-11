@@ -140,6 +140,10 @@ class ThreeBoardSerialDisplayTest(unittest.TestCase):
                 elif command.startswith("DEVICE ID SET "):
                     self.pending = (f"OK DEVICE ID id={command[14:]}\r\n"
                                     .encode("ascii"))
+                elif command == "FNIRS OPTICAL STOP":
+                    self.pending = b"OK FNIRS OPTICAL STOP hal=0\r\n"
+                elif command == "EEG RATE 1000":
+                    self.pending = b"OK EEG RATE selected=1000 active=1000 uart_baud=3000000\r\n"
                 else:
                     self.pending = f"OK {command} result=0\r\n".encode("ascii")
                 return len(data)

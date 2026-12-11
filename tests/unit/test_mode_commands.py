@@ -94,7 +94,7 @@ class ModeCommandTest(unittest.TestCase):
         sync = [w for w in port.writes if w.startswith(b"TIME SYNC ")]
         self.assertEqual(len(sync), 1)
         self.assertEqual(port.writes,
-                         [b"EEG OUTPUT UART\r\n", b"EEG UART OFF\r\n",
+                         [b"EEG UART OFF\r\n", b"EEG OUTPUT UART\r\n",
                           b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
                           sync[0], b"EEG UART ON\r\n"])
         self.assertFalse(port.closed)
@@ -107,7 +107,7 @@ class ModeCommandTest(unittest.TestCase):
                 self.ready_sent = False
 
             def write(self, data):
-                if data == b"EEG OUTPUT UART\r\n" and self.first_output:
+                if data == b"EEG UART OFF\r\n" and self.first_output:
                     self.first_output = False
                     self.writes.append(data)
                     self.pending = (b"BOOT reset=OTHER\r\n"
@@ -127,18 +127,18 @@ class ModeCommandTest(unittest.TestCase):
              mock.patch.object(receivers_module.time, "monotonic",
                                side_effect=lambda: next(ticks)):
             SerialReceiver(com="COM17")._open()
-        self.assertEqual(port.writes.count(b"EEG OUTPUT UART\r\n"), 2)
+        self.assertEqual(port.writes.count(b"EEG UART OFF\r\n"), 2)
         self.assertIn(b"EEG UART ON\r\n", port.writes)
 
     def test_uart_mode_does_not_retry_timeout_without_boot_log(self):
-        port = FakeSerial({b"EEG OUTPUT UART\r\n": b"unrelated noise\r\n"})
+        port = FakeSerial({b"EEG UART OFF\r\n": b"unrelated noise\r\n"})
         ticks = iter(i * 0.1 for i in range(10000))
         with mock.patch("serial.Serial", return_value=port), \
              mock.patch.object(receivers_module.time, "monotonic",
                                side_effect=lambda: next(ticks)):
             with self.assertRaisesRegex(LinkError, "没有收到固件确认"):
                 SerialReceiver(com="COM17")._open()
-        self.assertEqual(port.writes.count(b"EEG OUTPUT UART\r\n"), 1)
+        self.assertEqual(port.writes.count(b"EEG UART OFF\r\n"), 2)
 
     def test_udp_mode_releases_control_port(self):
         port = FakeSerial()
@@ -226,7 +226,7 @@ class ModeCommandTest(unittest.TestCase):
             SerialReceiver(com="COM17", baud=921600)._open()
         sync = [w for w in port.writes if w.startswith(b"TIME SYNC ")]
         self.assertEqual(len(sync), 1)
-        self.assertEqual(port.writes, [b"EEG OUTPUT UART\r\n", b"EEG UART OFF\r\n",
+        self.assertEqual(port.writes, [b"EEG UART OFF\r\n", b"EEG OUTPUT UART\r\n",
                                        b"DEVICE UID\r\n", b"DEVICE ID SET 1\r\n",
                                        sync[0], b"EEG UART ON\r\n",
                                        b"CHARGE OFF\r\n", b"EEG UART ON\r\n"])
@@ -239,6 +239,7 @@ class ModeCommandTest(unittest.TestCase):
                 b"OK EEG UART ON\r\n"],
             b"CHARGE OFF\r\n": b"OK CHARGE OFF result=0\r\n",
             b"FNIRS OPTICAL STOP\r\n": b"OK FNIRS OPTICAL STOP hal=0\r\n",
+            b"EEG RATE 1000\r\n": b"OK EEG RATE selected=1000 active=1000 uart_baud=3000000\r\n",
             b"FNIRS MODE SEQ3\r\n": b"OK FNIRS MODE SEQ3 prf_hz=400\r\n",
             b"FNIRS OPTICAL START\r\n": b"OK FNIRS OPTICAL START mode=3 prf_hz=400 hal=0\r\n",
         })
@@ -252,6 +253,74 @@ class ModeCommandTest(unittest.TestCase):
         self.assertLess(commands.index(b"FNIRS OPTICAL START\r\n"),
                         len(commands) - 1)
         self.assertEqual(commands[-1], b"EEG UART ON\r\n")
+
+    def test_four_board_reconnect_waits_for_optical_cleanup(self):
+        port = FakeSerial({
+            b"FNIRS OPTICAL STOP\r\n": [b"OK FNIRS OPTICAL STOP hal=2\r\n",
+                                          b"OK FNIRS OPTICAL STOP hal=0\r\n"],
+            b"EEG RATE 1000\r\n": b"OK EEG RATE selected=1000 active=1000 uart_baud=3000000\r\n",
+            b"FNIRS MODE SEQ\r\n": b"OK FNIRS MODE SEQ\r\n",
+            **{f"FNIRS LED {i} 25 25\r\n".encode("ascii"):
+               f"OK FNIRS LED source={i} wave1=25 wave2=25 preset=1 applied=0\r\n".encode("ascii")
+               for i in range(1, 5)},
+            b"FNIRS OPTICAL START\r\n": b"OK FNIRS OPTICAL START mode=1 prf_hz=400 hal=0\r\n",
+        })
+        with mock.patch.object(receivers_module.contract, "load_run_config",
+                               return_value={"optical_mode": "SEQ",
+                                             "optical_led_codes": [[25, 25]] * 4}), \
+             mock.patch("serial.Serial", return_value=port):
+            rx = SerialReceiver(com="COM17", baud=3_000_000)
+            rx._open()
+        commands = port.writes
+        stops = [i for i, command in enumerate(commands)
+                 if command == b"FNIRS OPTICAL STOP\r\n"]
+        self.assertEqual(len(stops), 2)
+        self.assertLess(stops[-1], commands.index(b"FNIRS MODE SEQ\r\n"))
+        self.assertLess(commands.index(b"EEG RATE 1000\r\n"),
+                        commands.index(b"FNIRS OPTICAL START\r\n"))
+        self.assertEqual(sum(command.startswith(b"FNIRS LED ") for command in commands), 4)
+        self.assertLess(commands.index(b"FNIRS LED 4 25 25\r\n"),
+                        commands.index(b"FNIRS OPTICAL START\r\n"))
+        self.assertIn("四板十槽", rx.mode_note)
+        self.assertIn("LED 码=", rx.mode_note)
+
+    def test_serial_small_reads_are_batched_without_losing_bytes(self):
+        rx = SerialReceiver(com="COM17", baud=3_000_000)
+        rx.running = True
+
+        class SmallReads:
+            in_waiting = 100
+            reads = 0
+
+            def read(self, _size):
+                self.reads += 1
+                if self.reads == 200:
+                    rx.running = False
+                return bytes([self.reads % 256]) * 100
+
+        with mock.patch.object(rx, "_poll_if_due"), mock.patch.object(rx, "_consume_bytes"):
+            rx._read_loop(SmallReads())
+        chunks = []
+        while True:
+            chunk = rx.pop()
+            if chunk is None:
+                break
+            chunks.append(chunk)
+        self.assertEqual(sum(map(len, chunks)), 20_000)
+        self.assertLess(len(chunks), 20)
+        self.assertEqual(rx.n_queue_dropped, 0)
+
+    def test_disconnect_turns_off_firmware_uart_stream(self):
+        rx = SerialReceiver(com="COM17", baud=3_000_000)
+        port = FakeSerial()
+        rx._ser = port
+        rx.running = True
+        with mock.patch.object(rx, "_text_transaction", side_effect=lambda command, *_: (
+                bool(port.write(command.encode("ascii") + b"\r\n")), "", b"OK EEG UART OFF\r\n")):
+            rx.stop()
+        self.assertEqual(port.writes[-1], b"EEG UART OFF\r\n")
+        self.assertTrue(port.closed)
+        self.assertFalse(rx.running)
 
     def test_udp_charge_lock_is_cleared_before_retry(self):
         port = FakeSerial({

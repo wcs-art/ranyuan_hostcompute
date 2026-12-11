@@ -69,6 +69,17 @@ class _FakeSerial:
                 self._pending_ack = b"DEVICE UID 00112233445566778899AABB id=0\r\n"
             elif cmd.startswith("DEVICE ID SET "):
                 self._pending_ack = f"OK DEVICE ID id={cmd[14:]}\r\n".encode("ascii")
+            elif cmd.startswith("FNIRS OPTICAL STOP"):
+                # 真实固件回 "hal="(0=清理完成, 2=暂忙)，不是通用的 "result="。
+                self._pending_ack = b"OK FNIRS OPTICAL STOP hal=0\r\n"
+            elif cmd.startswith("EEG RATE "):
+                rate = cmd.split()[-1]
+                self._pending_ack = (f"OK EEG RATE selected={rate} "
+                                     f"active={rate}\r\n").encode("ascii")
+            elif cmd.startswith("FNIRS LED "):
+                _, _, src, w1, w2 = cmd.split()
+                self._pending_ack = (f"OK FNIRS LED source={src} wave1={w1} "
+                                     f"wave2={w2} preset=1\r\n").encode("ascii")
             else:
                 self._pending_ack = f"OK {cmd} result=0\r\n".encode("ascii")
         return len(data)
@@ -89,7 +100,10 @@ def fake_serial(monkeypatch, tmp_path):
         # 源码 new 了 write_timeout=2（写命令要限时），mock 必须收下这个参数，
         # 否则测试报 "unexpected keyword argument 'write_timeout'" —— 那是 mock 落后，
         # 不是串口链路坏了。其余未知关键字一并吞掉，避免以后加参数又挂。
-        fs = _FakeSerial(com, baud, timeout, fail_after=3 if not made else None)
+        # fail_after 取 20 而不是 3：启动握手现在要发 STOP 重试 + EEG RATE + 4×LED，
+        # 途中偶尔会多读一次 payload；阈值太小会把"握手还没完"误判成"设备被拔"，
+        # 于是 stop() 的停流确认偶发失败。断线仍发生在读帧阶段，语义不变。
+        fs = _FakeSerial(com, baud, timeout, fail_after=20 if not made else None)
         made.append(fs)
         return fs
 
