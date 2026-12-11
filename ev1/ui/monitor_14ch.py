@@ -420,7 +420,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._t_sampling0 = None     # 本次记录的第 1 帧采样时刻, 写 CSV 时归零
         cw = QtWidgets.QWidget(); self.setCentralWidget(cw); lay = QtWidgets.QVBoxLayout(cw)
         bar = QtWidgets.QHBoxLayout()
-        self.btn_pause = QtWidgets.QPushButton("暂停"); self.btn_pause.setCheckable(True)
+        self.btn_pause = QtWidgets.QPushButton("暂停显示"); self.btn_pause.setCheckable(True)
         self.btn_pause.toggled.connect(lambda v: setattr(self, "paused", v))
         self.cmb_fnirs = QtWidgets.QComboBox(); self.cmb_fnirs.addItems(["ΔHbO2", "ΔHbR"])
         self._set_fnirs_combo_items()
@@ -2635,13 +2635,32 @@ class Monitor14(QtWidgets.QMainWindow):
             self.fs_eeg = self.fs_eeg * 0.9 + fs * 0.1
             self.fs_fnirs = self.fs_eeg
 
+    def _take_frames(self):
+        """Keep the live link drained even while the plot is visually paused."""
+        if self._receiver is None:
+            return
+        try:
+            batch = self._receiver.poll_frames()
+            for fr in batch:
+                self.push_frame(*fr) if isinstance(fr, tuple) else self.push_frame(**fr)
+            if len(batch) > self._ui_max_batch:
+                self._ui_max_batch = len(batch)
+        except Exception as e:
+            self._tick_errors = getattr(self, "_tick_errors", 0) + 1
+            if self._tick_errors in (1, 100, 1000):
+                self.lbl.setText(f"⚠ 帧处理异常 x{self._tick_errors}: "
+                                 f"{type(e).__name__}: {e}")
+
     def _tick(self, force: bool = False, repaint_only: bool = False):
         # force=True 只表示"用户动作要立刻重画"，不表示"暂停期间继续收数据"。
         # 旧写法把两件事绑在一起：暂停后双击放大(force)会偷偷取走串口缓冲里的帧，
         # 时间轴跟着往前跳 —— 现场就是"暂停了还在动 / 只剩最后一段"。
         # repaint_only 是用户主动换显示(HbO2/HbR), 暂停时也必须重画已有缓冲,
         # 不能被 paused 挡在门外 —— 否则切指标后画面停留在旧那一路。
-        if self.paused and not force and not repaint_only: return
+        if self.paused and not force and not repaint_only:
+            if getattr(self._receiver, "kind", "") == "real":
+                self._take_frames()
+            return
         frozen = self.paused
         # repaint_only: 只把已有缓冲按当前显示选项重画一遍。
         # 用于切换 ΔHbO2/ΔHbR 这类"换数据源"的动作：此刻就算板子已停发超过 2 s，
@@ -2650,22 +2669,7 @@ class Monitor14(QtWidgets.QMainWindow):
             frozen = True
         # 唯一数据入口: _receiver。没有 receiver 就不产生任何数据(不造数)。
         if not frozen and self._receiver is not None:
-            # 实机/录播: 每节拍取帧并push, 解析(帧头/seq/μV折算/事件)在receivers+device_frame里做
-            try:
-                batch = self._receiver.poll_frames()
-                for fr in batch:
-                    self.push_frame(*fr) if isinstance(fr, tuple) else self.push_frame(**fr)
-                # 一拍最多推进多少帧：正常应≈帧率/25。远大于它说明数据是成批到的，
-                # 波形就会"停一下再猛跳"，这是区分链路成批和绘制太慢的直接证据。
-                if len(batch) > self._ui_max_batch:
-                    self._ui_max_batch = len(batch)
-            except Exception as e:
-                # 以前这里是 except: pass —— 帧处理一抛异常就整条链静默停摆,
-                # 界面上还是"在跑", 实际一帧没进、一行没存。现在至少报出来。
-                self._tick_errors = getattr(self, "_tick_errors", 0) + 1
-                if self._tick_errors in (1, 100, 1000):
-                    self.lbl.setText(f"⚠ 帧处理异常 x{self._tick_errors}: "
-                                     f"{type(e).__name__}: {e}")
+            self._take_frames()
             self._update_rate()
         # 状态栏独立刷新: 一帧没到也要显示"等待数据", 不能等 push_frame 才更新
         self._st_tick += 1

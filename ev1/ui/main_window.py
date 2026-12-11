@@ -128,7 +128,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-09b]")
+                            "  [build 2026-12-10c]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -212,7 +212,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.cmb_win.currentIndexChanged.connect(self._sync_window_choice)
         f1.addWidget(QtWidgets.QLabel("fNIRS 默认ΔHbO2, 可切ΔHbR (S1)")); f1.addWidget(self.cmb_fnirs)
         f1.addWidget(QtWidgets.QLabel("时间窗")); f1.addWidget(self.cmb_win)
-        self.btn_pause = QtWidgets.QPushButton("暂停/继续 (S1)")
+        self.btn_pause = QtWidgets.QPushButton("暂停/继续显示 (S1)")
         self.btn_pause.setCheckable(True)
         self.btn_pause.toggled.connect(self._set_paused)
         f1.addWidget(self.btn_pause)
@@ -394,7 +394,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_link.setStyleSheet("color:#8a6d00;")
         bl.addWidget(self.lbl_link)
         # 三处暂停按钮共用一个入口，勾选 = 正在刷新波形
-        self.btn_start = QtWidgets.QPushButton("运行中 · 暂停")
+        self.btn_start = QtWidgets.QPushButton("正在显示 · 暂停显示")
         self.btn_start.setMinimumSize(130, 78); self.btn_start.setCheckable(True)
         self.btn_start.toggled.connect(lambda v: self._set_paused(not v))
         bl.addWidget(self.btn_start)
@@ -601,14 +601,16 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._update_connection_fields()
 
     def _disconnect(self, silent: bool = False):
+        stop_error = ""
         if self.source is not None:
             try:
                 self.source.stop()
             except Exception as e:  # noqa: BLE001
+                stop_error = str(e)
                 self._say(f"[WARN] 关闭链路异常: {e}", False)
         self.source = None
         self._link_kind = self._link_com = ""
-        self._link_error = None
+        self._link_error = stop_error or None
         self._charge_override = None     # 换链路后旧命令状态不能带过去
         self._charge_override_raw = None
         self._auto_charge_sent = False
@@ -621,6 +623,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             p.setTitle(self.mon.eeg_names[i])
         self.lbl_link.setText("链路: 未连接（选好类型和端口后点「连接并采集」）")
         self.lbl_link.setStyleSheet("color:#666666;")
+        if stop_error:
+            self.lbl_link.setText(f"链路: 串口已释放，但固件停采未确认：{stop_error}")
+            self.lbl_link.setStyleSheet("color:#b00020;")
         if hasattr(self, "btn_conn"):
             self.btn_conn.setText("▶ 接收 EEG" if self.cmb_src.currentData() == "udp"
                                   else "▶ 连接并采集")
@@ -672,6 +677,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.source = src
         self._link_error = None
         self.mon.attach_receiver(src)
+        self._set_paused(False)  # 新会话不能继承上次的暂停状态
         kind = getattr(src, "kind", "")
         title = self._base_title
         for i, p in enumerate(self.mon.plots[:self.mon.n_eeg]):
@@ -685,7 +691,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             for i, p in enumerate(self.mon.plots[:self.mon.n_eeg]):
                 p.setTitle(f"CH{i+1}（原始值）")
         self.setWindowTitle(title)
-        self.btn_conn.setText("■ 断开")
+        self.btn_conn.setText("■ 停止接收并断开")
         note = getattr(getattr(src, "_rx", None), "mode_note", "")
         if note:
             self._say("[MODE] " + note)
@@ -914,14 +920,20 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
-        elif requested_optical and frames >= 100 and int(st.get("fnirs_version") or 0) != 3:
+        elif (requested_optical and frames >= 100 and
+              int(st.get("fnirs_version") or 0) !=
+              (2 if requested_optical in ("SEQ", "PAR") else 3)):
             self.lbl_link.setText(
                 base + f"\n⚠ EEG 帧仍是版本 {int(st.get('fnirs_version') or 0):02d}；"
-                "三板光学尚未持续运行。" +
+                f"{requested_optical} 光学尚未持续运行。" +
                 (f"FNIRS STATUS: {optical_status}" if optical_status else
                  "正在等待 FNIRS STATUS 诊断回包"))
             self.lbl_link.setStyleSheet("color:#c25e00;")
-        elif requested_optical and st.get("fnirs_phase_unlocked"):
+        elif (requested_optical and frames >= 1000 and
+              int(st.get("fnirs_new_frames") or 0) == 0):
+            self.lbl_link.setText(base + "\n⚠ 已收到 EEG，但没有新光学轮次；检查 FNIRS STATUS、LED 设置与光学板连接")
+            self.lbl_link.setStyleSheet("color:#c25e00;")
+        elif requested_optical in ("SEQ3", "PAR3") and st.get("fnirs_phase_unlocked"):
             self.lbl_link.setText(
                 base + "\n⚠ 三板七槽继续采集，但 EEG/光学相位超过 1 ms；"
                 "此数据只供试验，尚不满足同步验收")
@@ -1094,7 +1106,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             b.blockSignals(True)
             b.setChecked(want)
             b.blockSignals(False)
-        self.btn_start.setText("已停止 · 启动" if on else "运行中 · 暂停")
+        self.btn_start.setText("显示已暂停 · 继续" if on else "正在显示 · 暂停显示")
 
     def _sync_window_choice(self, index):
         """内层时间窗改为外层也有的档位时，让两个选择框保持一致。"""

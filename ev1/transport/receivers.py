@@ -108,6 +108,40 @@ class ChargeLockError(LinkError):
     """固件明确拒绝 EEG 传输，因为充电禁传正在生效。"""
 
 
+def _write_serial_command(ser, command: str) -> None:
+    """Give the firmware's one-byte UART RX interrupt time to rearm at 3 Mbaud."""
+    data = command.encode("ascii") + b"\r\n"
+    if int(getattr(ser, "baudrate", 0) or 0) < 3_000_000:
+        ser.write(data)
+        ser.flush()
+        return
+    # A separator completes any partial line left by an interrupted session.
+    # Flush each byte so the USB-UART driver cannot merge the paced writes.
+    for byte in b"\r\n" + data:
+        ser.write(bytes((byte,)))
+        ser.flush()
+        time.sleep(0.001)
+
+
+def _stop_optical_until_idle(ser, capture: Optional[bytearray] = None,
+                             timeout_s: float = 3.0) -> None:
+    """HAL_BUSY (hal=2) means cleanup is pending, even though firmware says OK."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        reply = _send_eeg_command(
+            ser, "FNIRS OPTICAL STOP",
+            re.compile(rb"OK FNIRS OPTICAL STOP hal=[0-9]+\r?\n"),
+            max(0.1, min(1.0, deadline - time.monotonic())),
+            capture=capture)
+        matches = re.findall(rb"OK FNIRS OPTICAL STOP hal=(\d+)\r?\n", reply)
+        if matches and int(matches[-1]) == 0:
+            return
+        if not matches or int(matches[-1]) != 2:
+            raise LinkError(f"FNIRS OPTICAL STOP 未完成: {reply[-160:]!r}")
+        time.sleep(0.02)
+    raise LinkError("FNIRS OPTICAL STOP 一直返回 hal=2，光学清理未完成")
+
+
 #: 充电控制命令与回包格式来自下位机 README_UART_COMMANDS.md:43-44：
 #:   CHARGE ON  -> OK/ERR CHARGE ON  result=<u>\r\n
 #:   CHARGE OFF -> OK/ERR CHARGE OFF result=<u>\r\n
@@ -137,8 +171,7 @@ def _send_charge_text(ser, on: bool, timeout_s: float = 3.0) -> tuple[bool, str]
     """在指定串口上发一条 CHARGE 命令，等带完整 result 的回包。"""
     command = CHARGE_COMMANDS[bool(on)]
     ser.reset_input_buffer()
-    ser.write(command.encode("ascii") + b"\r\n")
-    ser.flush()
+    _write_serial_command(ser, command)
     deadline = time.monotonic() + timeout_s
     received = bytearray()
     while time.monotonic() < deadline:
@@ -183,8 +216,7 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
     """
     if reset:
         ser.reset_input_buffer()
-    ser.write(command.encode("ascii") + b"\r\n")
-    ser.flush()
+    _write_serial_command(ser, command)
     deadline = time.monotonic() + timeout_s
     received = bytearray()
     total_bytes = 0
@@ -213,9 +245,12 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
             line = received.split(b"CHARGE OFF result=", 1)[1].split(b"\n", 1)[0].strip()
             raise LinkError(f"CHARGE OFF 未实际生效 (result={line.decode('ascii', 'replace')})；请检查电源管理芯片")
         del received[:-4096]
+    reason = ("固件把控制命令判成 UNKNOWN；其 UART RX 可能漏字节或保留了残缺命令"
+              if b"ERR UNKNOWN COMMAND" in received else
+              "固件没有返回确认；请检查其 UART RX 接收状态")
     raise CommandTimeoutError(f"{command} 已发送，但 {timeout_s:g}s 内没有收到固件确认"
                               f"（期间收到 {total_bytes} 字节，尾部原文: {bytes(received[-160:])!r}）；"
-                              "请检查控制串口和波特率")
+                              + reason)
 
 
 def _device_id_for_uid(uid: str) -> tuple[int, dict[str, int]]:
@@ -942,10 +977,21 @@ class SerialReceiver(_ByteReceiver):
     def __init__(self, com: str = "COM3", baud: int = DEFAULT_BAUD, bufsize: int = MAX_DGRAM,
                  retry_s: float = 2.0):
         super().__init__(bufsize)
-        optical_mode = str(contract.load_run_config().get("optical_mode") or "").strip().upper()
-        if optical_mode not in ("", "SEQ3", "PAR3"):
-            raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ3 或 PAR3")
+        run_config = contract.load_run_config()
+        optical_mode = str(run_config.get("optical_mode") or "").strip().upper()
+        if optical_mode not in ("", "SEQ", "PAR", "SEQ3", "PAR3"):
+            raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ、PAR、SEQ3 或 PAR3")
         self.optical_mode = optical_mode
+        self.eeg_rate_hz = int(run_config.get("eeg_rate_hz") or 1000)
+        if self.eeg_rate_hz not in (250, 500, 1000):
+            raise LinkError("eeg_rate_hz 只能为 250、500 或 1000")
+        led_codes = run_config.get("optical_led_codes") or []
+        if (not isinstance(led_codes, list) or len(led_codes) not in (0, 4)
+                or any(not isinstance(pair, list) or len(pair) != 2
+                       or any(type(code) is not int or code not in range(64)
+                              for code in pair) for pair in led_codes)):
+            raise LinkError("optical_led_codes 必须为空或四组 [W1码,W2码]，每码 0..63")
+        self.optical_led_codes = led_codes
         self.com = com
         self.baud = int(baud)
         self._ser = None
@@ -1023,8 +1069,7 @@ class SerialReceiver(_ByteReceiver):
             self._text_waiter = waiter
             try:
                 ser.reset_input_buffer()
-                ser.write(command.encode("ascii") + b"\r\n")
-                ser.flush()
+                _write_serial_command(ser, command)
             except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
                 self._text_waiter = None
                 raise LinkError(f"串口 {self.com} 发 {command} 失败: {exc}") from exc
@@ -1044,7 +1089,7 @@ class SerialReceiver(_ByteReceiver):
         finally:
             self._text_waiter = None
 
-    def _text_transaction(self, command: str, expected: bytes,
+    def _text_transaction(self, command: str, expected: Union[bytes, re.Pattern],
                           timeout_s: float) -> tuple[bool, str, bytes]:
         """在已打开的串口句柄上发一条文本命令并等回包，返回 (成功, 说明, 原文)。
 
@@ -1062,8 +1107,7 @@ class SerialReceiver(_ByteReceiver):
             self._text_waiter = waiter
             try:
                 ser.reset_input_buffer()
-                ser.write(command.encode("ascii") + b"\r\n")
-                ser.flush()
+                _write_serial_command(ser, command)
             except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
                 self._text_waiter = None
                 raise LinkError(f"串口 {self.com} 发 {command} 失败: {exc}") from exc
@@ -1075,7 +1119,8 @@ class SerialReceiver(_ByteReceiver):
                     chunk = bytes(waiter["buf"])
                     waiter["buf"].clear()
                 received.extend(chunk)
-                if expected in received:
+                if (expected in received if isinstance(expected, bytes)
+                        else expected.search(received) is not None):
                     return True, f"{command} 已确认", bytes(received)
                 if (b"blocked by charge lock" in received
                         or b"ERR EEG UART" in received):
@@ -1150,20 +1195,20 @@ class SerialReceiver(_ByteReceiver):
             streaming = pre.count(frame_head) >= 2
             cmd_bytes = bytearray()
             try:
-                _start_eeg_with_charge_unlock(
-                    ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
-                    3.0, capture=cmd_bytes, reset=not streaming)
+                # Stop the old 100 B stream before any mode/identity command.
+                _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
+                                  3.0, capture=cmd_bytes, reset=not streaming)
             except CommandTimeoutError:
                 boot_trace = pre + bytes(cmd_bytes)
-                if _boot_log_offset(boot_trace) < 0:
-                    raise
-                _wait_for_command_ready(ser, boot_trace, cmd_bytes)
-                # 自检前发出的命令可能根本没有进入固件接收器，必须重发。
-                _start_eeg_with_charge_unlock(
-                    ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
-                    3.0, capture=cmd_bytes, reset=not streaming)
-            _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
-                              3.0, capture=cmd_bytes, reset=not streaming)
+                if _boot_log_offset(boot_trace) >= 0:
+                    _wait_for_command_ready(ser, boot_trace, cmd_bytes)
+                # Boot self-test or a damaged partial command may have consumed
+                # the first request. A fresh line separator precedes the retry.
+                _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
+                                  3.0, capture=cmd_bytes)
+            _start_eeg_with_charge_unlock(
+                ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
+                3.0, capture=cmd_bytes)
             # Discard frames produced before this session's ID assignment.
             pre = b""
             cmd_bytes.clear()
@@ -1181,12 +1226,22 @@ class SerialReceiver(_ByteReceiver):
                     capture=cmd_bytes)
                 _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
                                   3.0, capture=cmd_bytes)
-                # 可选三板试验；只配置采集时序，不擅自设置 LED 电流码。
-                for command in ("FNIRS OPTICAL STOP",
-                                f"FNIRS MODE {self.optical_mode}",
+                _stop_optical_until_idle(ser, capture=cmd_bytes)
+                _send_eeg_command(ser, f"EEG RATE {self.eeg_rate_hz}",
+                                  re.compile(
+                                      rf"OK EEG RATE selected={self.eeg_rate_hz} active={self.eeg_rate_hz}[^\r\n]*\r?\n".encode("ascii")),
+                                  3.0, capture=cmd_bytes)
+                # 只配置采集时序；LED 电流码需由本次测试配置明确给出。
+                for command in (f"FNIRS MODE {self.optical_mode}",
+                                *(f"FNIRS LED {source} {pair[0]} {pair[1]}"
+                                  for source, pair in enumerate(self.optical_led_codes, 1)),
                                 "FNIRS OPTICAL START"):
+                    expected = (re.compile(
+                        rb"OK FNIRS LED source=\d+ wave1=\d+ wave2=\d+ preset=1[^\r\n]*\r?\n")
+                        if command.startswith("FNIRS LED ") else
+                        f"OK {command}".encode("ascii"))
                     _send_eeg_command(ser, command,
-                                      f"OK {command}".encode("ascii"), 3.0,
+                                      expected, 3.0,
                                       capture=cmd_bytes)
             _start_eeg_with_charge_unlock(ser, "EEG UART ON", b"OK EEG UART ON",
                                           3.0, capture=cmd_bytes)
@@ -1196,10 +1251,13 @@ class SerialReceiver(_ByteReceiver):
                               if streaming else
                               f"{self.com} @{self.baud} 设备 ID={self.device_id}，模式/校时/开流已确认")
             if self.optical_mode:
-                self.mode_note += (f"；三板光学 {self.optical_mode} 启动命令已确认"
-                                   "（等待固件 DRDY 同步；LED 码未由上位机设置）")
+                boards = "四板十槽" if self.optical_mode in ("SEQ", "PAR") else "三板七槽"
+                led_note = (f"LED 码={self.optical_led_codes}"
+                            if self.optical_led_codes else "LED 码未由上位机设置")
+                self.mode_note += (f"；{boards}光学 {self.optical_mode} 启动命令已确认"
+                                   f"（等待固件 DRDY 同步；{led_note}）")
             else:
-                self.mode_note += "；未请求三板光学模式"
+                self.mode_note += "；未请求光学模式"
         except Exception as exc:
             ser.close()
             if isinstance(exc, LinkError):
@@ -1320,6 +1378,8 @@ class SerialReceiver(_ByteReceiver):
         self._query_commands(ser, force_battery=force)
 
     def _read_loop(self, ser) -> None:
+        pending = bytearray()
+        last_push = time.monotonic()
         while self.running:
             self._poll_if_due(ser, time.monotonic())
             n = ser.in_waiting or 1
@@ -1338,7 +1398,17 @@ class SerialReceiver(_ByteReceiver):
                                   "非上位机下发）。上位机已停用自动充电命令，"
                                   "恢复 EEG 需下位机解除 CHARGE LOCK 并发 EEG UART ON")
                 self._status_tail = status[-64:]
-                self._push(d)
+                pending.extend(d)
+            now = time.monotonic()
+            # A 3M serial driver can return tiny reads. Queueing each read
+            # overflows the 1000-item queue during a short UI repaint.
+            if pending and (len(pending) >= 4096 or now - last_push >= 0.01
+                            or not d):
+                self._push(bytes(pending))
+                pending.clear()
+                last_push = now
+        if pending:
+            self._push(bytes(pending))
 
     def _supervise(self, ser) -> None:
         """读循环 + 断线自动重连。
@@ -1410,13 +1480,44 @@ class SerialReceiver(_ByteReceiver):
         return d
 
     def stop(self) -> None:
-        super().stop()
-        ser, self._ser = self._ser, None
-        if ser is not None:
+        stop_error = ""
+        if self.running and self._ser is not None:
             try:
-                ser.close()
-            except Exception:  # noqa: BLE001
-                pass
+                ok, msg, _ = self._text_transaction(
+                    "EEG UART OFF", b"OK EEG UART OFF", 2.0)
+                if not ok:
+                    stop_error = msg
+                elif self.optical_mode:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        ok, msg, reply = self._text_transaction(
+                            "FNIRS OPTICAL STOP",
+                            re.compile(rb"OK FNIRS OPTICAL STOP hal=\d+\r?\n"),
+                            min(1.0, max(0.1, deadline - time.monotonic())))
+                        if not ok:
+                            stop_error = msg
+                            break
+                        matches = re.findall(rb"OK FNIRS OPTICAL STOP hal=(\d+)", reply)
+                        if matches and int(matches[-1]) == 0:
+                            break
+                        if not matches or int(matches[-1]) != 2:
+                            stop_error = f"光学停止回包异常: {reply[-160:]!r}"
+                            break
+                        time.sleep(0.02)
+                    else:
+                        stop_error = "FNIRS OPTICAL STOP 一直返回 hal=2"
+            except Exception as exc:  # noqa: BLE001 - removed ports still need closing
+                stop_error = str(exc)
+        super().stop()
+        with self._w_lock:
+            ser, self._ser = self._ser, None
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if stop_error:
+            raise LinkError(f"串口已释放，但固件停流未确认：{stop_error}")
 
 
 class StatusSerialProbe(_ByteReceiver):

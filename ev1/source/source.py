@@ -454,10 +454,12 @@ class RealSource(Source):
         self._rx.start()
 
     def stop(self) -> None:
-        self._rx.stop()
-        if self._dump:
-            self._dump.close()
-            self._dump = None
+        try:
+            self._rx.stop()
+        finally:
+            if self._dump:
+                self._dump.close()
+                self._dump = None
 
     def poll_frames(self) -> list[dict]:
         while True:
