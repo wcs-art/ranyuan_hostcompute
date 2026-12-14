@@ -207,8 +207,12 @@ def main() -> None:
     if src is not None and opts["source"] == "dry" and opts["headless"]:
         raise SystemExit(_run_dry_headless(src))
 
-    # 链路在这里就打开: 端口占用/串口被占/模组连不上, 都在这步暴露
-    if src is not None:
+    # 链路打开时机(2026-12-11 用户要求)：默认不在启动阶段开链路、不装源，
+    # 窗口打开后波形区保持空白，参数预填好，等用户点"连接并采集"。
+    # 旧的"启动即连"行为用 --auto-connect 显式开启；--replay 离线回放
+    # 是明确指定文件的验证跑数，按钮重建不了同样的源，保留启动即连。
+    auto_connect = bool(opts["auto_connect"]) or bool(replay_file)
+    if src is not None and auto_connect:
         try:
             src.start()
         except Exception as e:  # noqa: BLE001
@@ -219,10 +223,13 @@ def main() -> None:
             log(f"链路已就绪: {type(src).__name__}" + (f"；{note}" if note else ""))
             if opts["source"] == "sim":
                 log("[WARN] 当前为合成数据(source=sim), 波形不是真机数据 —— 仅用于自检")
+    elif src is not None:
+        log("已预填连接参数：点「连接并采集」后才开始采集与显示")
 
     from main_window import main as new_main
     new_main(source=src, extra_cols=opts["extra_cols"], start_error=start_err,
-             protocol=opts.get("protocol"), baud=opts["baud"])
+             protocol=opts.get("protocol"), baud=opts["baud"],
+             auto_connect=auto_connect)
 
 
 if __name__ == "__main__":

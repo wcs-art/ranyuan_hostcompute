@@ -154,13 +154,25 @@ def test_placeholder_before_any_sample_returns_nan():
 
 
 def test_nonfinite_does_not_poison_window():
-    """[规格] 非有限值不参与平均，且清掉该元素历史；不把 NaN 当 0 混进均值。"""
+    """[规格 §3.4] 非有限点不参与平均，分母是"当前有效点数"，历史不清空。
+
+    2026-12-11 改：旧实现一遇非正光强就清掉该元素全部历史，真机约 16% 的
+    非正采样点会让平滑窗反复清零、曲线成片断线。现在与甲方 C 的"无效样本
+    不推进滤波状态"同向：孤立无效点不产出假值，也不毁掉前后有效样本。
+    """
     filt = derive.CausalOdFilter()
     outs = [filt.push([v], i * 0.01).od[0] for i, v in
             enumerate([0.1, 0.1, np.nan, 0.1, 0.1, 0.1, 0.1, 0.1])]
-    assert np.isnan(outs[2])
-    assert filt.n_nan_reset >= 1
-    assert outs[-1] == pytest.approx(0.1)   # 恢复后不被 NaN 拖成 0
+    assert filt.n_nan_reset >= 1          # 无效点必须被计数，不静默
+    assert all(np.isfinite(outs))         # 有有效历史时不制造断线
+    assert outs[-1] == pytest.approx(0.1)  # 恢复后不被 NaN 拖成 0
+
+    # 窗口里一个有效点都没有时，只能输出 NaN，不能造 0。
+    filt2 = derive.CausalOdFilter()
+    r = filt2.push([np.nan], 0.0)
+    assert np.isnan(r.od[0])
+    r = filt2.push([np.nan], 0.01)
+    assert np.isnan(r.od[0])
 
 
 # ---------------------------------------------------------------- §3.5 导数/运动

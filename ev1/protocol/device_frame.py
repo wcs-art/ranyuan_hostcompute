@@ -15,6 +15,34 @@ FW100_VERSIONS = (1, 2, 3)  # 01=暗场；02=十槽光学；03=三板七槽，�
 FLAG_FNIRS_NEW = 0x01
 FLAG_FNIRS_EEG_UNLOCKED = 0x08  # v03 三板试验：EEG/光学相位曾超过 1 ms
 
+# --------------------------------------------------------------------------
+# 无线 v04 分组帧（四板 SEQ/PAR，HELLO 路径，变长 AA55）
+# --------------------------------------------------------------------------
+V04_VERSION = 4
+V04_FLAG_NEW_OPTICAL = 0x01     # bit0 本帧有刚读完的光学源组
+V04_FLAG_TIME_SYNCED = 0x02     # bit1 已对时（未置位时绝对毫秒字段无效）
+V04_FLAG_PAR = 0x04             # bit2 PAR 模式
+V04_FLAG_PHASE_FAULT = 0x08     # bit3 光学相位失锁诊断（不是"没有新组"）
+V04_FLAGS_KNOWN = 0x0F          # 高四位保留，出现即判坏帧
+
+#: group_id -> 本帧携带的槽号（1-based，按帧内数据先后）。
+#: 权威来源：下位机 README_DATA_FRAME_V04.md / app_data_frame.c（2026-12-14 交接 §3）。
+V04_GROUPS: dict[int, tuple[int, ...]] = {
+    0x00: (),
+    0x01: (1, 2),
+    0x02: (3, 4, 5),
+    0x03: (6, 7, 8),
+    0x04: (9, 10),
+    0x11: (1, 2, 9, 10),
+    0xFF: tuple(range(1, 11)),
+}
+V04_SLOT_NAMES = ("S1-D1", "S1-D2", "S2-D1", "S2-D2", "S2-D3",
+                  "S3-D2", "S3-D3", "S3-D4", "S4-D3", "S4-D4")
+V04_MAX_DATAGRAM = 1400         # 下位机单报上限（最多合并 32 帧）
+V04_MIN_DATAGRAM = 31 + 12      # 43 B：无组帧，当前 4 EEG 通道
+#: 显式协议名。不全局改掉 fw100；只有配置/命令行写这个名字才走 v04 入口。
+V04_PROTOCOL_NAME = "fw_v04_udp"
+
 
 # --------------------------------------------------------------------------
 # 布局描述
@@ -253,12 +281,20 @@ class DataFrame:
     eeg_uv_all: list[float] = field(default_factory=list)      # ratio>1 时本帧全部样点
     header_ok: bool = True                                     # 帧头通道数与配置是否一致
     fw100: bool = False
+    # ---- v04 分组帧专用；旧定长帧保持默认值，调用方无需判断 ----
+    v04: bool = False
+    group_id: int = 0
+    opt_dt_us: int = 0
+    #: 本帧真正携带新样本的槽号（0-based）。真实 ADC 码 0 也是样本，
+    #: 不能用"值非 0"反推槽位是否存在 —— 判据只能是组号掩码。
+    slot_mask: tuple[int, ...] = ()
 
     @property
     def fnirs_is_new(self) -> bool:
         """本帧 fNIRS 是否为新采样（双速率时只有部分帧有效）。"""
-        return bool(self.flags & FLAG_FNIRS_NEW) if self.fw100 else \
-               (bool(self.flags & FLAG_FNIRS_NEW) or self.ratio <= 1)
+        if self.fw100 or self.v04:
+            return bool(self.flags & FLAG_FNIRS_NEW)
+        return bool(self.flags & FLAG_FNIRS_NEW) or self.ratio <= 1
 
 
 def crc16_modbus(data: bytes) -> int:
@@ -468,3 +504,157 @@ def stream_stats(buf: bytearray) -> dict:
     return {"resync_count": dec.resync_count, "resync_bytes": dec.resync_bytes,
             "handoff_dropped": dec.handoff_dropped,
             "dropped_half_bytes": dec.dropped_half_bytes, "pending": len(dec.pending)}
+
+
+# --------------------------------------------------------------------------
+# 无线 v04：单数据报内逐帧解析（不跨报文拼半帧）
+# --------------------------------------------------------------------------
+@dataclass
+class V04DecodeResult:
+    """一个 UDP 数据报的解码结果。
+
+    errors 逐条带字节偏移；error_counts 按类别累计。坏帧之后的字节**不再**
+    尝试解析：截断尾部若与下一帧拼起来，可能碰巧凑出合法 CRC 的假帧。
+    已解出的好帧仍然返回，缺口交给现有 NACK/按序缓冲处理。
+    """
+
+    frames: list[DataFrame] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    error_counts: dict[str, int] = field(default_factory=dict)
+    #: 原始 UDP 数据报，由接收器填入，供 RawDumper 原样留痕。
+    raw: bytes = b""
+
+    def __len__(self) -> int:
+        """队列按字节数记账，和 bytes 元素口径一致（不是帧数）。"""
+        return len(self.raw)
+
+    def note(self, kind: str, pos: int, detail: str = "") -> None:
+        self.error_counts[kind] = self.error_counts.get(kind, 0) + 1
+        self.errors.append(f"offset={pos} {kind}{(': ' + detail) if detail else ''}")
+
+
+def v04_frame_len(l_opt: int, group_id: int) -> int:
+    """帧总长 = 31 + L_eeg + L_opt + (有组 ? 2 : 0)，当前 L_eeg 固定 12。"""
+    return 31 + 12 + int(l_opt) + (2 if int(group_id) != 0 else 0)
+
+
+def pack_v04_frame(dev: int, seq: int, ts: int, ts_abs: int,
+                   eeg: list[int], group_id: int,
+                   opt: Optional[list[list[int]]] = None, *,
+                   flags: Optional[int] = None, opt_dt_us: int = 0,
+                   ev_t: int = 0, ev_ts: int = 0) -> bytes:
+    """按交接文档 §3 组一条 v04 帧。仅用于离线解析测试与回放，不参与真机下发。
+
+    opt 按组槽序给出，每槽 [TX2, TX1]（帧内先 TX2 后 TX1）。
+    """
+    slots = V04_GROUPS.get(int(group_id))
+    if slots is None:
+        raise ValueError(f"未知 v04 组号 {group_id!r}")
+    opt = opt or []
+    if len(opt) != len(slots):
+        raise ValueError(f"组 {group_id:02X} 需要 {len(slots)} 槽数据，收到 {len(opt)}")
+    if flags is None:
+        flags = (V04_FLAG_NEW_OPTICAL if group_id else 0) | V04_FLAG_TIME_SYNCED
+    body = bytearray([
+        int(dev) & 0xFF, V04_VERSION, int(flags) & 0xFF,
+    ])
+    body += struct.pack("<IIQ", int(seq) & 0xFFFFFFFF, int(ts) & 0xFFFFFFFF,
+                        int(ts_abs) & 0xFFFFFFFFFFFFFFFF)
+    body += bytes([12, 6 * len(slots), int(group_id) & 0xFF])
+    for k in range(4):
+        body += _i24(eeg[k] if k < len(eeg) else 0)
+    if group_id:
+        body += struct.pack("<H", int(opt_dt_us) & 0xFFFF)
+    for slot_vals in opt:
+        for w in range(2):
+            body += _i24(slot_vals[w] if w < len(slot_vals) else 0)
+    body += struct.pack("<BI", int(ev_t) & 0xFF, int(ev_ts) & 0xFFFFFFFF)
+    return FRAME_HEAD + bytes(body) + struct.pack("<H", crc16_modbus(bytes(body)))
+
+
+def decode_v04_datagram(data: bytes) -> V04DecodeResult:
+    """解析一个 UDP 数据报内的全部完整 v04 帧。
+
+    校验顺序与固件现场脚本 decode_v04_batch() 一致：帧头/设备号/版本/组号/
+    L_eeg/L_opt/flags bit0/长度/CRC。任一帧出错即停止本数据报后续解析，
+    错误分类计数，好帧照常返回。
+    """
+    res = V04DecodeResult()
+    buf = bytes(data or b"")
+    n = len(buf)
+    if n < V04_MIN_DATAGRAM or n > V04_MAX_DATAGRAM:
+        res.note("bad_datagram_len", 0, f"长度 {n}，应为 {V04_MIN_DATAGRAM}~{V04_MAX_DATAGRAM}")
+        return res
+    pos = 0
+    while pos < n:
+        rem = n - pos
+        if rem < 24:
+            res.note("truncated_header", pos, f"仅剩 {rem} B")
+            break
+        if buf[pos:pos + 2] != FRAME_HEAD:
+            res.note("bad_head", pos)
+            break
+        dev = buf[pos + 2]
+        if not 1 <= dev <= 8:
+            res.note("bad_device", pos, f"device_id={dev}")
+            break
+        if buf[pos + 3] != V04_VERSION:
+            res.note("bad_version", pos, f"ver={buf[pos + 3]:02X}，应为 04")
+            break
+        flags = buf[pos + 4]
+        if flags & ~V04_FLAGS_KNOWN:
+            res.note("bad_flags", pos, f"高四位保留位非零 flags={flags:02X}")
+            break
+        seq, ts = struct.unpack_from("<II", buf, pos + 5)
+        ts_abs = struct.unpack_from("<Q", buf, pos + 13)[0]
+        l_eeg, l_opt, group = buf[pos + 21], buf[pos + 22], buf[pos + 23]
+        if group not in V04_GROUPS:
+            res.note("bad_group", pos, f"group_id={group:02X}")
+            break
+        slots = V04_GROUPS[group]
+        if l_eeg != 12:
+            res.note("bad_eeg_len", pos, f"L_eeg={l_eeg}，当前固件应为 12")
+            break
+        if l_opt != 6 * len(slots):
+            res.note("bad_opt_len", pos, f"组 {group:02X} 需 L_opt={6 * len(slots)}，实际 {l_opt}")
+            break
+        if bool(flags & V04_FLAG_NEW_OPTICAL) != bool(group):
+            res.note("flags_group_mismatch", pos,
+                     f"flags bit0={int(bool(flags & V04_FLAG_NEW_OPTICAL))}, group={group:02X}")
+            break
+        frame_len = v04_frame_len(l_opt, group)
+        if rem < frame_len:
+            res.note("truncated_frame", pos, f"需 {frame_len} B，仅剩 {rem} B")
+            break
+        crc_rx = struct.unpack_from("<H", buf, pos + frame_len - 2)[0]
+        crc_calc = crc16_modbus(buf[pos + 2:pos + frame_len - 2])
+        if crc_rx != crc_calc:
+            res.note("crc", pos, f"收到 {crc_rx:04X}，计算 {crc_calc:04X}")
+            break
+
+        p = pos + 24 + l_eeg
+        dt_us = struct.unpack_from("<H", buf, p)[0] if group else 0
+        if group:
+            p += 2
+        compact = []
+        for _ in slots:
+            compact.append([_s24(buf[p:p + 3]), _s24(buf[p + 3:p + 6])])
+            p += 6
+        ev_t = buf[p]
+        ev_ts = struct.unpack_from("<I", buf, p + 1)[0]
+        eeg_raw = [_s24(buf[pos + 24 + k * 3:pos + 27 + k * 3]) for k in range(4)]
+        uv = [v * EEG_GAIN_UV_PER_LSB for v in eeg_raw]
+        # 未对时的绝对毫秒按现有约定写 0（CSV 会留空），不把设备单调毫秒冒充绝对时间。
+        if not (flags & V04_FLAG_TIME_SYNCED):
+            ts_abs = 0
+        res.frames.append(DataFrame(
+            device_id=dev, seq=seq, timestamp_ms=ts,
+            eeg_uv=uv, fnirs_raw=compact,
+            event_type=ev_t, event_ts=ev_ts, crc_ok=True,
+            timestamp_abs_ms=ts_abs, proto_ver=V04_VERSION, flags=flags,
+            eeg_raw=eeg_raw, eeg_uv_all=uv, header_ok=True,
+            fw100=False, v04=True, group_id=group, opt_dt_us=dt_us,
+            slot_mask=tuple(s - 1 for s in slots),
+        ))
+        pos += frame_len
+    return res

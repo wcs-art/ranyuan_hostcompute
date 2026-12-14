@@ -172,8 +172,13 @@ class Frame:
     event_type: int = 0
     event_ts: int = 0
     crc_ok: bool = False
-    fnirs_version: int = 0                # fw100: 1=暗场, 2=十槽, 3=三板七槽；0=其它
+    fnirs_version: int = 0                # fw100: 1=暗场, 2=十槽, 3=三板七槽；v04: 4；0=其它
     fnirs_new: bool = False               # 固件 flags bit0；填零帧不是新采样
+    # ---- 无线 v04 分组帧；旧定长帧保持默认值 ----
+    v04: bool = False
+    group_id: int = 0
+    opt_dt_us: int = 0
+    slot_mask: tuple[int, ...] = ()       # 0-based；本帧真实携带新样本的槽
 
 
 # --------------------------------------------------------------------------
@@ -238,14 +243,41 @@ EXTRA_COLUMNS: list[str] = [
 ]
 
 
-def csv_header(optional: bool = False, extra: bool = False) -> list[str]:
-    """返回表头。默认只含 S1~S5 必需列。"""
+#: 无线 v04 分组帧的追溯列（交接文档 §4.5：额外保存 group_id、opt_dt_us 与有效槽掩码，
+#: 原始帧 seq 已由必需列 `seq` 承担；§6 要求"导出保留…设备时间"，故 t_dev_ms 也在这里）。
+#: 只在 v04 会话开（trace=True）：旧定长 fw100 串口会话的表头一列都不变，
+#: 甲方按旧列名读 CSV 的脚本不会错位。
+V04_TRACE_COLUMNS: list[str] = ["group_id", "opt_dt_us", "slot_mask", "t_dev_ms"]
+
+
+def csv_header(optional: bool = False, extra: bool = False,
+               trace: bool = False) -> list[str]:
+    """返回表头。默认只含 S1~S5 必需列。
+
+    trace=True 追加 v04 追溯三列；调用方必须与 ``frame_to_row(trace=...)`` 用同一个
+    开关，否则行列表数 ≠ 表头列数（CsvWriter 会抛 ValueError，界面会停写）。
+    """
     cols = list(REQUIRED_COLUMNS)
     if optional:
         cols += OPTIONAL_S2_COLUMNS
     if extra:
         cols += EXTRA_COLUMNS
+    if trace:
+        cols += V04_TRACE_COLUMNS
     return cols
+
+
+def slot_mask_text(mask: Any) -> str:
+    """槽掩码 -> CSV 文本：1-based 槽号、分号分隔；本帧无新槽写空串。
+
+    为什么必须单独一列：v04 里数值 0 是合法 ADC 原始码，缺席槽只能靠掩码表达。
+    用 0 填缺席槽等于把"没测到"写成"测到 0"，甲方复算时无法区分。
+
+    分隔符用 `;` 不用 `,`：单元格里的逗号会让 csv 写出 `"1,2"` 带引号的形式，
+    Excel/pandas 读回来是字符串但肉眼和简单 split 都容易误判成多列。
+    """
+    slots = sorted({int(s) + 1 for s in (mask or ())})
+    return ";".join(str(s) for s in slots)
 
 
 # --------------------------------------------------------------------------
@@ -258,9 +290,22 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
     不传则暂用设备时间戳换算, 并置 0 起点 —— 这属于未完成的时间映射, 见 clock_mapper。
     """
     ts = getattr(df, "timestamp_ms", 0)
-    fnirs_version = (int(getattr(df, "proto_ver", 0))
-                     if getattr(df, "fw100", False) else 0)
-    fnirs_raw = [list(ch) for ch in (getattr(df, "fnirs_raw", []) or [])]
+    v04 = bool(getattr(df, "v04", False))
+    fnirs_version = (4 if v04 else
+                     (int(getattr(df, "proto_ver", 0))
+                      if getattr(df, "fw100", False) else 0))
+    compact = [list(ch) for ch in (getattr(df, "fnirs_raw", []) or [])]
+    if v04:
+        # v04 的 fnirs_raw 是"本组槽"的紧凑列表；展开到 10 槽定长形状时，
+        # 未在新组里出现的槽写 None（不是 0）——真实 ADC 码 0 是合法样本，
+        # 用 0 填缺席槽会把"没测到"伪装成"测到 0"。
+        slots = tuple(int(s) for s in (getattr(df, "slot_mask", ()) or ()))
+        fnirs_raw = [None] * N_FNIRS
+        for i, s in enumerate(slots):
+            if 0 <= s < N_FNIRS and i < len(compact):
+                fnirs_raw[s] = compact[i]
+    else:
+        fnirs_raw = compact
     if fnirs_version == 3:
         # 三板试验协议只有槽 1..7；即使异常固件写入后三槽也不交给显示/导出。
         for slot in range(7, min(10, len(fnirs_raw))):
@@ -278,6 +323,10 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
         crc_ok=bool(getattr(df, "crc_ok", False)),
         fnirs_version=fnirs_version,
         fnirs_new=bool(getattr(df, "flags", 0) & 1),
+        v04=v04,
+        group_id=int(getattr(df, "group_id", 0) or 0) if v04 else 0,
+        opt_dt_us=int(getattr(df, "opt_dt_us", 0) or 0) if v04 else 0,
+        slot_mask=tuple(int(s) for s in (getattr(df, "slot_mask", ()) or ())) if v04 else (),
     )
 
 
@@ -309,6 +358,11 @@ def frame_to_ui_dict(fr: Frame) -> dict:
         "raw": raw,
         "fnirs_version": fr.fnirs_version,
         "fnirs_new": fr.fnirs_new,
+        # v04：本帧组号 / 组内槽掩码 / 高分辨率时间差，供界面按掩码更新与追溯。
+        "v04": fr.v04,
+        "group_id": fr.group_id,
+        "opt_dt_us": fr.opt_dt_us,
+        "slot_mask": tuple(fr.slot_mask),
         "battery": fr.battery_pct,
         "acc_xyz": list(fr.acc_xyz) if fr.acc_xyz is not None else None,
         "gyro_xyz": list(fr.gyro_xyz) if fr.gyro_xyz is not None else None,
@@ -321,8 +375,12 @@ def _flatten_raw(fnirs_raw: list[list[int]]) -> list[float]:
     """[10][2] -> 20 个, 顺序与列定义一致: c1-760, c1-850, c2-760, ..."""
     out: list[float] = []
     for ch in fnirs_raw:
+        if ch is None:
+            # v04 未在本帧组里出现的槽：NaN -> CSV _num() 写空，不是 0。
+            out += [float("nan")] * len(FNIRS_WLS)
+            continue
         for wl in (ch or [])[:len(FNIRS_WLS)]:
-            out.append(float(wl))
+            out.append(float(wl) if wl is not None else float("nan"))
     if len(out) < N_FNIRS * len(FNIRS_WLS):
         out += [0.0] * (N_FNIRS * len(FNIRS_WLS) - len(out))
     return out[: N_FNIRS * len(FNIRS_WLS)]
@@ -366,7 +424,8 @@ def _flat(vals: Any, n: int) -> list:
 
 
 def frame_to_row(fr: Frame, optional: bool = False, extra: bool = False,
-                 metrics: Optional[dict] = None) -> list:
+                 metrics: Optional[dict] = None,
+                 trace: bool = False) -> list:
     """未标定的量写空串, 不写 0.0。
 
     metrics: S9 指标(范围外列)。界面侧算出真实值时传进来, 不传则写空串 ——
@@ -395,6 +454,13 @@ def frame_to_row(fr: Frame, optional: bool = False, extra: bool = False,
             row += [_num(metrics.get(k)) for k in keys]
         else:
             row += [""] * 4  # 界面未算出 S9 指标时写空, 不写占位值
+    if trace:
+        # 只有 v04 帧才有组号/组内时间差/槽掩码；旧定长帧写空, 不写 0 ——
+        # group_id=0 在 v04 里是"本帧无光学组"的有效值, 空串才能区分"不适用"。
+        # t_dev_ms 是帧内 EEG DRDY 设备单调毫秒：CSV 里 timestamp_s 是上位机接收
+        # 时刻，两者混用会把网络抖动算进采样间隔，所以必须单独落一列。
+        row += ([fr.group_id, fr.opt_dt_us, slot_mask_text(fr.slot_mask),
+                 int(fr.t_device_ms or 0)] if fr.v04 else ["", "", "", ""])
     return row
 
 

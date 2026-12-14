@@ -52,8 +52,13 @@ def _write_probe(path, confirmed=True, source=(0.0, 0.0, 12.0), dets=None):
     return path
 
 
-def test_without_coordinates_it_refuses_to_draw_a_fake_layout(panel, monkeypatch):
-    """[规格] 坐标没给就不画：画个像模像样的示意图，现场会拿它去核硬件。"""
+def test_without_formal_coordinates_it_draws_preview_marked_not_for_acceptance(panel, monkeypatch):
+    """[规格] 正式坐标未冻结时，用甲方示意图 XZ 估算布局，但必须标"非验收"。
+
+    2026-12-11 语义变更（依据：用户要求"界面显示 10 通道与源探位置映射图，
+    甲方提供布局坐标表"可做）；旧测试钉的是"一律不画"，现改为：
+    画可以，但只能用甲方图估读且显著标注，不能冒充验收坐标/3D 距离。
+    """
     import pathlib
     import tempfile
     import config_loader
@@ -62,11 +67,33 @@ def test_without_coordinates_it_refuses_to_draw_a_fake_layout(panel, monkeypatch
     monkeypatch.setattr(config_loader, "PROBE_FILE", pathlib.Path(tmp))
 
     panel.refresh()
+    assert "示意布局" in panel.lbl_state.text()
+    assert "非甲方冻结坐标" in panel.lbl_state.text()
+    assert "不可用于核硬件" in panel.lbl_state.text()
+    # 4 光源 + 4 探测器 + 10 配对连线 = 18 个图元（文字标注不计入）
+    assert len(panel.plot.listDataItems()) == 18
+    assert panel.tbl.rowCount() == 10
+    # 配对表按甲方时序图，不是旧的 S1-D1..D10
+    assert [panel.tbl.item(0, c).text() for c in range(3)] == ["CH1", "S1", "D1"]
+    assert [panel.tbl.item(9, c).text() for c in range(3)] == ["CH10", "S4", "D4"]
+    assert panel.tbl.item(0, 3).text() != "—", "示意布局要给出 X-Z 投影距离"
+
+
+def test_without_any_layout_file_it_refuses_to_draw(panel, monkeypatch):
+    """[规格] 正式坐标和示意布局都没有时，仍不画任何假布局。"""
+    import pathlib
+    import tempfile
+    import config_loader
+
+    d = pathlib.Path(tempfile.mkdtemp())
+    tmp = _write_probe(d / "probe.json", confirmed=False)
+    monkeypatch.setattr(config_loader, "PROBE_FILE", pathlib.Path(tmp))
+    monkeypatch.setattr(config_loader, "PREVIEW_FILE", d / "no_preview.json")
+
+    panel.refresh()
     assert "待甲方 S4 布局坐标表" in panel.lbl_state.text()
     assert len(panel.plot.listDataItems()) == 0
-    assert panel.tbl.rowCount() == 10
-    assert [panel.tbl.item(0, c).text() for c in range(3)] == ["CH1", "S1", "D1"]
-    assert panel.tbl.item(0, 3).text() == "—", "没有坐标就不能编一个距离出来"
+    assert panel.tbl.item(0, 3).text() == "—"
 
 
 def test_confirmed_coordinates_draw_one_source_ten_detectors(panel, monkeypatch):

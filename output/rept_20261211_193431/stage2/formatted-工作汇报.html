@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="docx-page-size" content="A4">
+<title>EV1 睡眠监测上位机 工作汇报（2026-12-11）</title>
+<style>
+:root {
+  --ff-body: "SimSun", "宋体", serif;
+  --ff-heading: "SimHei", "黑体", sans-serif;
+  --fs-cover-title: 30pt;
+  --fs-cover-sub: 20pt;
+  --fs-h1: 18pt;
+  --fs-h2: 15pt;
+  --fs-body: 12pt;
+  --fs-small: 10.5pt;
+  --lh-body: 1.75;
+  --lh-heading: 1.4;
+  --fw-bold: 700;
+  --fw-normal: 400;
+  --color-primary: #1F3864;
+  --color-accent: #2E75B6;
+  --color-text: #1A1A1A;
+  --color-muted: #5A5A5A;
+  --color-border: #C9D2E0;
+  --color-bg: #F4F6FA;
+  --color-callout-bg: #EEF3FA;
+  --spacing-paragraph: 0.55em;
+  --spacing-section: 1.6em;
+  --spacing-block: 0.8em;
+  --page-content-width: 15.6cm;
+}
+@page {
+  margin: 2.5cm 2.2cm;
+  @bottom-center { content: counter(page); }
+}
+@page cover {
+  @bottom-center { content: none; }
+}
+section[role="cover"] { page: cover; }
+body {
+  max-width: var(--page-content-width);
+  margin-left: auto;
+  margin-right: auto;
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  color: var(--color-text);
+}
+p.body-text {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  text-indent: 2em;
+  text-align: justify;
+  margin: var(--spacing-paragraph) 0;
+}
+p.cover-title {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-cover-title);
+  font-weight: var(--fw-bold);
+  color: var(--color-primary);
+  text-align: center;
+  text-indent: 0;
+  line-height: var(--lh-heading);
+  margin: 0 0 var(--spacing-block) 0;
+}
+p.cover-sub {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-cover-sub);
+  font-weight: var(--fw-normal);
+  color: var(--color-accent);
+  text-align: center;
+  text-indent: 0;
+  margin: 0 0 var(--spacing-section) 0;
+}
+p.cover-meta {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  color: var(--color-muted);
+  text-align: center;
+  text-indent: 0;
+  line-height: var(--lh-body);
+  margin: 0;
+}
+h1 {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-h1);
+  font-weight: var(--fw-bold);
+  color: var(--color-primary);
+  line-height: var(--lh-heading);
+  text-align: left;
+  text-indent: 0;
+  margin: var(--spacing-section) 0 var(--spacing-block) 0;
+}
+h2 {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-h2);
+  font-weight: var(--fw-bold);
+  color: var(--color-accent);
+  line-height: var(--lh-heading);
+  text-align: left;
+  text-indent: 0;
+  margin: var(--spacing-block) 0 var(--spacing-paragraph) 0;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: var(--spacing-block) 0;
+}
+caption {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-small);
+  color: var(--color-muted);
+  text-align: left;
+  padding-bottom: 0.3em;
+}
+th {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-bold);
+  color: var(--color-primary);
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  padding: 0.35em 0.5em;
+  text-align: left;
+}
+td {
+  font-family: var(--ff-body);
+  font-size: var(--fs-small);
+  line-height: 1.6;
+  color: var(--color-text);
+  border: 1px solid var(--color-border);
+  padding: 0.35em 0.5em;
+  text-align: left;
+}
+table.summary-card td {
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  padding: 0.8em 1em;
+}
+p.card-text {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  text-indent: 2em;
+  text-align: justify;
+  margin: var(--spacing-paragraph) 0;
+}
+ul, ol {
+  margin: var(--spacing-paragraph) 0 var(--spacing-block) 0;
+  padding-left: 2em;
+}
+li {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  text-align: justify;
+  margin: 0.2em 0;
+}
+p.callout {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--color-text);
+  text-indent: 0;
+  text-align: justify;
+  border-left: 3px solid var(--color-primary);
+  background: var(--color-callout-bg);
+  padding: 0.5em 0.8em;
+  margin: var(--spacing-block) 0;
+}
+nav.doc-toc {
+  margin-top: var(--spacing-section);
+}
+p.toc-title {
+  font-family: var(--ff-heading);
+  font-size: var(--fs-h1);
+  font-weight: var(--fw-bold);
+  color: var(--color-primary);
+  text-align: center;
+  text-indent: 0;
+  margin: 0 0 var(--spacing-block) 0;
+}
+.toc-list, .toc-list ol, .toc-list ul { list-style: none; padding-left: 0; }
+.toc-list > li {
+  font-family: var(--ff-body);
+  font-size: var(--fs-body);
+  line-height: 1.9;
+  color: var(--color-text);
+  text-align: left;
+}
+.toc-list ol { padding-left: 1.6em; }
+.toc-list ol > li {
+  font-family: var(--ff-body);
+  font-size: var(--fs-small);
+  line-height: 1.8;
+  color: var(--color-muted);
+  text-align: left;
+}
+.toc-list a { color: inherit; text-decoration: none; }
+</style>
+</head>
+<body>
+
+<section role="cover">
+  <p class="cover-title">EV1 睡眠监测上位机</p>
+  <p class="cover-sub">工作汇报（2026-12-11）</p>
+  <p class="cover-meta">汇报人：吴朝铄</p>
+  <p class="cover-meta">汇报日期：2026 年 12 月 11 日</p>
+  <p class="cover-meta">工作时段：08:50 — 19:20</p>
+  <p class="cover-meta">项目：EV1 睡眠监测上位机（甲方：燃元科技）</p>
+</section>
+
+<section role="cover">
+<nav class="doc-toc" aria-label="文档目录">
+  <p class="toc-title">目录</p>
+  <ol class="toc-list">
+    <li><a href="#section-1">执行摘要</a></li>
+    <li><a href="#section-2">一、当日工作全景</a></li>
+    <li><a href="#section-3">二、界面与算法缺陷修复</a>
+      <ol>
+        <li><a href="#section-3-1">（一）质量评级十路全“差”</a></li>
+        <li><a href="#section-3-2">（二）算法口径切回甲方文档</a></li>
+        <li><a href="#section-3-3">（三）fNIRS 7/8/9/10 曲线断点</a></li>
+      </ol>
+    </li>
+    <li><a href="#section-4">三、S4 映射图与源探坐标</a>
+      <ol>
+        <li><a href="#section-4-1">（一）映射图配置热更新</a></li>
+        <li><a href="#section-4-2">（二）坐标 Y 轴：从改代码到界面填</a></li>
+      </ol>
+    </li>
+    <li><a href="#section-5">四、数据交付与独立复算</a>
+      <ol>
+        <li><a href="#section-5-1">（一）系数快照</a></li>
+        <li><a href="#section-5-2">（二）独立复算工具</a></li>
+        <li><a href="#section-5-3">（三）绝对光功率密度的结论</a></li>
+        <li><a href="#section-5-4">（四）真机 CSV 体检</a></li>
+      </ol>
+    </li>
+    <li><a href="#section-6">五、导出格式三个 bug</a></li>
+    <li><a href="#section-7">六、XDF 事件标记补齐</a></li>
+    <li><a href="#section-8">七、工程卫生</a></li>
+    <li><a href="#section-9">八、证据等级说明</a></li>
+    <li><a href="#section-10">九、未闭环项与下一步</a></li>
+  </ol>
+</nav>
+</section>
+
+<section role="body" data-page-restart="1">
+
+<h1 id="section-1">执行摘要</h1>
+<table class="summary-card executive-summary">
+  <tbody>
+  <tr><td>
+    <p class="card-text">今日工作集中在三类问题：一是把“界面看起来正常、数据其实是错的”缺陷逐个揪出来修掉；二是把 S4 源探坐标从“改代码才能改”变成“界面可编辑、配置热更新”；三是把交付用的文件格式（EDF/BDF、SNIRF、XDF）做到能被合同点名的第三方工具正确读取。</p>
+    <p class="card-text">当日共修复 9 类缺陷，其中 3 个是导出格式的真 bug：EDF/BDF 无法生成、SNIRF 采样率错 10 倍、XDF 的 fNIRS 流 94.4% 为空。同时新增 1 个独立复算工具与 1 套系数快照机制，使甲方可凭 CSV 复算光强与浓度；并清掉了测试代码污染生产数据目录的隐患，生产目录恢复为只含真机录制。</p>
+    <p class="card-text">当日所有结论按证据等级如实标注：真机侧证据仍只有 180 秒 bin 一份属 E3，其余为本机自测（E1/E2）。两个单元测试保持红灯，是刻意设置的质量闸门——定标系数未交付、源探坐标未冻结，红灯的作用是防止把未完成说成完成。</p>
+  </td></tr>
+  </tbody>
+</table>
+
+<h1 id="section-2">一、当日工作全景</h1>
+<p class="body-text">下表按时间顺序列出当日全部工作项与落点，便于与任务清单逐条对照。</p>
+<table>
+  <caption>表 1  当日工作项与结果</caption>
+  <thead>
+    <tr><th>时段</th><th>工作内容</th><th>结果</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>08:50</td><td>编写全量交接文档</td><td>docs/HANDOFF_20261211.md 完成</td></tr>
+    <tr><td>10:40</td><td>复核代码状态与测试基线</td><td>本地 HEAD edbe5d7，全量 475 项 473 过 2 失败（均为刻意红灯）</td></tr>
+    <tr><td>11:00</td><td>质量评级十路全“差”</td><td>定位为零占位帧污染滑窗，已修</td></tr>
+    <tr><td>12:00</td><td>算法口径切回甲方文档</td><td>口径改 intensity，log10 计算，数学锚点与文档一致</td></tr>
+    <tr><td>12:30</td><td>fNIRS 7/8/9/10 曲线断点</td><td>NaN 做零阶保持，曲线连续、CSV 仍留空</td></tr>
+    <tr><td>15:40</td><td>S4 映射图与配置热更新</td><td>表格一屏 10 行、CH1—CH10 固定 10 色、改配置 1 秒自动重载</td></tr>
+    <tr><td>15:50</td><td>EEG 采样率决策</td><td>按真机保持 1000 Hz，写入结论台账 K2a</td></tr>
+    <tr><td>16:00</td><td>腾讯文档项目管理表核对</td><td>上位机主责 15~28 项逐条落状态，第 17 项判“部分完成 2/4”</td></tr>
+    <tr><td>16:10</td><td>第 21 项 CSV 完整性</td><td>系数快照 + 独立复算工具，光强复算 100% 一致</td></tr>
+    <tr><td>17:00</td><td>真机 CSV 体检</td><td>链路正常（零丢帧），发现电极与光路两个硬件疑点</td></tr>
+    <tr><td>17:20</td><td>测试污染生产目录</td><td>根因修复，10 个测试文件移出</td></tr>
+    <tr><td>18:35</td><td>S4 坐标 Y 轴可配置、可界面编辑</td><td>配置默认值 + 坐标编辑对话框 + 原子写入口</td></tr>
+    <tr><td>18:49</td><td>导出格式三个 bug</td><td>EDF/BDF、SNIRF、XDF 全部修复并实测</td></tr>
+    <tr><td>19:20</td><td>XDF 事件标记补齐</td><td>标记流写出与界面按钮就位</td></tr>
+  </tbody>
+</table>
+
+<h1 id="section-3">二、界面与算法缺陷修复</h1>
+<h2 id="section-3-1">（一）质量评级十路全“差”</h2>
+<p class="body-text">现场截图显示 fNIRS 十路通道全部标注“差”，但同屏的 ΔHbO 曲线在正常波动——两者自相矛盾，说明是评级逻辑出错而不是信号真的差。</p>
+<p class="body-text">用真机 180 秒 bin 离线复现后定位到根因：原始数据滑动窗口每帧都追加一次，而其中约 90% 的帧是固件给出的全零占位帧（标志位 bit0=0 表示本帧没有新光学采样）。50 帧窗口被零填满后中位数变成 0，噪声判定必然全部落在“差”。修复方式是只在“非固件 fNIRS 或本帧确有新光学采样”时才入窗；同一份 bin 只取新帧后，评级回到“中/好”。</p>
+<p class="body-text">同时把质量面板高度从 104 px 压缩到 56 px、十路并作一行，页面高度随之缩小；并补了一条占位帧回归测试，防止同类问题再次混入。</p>
+
+<h2 id="section-3-2">（二）算法口径切回甲方文档</h2>
+<p class="body-text">依据甲方《fnirs_760_850_HbO_HbR.docx》、2026-12-01 确认参数与甲方 C 参考实现，修正了四处口径。</p>
+<table>
+  <caption>表 2  算法口径修正对照</caption>
+  <thead>
+    <tr><th>项目</th><th>修正前</th><th>修正后</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>输入口径</td><td>直算差分光密度</td><td>光强口径，按文档 §3.3 走 log10(I0/I)</td></tr>
+    <tr><td>ΔOD 非正</td><td>夹一个极小值凑数</td><td>直接给 NaN，与 C 参考实现一致</td></tr>
+    <tr><td>基线 I0</td><td>含无效样本</td><td>只取有效样本均值，整列无效则 I0 为 NaN</td></tr>
+    <tr><td>滤波器遇 NaN</td><td>清空历史</td><td>按有效点数平均，保留历史（文档 §3.4）</td></tr>
+  </tbody>
+</table>
+<p class="body-text">数学验证锚点是这一步的关键：把基线设为 100000 与 120000 并各自减半，算得 ΔHbO=11.6253 µM、ΔHbR=6.40275 µM，与文档给出的数值完全一致。这说明 MBLL 的数学核本身没有问题，此前的偏差全部来自口径与参数。</p>
+<p class="body-text">真机 180 秒 bin 的实测结果是：16.4% 的波长点非正（断纤、暗场量级），切到 log10 口径后按文档判为无效、不进曲线；其余 83.6% 正常显示。新增的文档符合性测试 4 项全部通过，全量约 479 项 477 项通过。</p>
+
+<h2 id="section-3-3">（三）fNIRS 7/8/9/10 曲线断点</h2>
+<p class="body-text">截图显示 fNIRS7—10 四条曲线局部断开、稀疏空白。成因与上一条同源：约 16% 光强点非正，ΔOD 为 NaN，缓冲写入 NaN 后重绘就断线。</p>
+<p class="body-text">修复分两处：保持值只接受有限数，NaN 不污染“上一有效值”；绘图缓冲遇到 NaN 时用零阶保持，曲线连续。需要说明的是，CSV 仍然留空——图上连续是显示处理，文件里不能凭空补值。</p>
+
+<h1 id="section-4">三、S4 映射图与源探坐标</h1>
+<h2 id="section-4-1">（一）映射图配置热更新</h2>
+<p class="body-text">用户反馈“映射图表格只看到 4 行、配置必须能更新”。核对后确认：10 条线其实都已画全，问题是表格高度不够、被滚动条挡住了后 6 行。</p>
+<p class="body-text">改动包括：映射窗口放大到 820×760，表格固定 270 px 一屏显示 10 行，第一列显示 fNIRSi/CHi；CH1—CH10 固定 10 色，线色与图上通道标签同色，质量只在表格列里显示；配置热更新方面，面板每 1 秒比对坐标文件与预览文件的大小和修改时间，一变就自动重画，不需要重启或改代码。另外新增了「打开正式坐标表」按钮，原有的「重新读取坐标」按钮保留。</p>
+<p class="body-text">坐标模板按甲方时序图改为 4 个光源、4 个探测器、10 条通道映射，坐标值仍为空、确认标志仍为假——没有实测值就不填假数。</p>
+
+<h2 id="section-4-2">（二）坐标 Y 轴：从改代码到界面填</h2>
+<p class="body-text">甲方明确不修改代码、不手改配置文件，因此 Y 分量做了三步落地。</p>
+<ol>
+  <li>先把 Y 做成配置项，给默认值。</li>
+  <li>再做界面可视化编辑：新增坐标编辑对话框，8 行（4 个光源加 4 个探测器）乘 X/Y/Z 三列，单位毫米，带“已确认”勾选，保存失败弹窗且不改文件。</li>
+  <li>写入口唯一化：保留说明段与通道映射，校验数值有限且非全零，采用临时文件加原子替换，避免写坏文件。</li>
+</ol>
+<p class="body-text">定稿取固定占位 Y=10.0 毫米，确认标志仍为假。SNIRF 导出增加开关：几何未冻结时允许导出，但必须把几何状态与说明写进文件元数据，明确标注“不得用于验收”；界面汇总串追加“几何未验证”字样。</p>
+<p class="body-text">实测结果：旧记录导出 SNIRF 成功，数据矩阵 5444 乘 20，光源与探测器各 4 乘 3，Y 列全部为 10.0，状态标签正确写入，默认参数下仍然拒绝导出。</p>
+<p class="callout">&nbsp;&nbsp;关于 Y 到底该谁给：Y 是结构、机械量，下位机只有电气与时序信息，不可能知道；它必须由结构实测或甲方绘图源数据提供。</p>
+
+<h1 id="section-5">四、数据交付与独立复算</h1>
+<h2 id="section-5-1">（一）系数快照</h2>
+<p class="body-text">录制时自动写一份同名系数快照（.coefficients.json），内容包括消光系数、差分路径因子、源检距、暗电流、滤波参数、数值下限、布局与采样率、基线帧数，以及二十路基线 I0。未标定的量写空值，不编数。</p>
+
+<h2 id="section-5-2">（二）独立复算工具</h2>
+<p class="body-text">新建 tools/recompute_from_csv.py：纯标准库独立实现，不导入上位机任何模块——避免用同一份代码自己验自己；只读 CSV 与系数快照，逐格对账，失败时列出样例并非零退出。</p>
+<p class="body-text">实测对账结果：光强共 869240 格 100% 一致、误差为 0。ΔOD 与浓度列因历史文件缺少基线 I0，只作参考，不下“通过”结论。</p>
+
+<h2 id="section-5-3">（三）绝对光功率密度的结论</h2>
+<p class="body-text">对光照换算系数做了溯源：三份 2026-12-01 甲方文档与下位机固件全文检索，该字段与照度计算方法均零命中。它实际是上位机自定义字段，且单位 lux（照度）不等于合同要求的毫瓦每平方厘米，近红外波段也不宜用 lux 表述。</p>
+<p class="body-text">据此确定按相对光强交付：不填经验值、CSV 列不动、光强照常交付、绝对功率密度留空、快照写空值。协议文档相应修订了五处口径：系数由 1.0 改空值、自然对数改常用对数、毫摩尔改微摩尔、差分路径因子改为 5.6835 与 4.6213；手算示例用真实系数重算，与程序结果一致。</p>
+
+<h2 id="section-5-4">（四）真机 CSV 体检</h2>
+<p class="body-text">对象是 18.14 秒、18142 行的真机录制。链路层面结论良好：序号 18141 个增量全部为 1（零丢帧、零重复），时间戳单调，绝对时间戳首次有真实值、跨度 18.140 秒。</p>
+<p class="body-text">但发现两个实质问题：一是 EEG 四通道近乎无信号，标准差 0.26 至 0.43 微伏、峰峰值 0.77 至 1.48 微伏、偏置负 48 至负 186 微伏，属输入短路或电极未接的量级；二是 fNIRS 五个通道基本无光，基线值只有 76 至 118，而正常通道为 545 至 85888，这些通道非正原始值占 25% 至 53%，疑光源未亮或探测器未接、未贴合。</p>
+<p class="body-text">独立复算在该文件上光强 362840 格 100% 一致，说明数据结构与复算链路正常，问题在电极接触与光路。结论是：这份数据不能作为 EEG 与 fNIRS 的功能验收依据。</p>
+
+<h1 id="section-6">五、导出格式三个 bug</h1>
+<p class="body-text">三个问题同属一类：文件能生成、也能被打开，但内容或采样率是错的——这类缺陷比直接报错更难查。下表列出根因与实测结果。</p>
+<table>
+  <caption>表 3  三个导出格式缺陷的根因与修复</caption>
+  <thead>
+    <tr><th>问题</th><th>根因</th><th>修复与实测</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>EDF/BDF 报记录时长越界</td><td>不是超上限而是低于下限：18533 点与 1000.06 Hz 的最大公约数为 1，每条记录只放 1 点，时长 0.00099994 秒，比工具下限小约十亿分之六</td><td>加下限保护，退化为 1 秒一条，尾部补 NaN 并写明“补点非实测”；该文件 EDF、BDF、SNIRF 全部成功</td></tr>
+    <tr><td>SNIRF 把 fNIRS 写成 1000 Hz、90.6% 为 NaN</td><td>整表照搬 CSV，时间轴按 EEG 的 1000 Hz 走，而 fNIRS 每 10 行才有一个真值</td><td>按光学帧抽取、时间轴同步抽取；1854/18533 行、步长 0.01 秒、NaN 由 90.6% 降至 7.0%，第三方库读回 20 通道 100.005 Hz</td></tr>
+    <tr><td>XDF 的 fNIRS 流 94.4% 为空</td><td>与 SNIRF 同一根因，修 SNIRF 时漏了 XDF</td><td>新增光学帧切片函数，fNIRS 流与结果列流都走它；重导后 EEG 4 通道 1000 Hz、fNIRS 20 通道 100 Hz、223 点，有效值 2518 与旧版一致，未丢数据</td></tr>
+  </tbody>
+</table>
+<p class="body-text">关于合同点名的 Homer3：本机安装的是编译版，依赖 MATLAB Runtime R2017b，而本机没有该运行时（只有 MATLAB R2025a），启动即退出。改用源码版后，MATLAB 的 SnirfClass 成功读入测试文件——1 个数据块、1195 乘 20、步长 0.01 秒、20 条测量列表、光源与探测器各 4 乘 3、波长 760 与 850 纳米。图形界面打开验证仍待补。</p>
+
+<h1 id="section-7">六、XDF 事件标记补齐</h1>
+<p class="body-text">合同 S2 的“多设备联合记录支持 XDF（含各设备时钟校正信息）”拆开是三件事：文件能被通用工具读取、有时钟校正信息、有事件标记。前两项此前已具备，事件标记一直缺失——CSV 里事件类型与事件时间戳有列，却从未进入 XDF。</p>
+<p class="body-text">当前只有一台设备，多设备合并无法进行，事件标记是唯一能补的一项，本轮补掉。</p>
+<ul>
+  <li>事件编码表收成项目内唯一出处，四种事件分别为外部同步输入、外部触发、软件标记、同步输出；未定义编码原样写编号，不猜含义。</li>
+  <li>写出器支持标记流：独立一条标记流、字符串通道，样本按 XDF 规范编码，编码表写进流的描述段，与数据流共用同一条时钟校正信息。</li>
+  <li>CSV 转 XDF 时把事件类型非零的行转成标记，时间取该行自己的时刻。</li>
+  <li>界面录制行新增「事件标记」按钮：只下发命令、不在本地造事件。原因是 CSV 的事件类型必须由设备回写，上位机自己插一条就无法证明触发真的到了板子。按钮默认禁用，没接命令链路时明说“未发送”；记录状态增加“事件”计数，只统计设备回写的帧。</li>
+</ul>
+<p class="body-text">验证方式为自造数据：复制真实 CSV 改 3 行事件码后导出，读回软件标记、外部同步输入、未定义编码三条标记，时间 0.10、0.80、1.50 秒与所改行完全一致；对事件全为 0 的真实记录，程序明确打印“未写标记流”，不写空流冒充支持；按钮的三种状态均通过离屏自测。</p>
+
+<h1 id="section-8">七、工程卫生</h1>
+<p class="body-text">发现生产数据目录被测试产物污染：录制路径原先用文件自身位置算绝对路径，测试的工作目录切换对它无效，于是单元测试的假帧（EEG 恒 10.0、原始值恒 1000.0、时间戳为空）直接写进了生产目录，与真机录制同名混放，事后只能靠内容分辨。</p>
+<p class="body-text">修复方式是新增唯一的路径入口函数，支持环境变量覆盖，测试统一指向临时目录；删除测试里三处失效的目录切换；并在状态栏下方新增完整绝对路径显示，可直接选中复制，解决“记录完了找不到文件”。</p>
+<p class="body-text">清理结果为：10 个测试文件移出到临时备份目录，生产目录只保留 5 份真机录制。判别真机的标准是绝对时间戳有值且第一路 EEG 唯一值大于 50。</p>
+
+<h1 id="section-9">八、证据等级说明</h1>
+<p class="body-text">本文档所有结论按下列等级标注，不做抬高。</p>
+<table>
+  <caption>表 4  证据等级与今日对应关系</caption>
+  <thead>
+    <tr><th>等级</th><th>含义</th><th>今日主要对应</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>E3</td><td>真实设备侧证据</td><td>真机 180 秒 bin，唯一一份</td></tr>
+    <tr><td>E2</td><td>本机真跑但数据自造</td><td>导出格式实测、复算对账</td></tr>
+    <tr><td>E1</td><td>本机自测</td><td>界面离屏自测、单元测试、标记流读回</td></tr>
+    <tr><td>E0</td><td>仅推断</td><td>硬件疑点成因、Y 轴归属</td></tr>
+  </tbody>
+</table>
+<p class="body-text">两个单元测试保持红灯属于刻意设置：定标系数未交付、源探坐标未冻结。它们的作用是把“未完成”钉在明面上，而不是留下一个绿色但不可信的测试集。</p>
+
+<h1 id="section-10">九、未闭环项与下一步</h1>
+<table>
+  <caption>表 5  未闭环项清单</caption>
+  <thead>
+    <tr><th>序号</th><th>缺口</th><th>需要谁提供</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>绝对光功率密度的实测定标系数（放大器增益档位、ADC 满量程、四板遮光暗值）</td><td>固件读寄存器 + 硬件实测</td></tr>
+    <tr><td>2</td><td>S4 源探坐标：装配未完成，Y 只能给占位 10 毫米</td><td>结构实测</td></tr>
+    <tr><td>3</td><td>逐通道源检距，现为全局 3.0 厘米</td><td>甲方源探配对表</td></tr>
+    <tr><td>4</td><td>EDF/BDF 中结果列未写入（ΔOD、ΔHbO、ΔHbR），EDF 无 NaN 表达方式</td><td>需定口径</td></tr>
+    <tr><td>5</td><td>通道有效率门限，现为质控掩码、无量化门限</td><td>与甲方确认</td></tr>
+    <tr><td>6</td><td>多设备联合记录：设备号恒为 1，无合并入口</td><td>需第二台设备</td></tr>
+    <tr><td>7</td><td>事件标记未在真机上按过；固件是否只回写一帧未确认</td><td>真机 + 下位机</td></tr>
+    <tr><td>8</td><td>EDFbrowser 与 Homer3 图形界面打开验证</td><td>待补</td></tr>
+  </tbody>
+</table>
+<p class="body-text">下一步按优先级推进：先请硬件侧解决电极接触与光源、探测器光路问题，否则后续所有 EEG 与 fNIRS 数据都不能作验收依据；再补一次带基线数据的完整真机录制，时长不少于 10 分钟，把独立复算的浓度列从“参考”提到“通过”；同时请固件侧给出放大器增益档位与 ADC 满量程，关掉定标这条硬缺口；装配完成后测一次 Y，把确认标志置真，S4 与 SNIRF 才算真正完成。</p>
+
+</section>
+</body>
+</html>

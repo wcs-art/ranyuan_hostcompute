@@ -7,8 +7,21 @@
     "display_placeholder": 1.0,
     "dark_760": 0.0,
     "dark_850": 0.0,
-    "input_mode": "dod_direct",
-    "note": "积分球定标未做。display_placeholder 只供界面把原始码值显示出来，不作为 lux 写入 CSV；未标定时 CSV intensity 列必须留空。dark_760/dark_850 是文档 §3.1 暗电流（ADC 单位），默认是调试值 0，正式使用前必须用遮光实测值替换。input_mode=dod_direct 是用户 2026-12-04 指定：用 ΔOD≈(I0-I)/|I0| 把下位机两路波长字段线性近似成 ΔOD，允许负值，不取 log10；此口径不符合文档 §1.1 光强输入定义，只作趋势显示，界面必须显式标注。"
+    "input_mode": "intensity",
+    "per_channel": {
+      "status": "not_measured",
+      "columns": [
+        "wave1(帧内第1个波长字段)",
+        "wave2(帧内第2个波长字段)"
+      ],
+      "dark": null,
+      "k": null,
+      "measured_at": null,
+      "instrument": null,
+      "operator": null,
+      "note": "十槽×两波长的实测表。dark 来自 FNIRS CAL DARK RESULT（20 个有符号码均值，各槽不同，不能用一个标量代替）；k 是逐通道逐波长、用已校准仪器在同一探测器位置拟合出的 mW/cm² per code。两表都是 null = 没测过，运行期回退到上面的 dark_760/dark_850 与 lux_per_lsb 标量，行为与本段加入之前完全一致。列按帧内波位排列（wave1/wave2），不按 760/850 命名：TX2=wave1、TX1=wave2 是下位机文档给的，但 760/850 与 wave1/wave2 的物理对应至今未做实物确认，按物理波长命名等于把未确认假设写成事实。写本段不等于定标通过：calibrated 仍由甲方确认勾选决定。写入口只有 config_loader.save_per_channel()。"
+    },
+    "note": "积分球定标未做。display_placeholder 只供界面把原始码值显示出来，不作为 lux 写入 CSV；未标定时 CSV intensity 列必须留空。dark_760/dark_850 是文档 §3.1 暗电流（ADC 单位），默认是调试值 0，正式使用前必须用遮光实测值替换。2026-12-11：input_mode 由 dod_direct 改回文档口径 intensity（fnirs_760_850_HbO_HbR.docx §3.3 ΔOD=log10(I0/I)，甲方 C 参考实现一致）。dod_direct 是 2026-12-04 的临时线性近似（ΔOD≈(I0-I)/|I0|，数值约为 log10 口径的 2.2 倍），代码保留作调试回退，但不再是默认；非正光强按 §3.1 判无效，不进基线、不进滤波、CSV 的 ΔOD 留空。"
   },
   "mbll": {
     "status": "confirmed_by_partner",

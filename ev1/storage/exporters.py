@@ -6,6 +6,7 @@ import csv, datetime
 
 import contract  # 表头单一事实源: 不在本文件复制列定义(列数/列名改一处漏一处)
 import config_loader  # 源探坐标单一事实源; 未冻结时不允许写全零占位
+import core_events  # event_type 编码表的唯一出处; 标记名不在这里另写一份
 
 _RUN_CFG = contract.load_run_config()
 DEFAULT_FS_EEG = float(_RUN_CFG.get("eeg_rate_hz") or 1000.0)
@@ -28,6 +29,83 @@ class CsvWriter:
         self.w.writerow(row)
     def close(self):
         self.f.close()
+
+
+def coefficients_sidecar_path(csv_path: Union[str, Path]) -> Path:
+    """系数快照文件名：与 CSV 同名、加 .coefficients.json 后缀。"""
+    p = Path(csv_path)
+    return p.with_name(p.stem + ".coefficients.json")
+
+
+def write_coefficients_sidecar(csv_path: Union[str, Path],
+                               baseline_samples: Optional[int] = None,
+                               baseline_i0=None) -> Path:
+    """S2③：写系数快照，甲方可凭它 + CSV 原始码列独立复算。
+
+    只写本次记录实际生效的值，全部取自单一事实源；不复制数值、不编系数：
+      - 换算系数（暗电流/ε/DPF/L/滤波/数值下限）来自 derive.export_coefficients()；
+      - 通道/波长来自 contract，采样率来自 config/run.json；
+      - 基线窗口由调用方给实际帧数（界面按 fnirs_rate×2s 算），不从代码复制；
+      - baseline_i0 是录制开始时**已经生效**的 20 路基线 I0（界面 _base_rows）。
+        它通常在录制之前就建好了，CSV 里不含这段基线样本；不交付它，甲方
+        光凭系数无法逐格复算 OD/Hb。未建基线时写 null，绝不拟合或编造。
+    lux_per_lsb 未标定时写 null，并在 note 里写明光功率密度列为何留空——
+    绝不把 display_placeholder 当成已标定的 mW/cm² per LSB 交付。
+    """
+    import json
+    import math
+    import derive  # 延迟导入，避免导出模块与算法模块的加载顺序耦合
+    cfg = contract.load_run_config()
+    p = coefficients_sidecar_path(csv_path)
+    coeff = derive.export_coefficients()
+    status = derive.optical_calibration_status()
+    # 录制时刻已生效的基线 I0：真实计算值转 list，非有限点写 null（JSON 无 NaN）。
+    # 基线未建时保持 None，不拟合、不用 CSV 前 N 帧冒充。
+    i0 = None
+    if baseline_i0 is not None:
+        vals = [float(v) for v in list(baseline_i0)]
+        i0 = [v if math.isfinite(v) else None for v in vals]
+    doc = {
+        "schema": "ev1.coefficients.v1",
+        "purpose": "S2③ 甲方凭本文件系数 + 同名 CSV 的原始码列独立复算，需与 CSV 对得上",
+        "csv_file": Path(csv_path).name,
+        "generated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "layout": {
+            "eeg_channels": int(contract.N_EEG),
+            "fnirs_channels": int(contract.N_FNIRS),
+            "fnirs_wavelengths_nm": [int(w) for w in contract.FNIRS_WLS],
+            "eeg_rate_hz": float(cfg.get("eeg_rate_hz") or 0) or None,
+            "fnirs_rate_hz": float(cfg.get("fnirs_rate_hz") or 0) or None,
+        },
+        "baseline_samples": int(baseline_samples) if baseline_samples else None,
+        # 20 路 I0（760/850 交替，顺序同 fnirs*_raw）。录制前已建好，CSV 不含这段样本。
+        "baseline_i0": i0,
+        "baseline_i0_note": (
+            "录制开始时已生效的 20 路基线 I0；甲方按 log10(I0/I) 复算时直接用它，"
+            "不要用 CSV 前 baseline_samples 帧另建一份（那是录制之前的数据）。"
+            "null 表示当时基线未建，该次记录的 od/hbo/hbr 列不可逐格复算。"
+            if i0 is not None else
+            "本次录制开始时基线尚未建立，故无 I0 可交付；od/hbo/hbr 列为空或不可逐格复算。"
+        ),
+        "coefficients": coeff,
+        "column_semantics": {
+            "fnirs*c_760_raw / fnirs*c_850_raw": "下位机原始 ADC 码值（未换算），甲方复算起点",
+            "fnirs*c_*_intensity": "I = Raw - Dark，仍是 ADC 单位（文档 §3.1），非 lux、非 mW/cm²",
+            "fnirs*c_*_od": "ΔOD = log10(I0/I)，I0 取本文件 baseline_i0；已过因果中值+滑动平均（文档 §3.3/§3.4）",
+            "hbo_* / hbr_*": "ΔHbO/ΔHbR，µM，MBLL 解出 mM 后 ×1000（文档 §3.6）",
+            "eeg*_uv": "EEG 电压 µV（24bit 补码 × 增益换算）",
+        },
+        "calibration_note": (
+            "lux_per_lsb=null：光功率密度定标系数未交付，CSV 不含 mW/cm² 列，"
+            "intensity 列只到 ADC 光强为止。不用经验值冒充实测。"
+            if not status["calibrated"] else
+            "lux_per_lsb 已标定，可用于把 ADC 光强换算为光功率密度。"
+        ),
+    }
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return p
+
 
 def _read_csv_rows(csv_path: Union[str, Path]):
     """CSV -> (列字典, 空值标记字典)。
@@ -218,6 +296,33 @@ def _time_from_cols(cols: dict, fs: float):
     return t - t[0]
 
 
+def _optical_frame_slice(data, t, fs: float, tag: str = "fNIRS"):
+    """把 (通道, 采样) 的光学数据按非空行抽成光学帧，返回 (数据, 时间轴, 采样率)。
+
+    CSV 一行 = 1 ms（EEG 1000 Hz），而 fNIRS 每 10 行才落一个真值。整表按 1000 Hz
+    写进 SNIRF/XDF，下游会读到"1000 Hz + 约 90% NaN"（实测 2234 点含 42162 个
+    NaN），低通滤波与 MBLL 全按错采样率算。EEG 流不经此函数，CSV 一个字节不改。
+
+    抽不出光学帧（数据本来稀疏程度不对）时原样返回，绝不擅自改变采样率。
+    """
+    import numpy as np
+
+    arr = np.asarray(data, dtype=np.float64)
+    t = np.asarray(t, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] == 0 or t.size != arr.shape[1]:
+        return arr, t, float(fs)
+    live = np.any(~np.isnan(arr), axis=0)
+    n_live = int(live.sum())
+    if not (2 <= n_live < arr.shape[1]):
+        return arr, t, float(fs)
+    t_live = t[live]
+    dt = float(np.median(np.diff(t_live)))
+    fs_live = 1.0 / dt if dt > 0 else float(fs) * n_live / arr.shape[1]
+    print(f"[XDF] {tag} 只写光学帧: {n_live}/{arr.shape[1]} 行 "
+          f"(CSV 每行 1 ms，fNIRS 实测 {fs_live:.2f} Hz)")
+    return arr[:, live], t_live, fs_live
+
+
 def _safe_peak(s) -> float:
     """量程峰值：忽略 NaN 占位点；整列无数据时返回 0，避免 NaN 污染量程。"""
     import numpy as np
@@ -314,6 +419,20 @@ def _write_edf_family(csv_path, out_path, fs_eeg, file_type: int):
     chs = chs + extra_chs
     n = len(sigs[0])
     spr = math.gcd(n, max(1, round(fs)))
+    # pyedflib 硬限制: record 时长必须在 0.001~60 s。实测 fs 常带小数(如 1000.05),
+    # 当 gcd(n, round(fs))==1 时 spr/fs=0.00099995 会被判越界, 整份 EDF/BDF 导不出
+    # (真实案例: 2026-12-11 18:48 的 18533 点 @≈1000.05 Hz)。此时退化为 1 s/record,
+    # 尾部补 NaN 到整数个 record。补点不是实测, stdout 写出点数; CSV 一个字节不改。
+    pad = 0
+    if spr / fs < 0.001:
+        spr = max(1, round(fs))
+        pad = (-n) % spr
+        if pad:
+            import numpy as np
+            sigs = [np.concatenate([np.asarray(s, dtype=float), np.full(pad, np.nan)])
+                    for s in sigs]
+            print(f"[EDF/BDF] record 下限保护: 尾部补 {pad} 点(≈{pad / fs:.3f} s)到整数个 "
+                  f"record({spr} 点/条)，补点为 NaN 非实测; CSV 未改动")
     if n_blank:
         # EDF/BDF 没有 NaN 通道值: pyedflib 把 NaN 写成 physical_min, 查看器里
         # 是一条贴底平线。pyedflib 0.1.42 的普通 EDF/BDF 不保留自由文本头字段
@@ -380,7 +499,8 @@ def _resolve_fnirs_columns(cols: dict, blanks: Optional[dict] = None) -> list[st
 
 def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
                  subject_id: str = "aidsleep", probe: Optional[dict] = None,
-                 fs_eeg: Optional[float] = None):
+                 fs_eeg: Optional[float] = None,
+                 allow_unverified_probe: bool = False):
     """CSV -> SNIRF 1.0 (HDF5), 可用 Homer3 打开验证。需 h5py。
 
     结构对照 SNIRF 1.0 规范(https://fnirs.github.io/snirf/):
@@ -414,22 +534,52 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
     # 直接 t-t[0] 会让 Homer3 读到一串几乎重复的采样点；这里统一走台阶检测。
     t = _time_from_cols(cols, _fs_from_time(cols, fs_eeg))
 
+    # 只保留光学帧：CSV 一行 = 1 ms（EEG 1000 Hz），fNIRS 每 10 行才有一个真值。
+    # 整表写入会被 Homer3/MNE 读成 1000 Hz + 90% NaN（实测 5444×20，NaN 90.6%），
+    # 下游低通/MBLL/HRF 全按错采样率算。这里按 fNIRS 数据的非空行定位光学帧，
+    # 时间轴同步抽取，采样率回到真实的 ~100 Hz；CSV 本身一个字节不改。
+    live = np.any(~np.isnan(data), axis=1)
+    n_live = int(live.sum())
+    if 2 <= n_live < len(data):
+        if t.size != live.size:
+            raise ValueError(f"时间轴长度 {t.size} 与数据行数 {live.size} 不一致，不能导出 SNIRF")
+        data = data[live]
+        t = t[live] - t[live][0]
+        print(f"[SNIRF] 只写光学帧: {n_live}/{live.size} 行 "
+              f"(CSV 每行 1 ms，fNIRS 实测约 100 Hz)，时间轴同步抽取")
+
     wl = np.asarray(contract.FNIRS_WLS, dtype=float)
     now = datetime.datetime.now()
 
     # S4 坐标未冻结时禁止写全零矩阵冒充真实布局。要导出就必须显式给
     # probe={"source":..., "detector":...}，或填写 ev1/config/probe_coordinates.json。
+    # allow_unverified_probe=True 时不拒绝，但坐标必须是填过的（_coords 会挡全零），
+    # 且几何状态会写进 metaDataTags —— 导出可用 ≠ S4 验收通过。
     if probe is None:
-        probe = config_loader.probe_from_config()
+        probe = config_loader.probe_from_config(
+            allow_unverified=bool(allow_unverified_probe))
     if not probe:
         raise ValueError(
             "S4 源探坐标未冻结：请填写 ev1/config/probe_coordinates.json，"
-            "把 confirmed 改为 true 并填好 1 光源 + 10 探测器坐标；不再写全零占位"
+            "把 confirmed 改为 true 并填好 4 光源 + 4 探测器坐标；不再写全零占位。"
+            "（若只是先验证 SNIRF 结构，把该文件的 allow_unverified_export 设为 true）"
         )
     src_pos = np.asarray(probe["source"], dtype=np.float64)
     det_pos = np.asarray(probe["detector"], dtype=np.float64)
     if src_pos.size == 0 or det_pos.size == 0 or not np.any(src_pos) or not np.any(det_pos):
         raise ValueError("源探坐标为空或全零，不能作为 S4 真实布局导出")
+    # 通道配对：甲方 Figure S3 的 4 LED × 4 PD 拓扑。没有配对表时按旧口径
+    # (1 光源 × 10 探测器顺序配对)，保持既有配置与测试兼容。
+    ch_map = probe.get("channel_map")
+    if ch_map is None:
+        if len(src_pos) != 1 or len(det_pos) != 10:
+            raise ValueError("无 channelMap 时必须 1 光源 + 10 探测器")
+        ch_map = [(1, d) for d in range(1, 11)]
+    if len(ch_map) != contract.N_FNIRS:
+        raise ValueError(f"channelMap 必须 {contract.N_FNIRS} 项，实际 {len(ch_map)}")
+    for s, d in ch_map:
+        if not (1 <= s <= len(src_pos)) or not (1 <= d <= len(det_pos)):
+            raise ValueError(f"channelMap 项 [{s},{d}] 越界：源 1..{len(src_pos)} 探 1..{len(det_pos)}")
 
     with h5py.File(str(out_path), "w") as f:
         f.attrs["formatVersion"] = "1.0"
@@ -442,14 +592,24 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
         tags.create_dataset("LengthUnit", data="mm")
         tags.create_dataset("TimeUnit", data="s")
         tags.create_dataset("FrequencyUnit", data="Hz")
+        # 几何来源：坐标不是甲方冻结值时，必须写进文件，不能让它看起来像正式布局。
+        geom = str(probe.get("geometry_status") or "")
+        if geom and geom != "confirmed":
+            tags.create_dataset("ProbeGeometryStatus", data=geom)
+            tags.create_dataset(
+                "ProbeGeometryNote",
+                data=("NOT for acceptance: source/detector positions are not "
+                      "partner-frozen 3D coordinates. " + geom))
 
         d = nirs.create_group("data1")
         d.create_dataset("dataTimeSeries", data=data)
         d.create_dataset("time", data=t)
         for k in range(data.shape[1]):
+            # 每通道两列(760/850)，共用同一对源探；索引按 channelMap 写真实值。
+            s_idx, d_idx = ch_map[k // 2]
             g = d.create_group(f"measurementList{k + 1}")
-            g.create_dataset("sourceIndex", data=np.int32(1))
-            g.create_dataset("detectorIndex", data=np.int32((k // 2) + 1))
+            g.create_dataset("sourceIndex", data=np.int32(s_idx))
+            g.create_dataset("detectorIndex", data=np.int32(d_idx))
             g.create_dataset("wavelengthIndex", data=np.int32((k % 2) + 1))
             g.create_dataset("dataType", data=np.int32(1))           # 1 = CW 原始幅度
             g.create_dataset("dataTypeIndex", data=np.int32(1))      # 规范必填
@@ -485,26 +645,18 @@ def export_snirf(csv_path: Union[str, Path], out_path: Union[str, Path],
     return out_path
 
 # ---- 最小纯Python XDF写出器 (XDF 1.x, pyxdf/MoBI可读) ----
-import struct as _st
+#: 标记流名。导出、验收脚本、文档都引用这一个名字。
+MARKER_STREAM_NAME = "Aidsleep_Markers_1"
 
-def _chunk(tag: int, content: bytes, has_stream: bool = False) -> bytes:
-    n = 2 + (4 if has_stream else 0) + len(content)
-    if n <= 0xFF:
-        return b"\x01" + bytes([n]) + _st.pack("<H", tag) + content
-    return b"\x04" + _st.pack("<I", n) + _st.pack("<H", tag) + content
-
-def _stream_xml(name: str, stype: str, nch: int, fs: float, dtype: str = "float32") -> bytes:
-    chs = "".join(f"<channel><label>ch{i+1}</label><unit>uV</unit><type>{stype}</type></channel>" for i in range(nch))
-    return (f'<info><name>{name}</name><type>{stype}</type><channel_count>{nch}</channel_count>'
-            f'<nominal_srate>{fs:g}</nominal_srate><channel_format>{dtype}</channel_format>'
-            f'<desc><channels>{chs}</channels></desc></info>').encode()
 
 def export_xdf(sessions: dict, out_path: Union[str, Path],
-               clock_offsets: Optional[dict] = None):
+               clock_offsets: Optional[dict] = None,
+               markers: Optional[list] = None):
     """多设备联合 -> XDF。sessions={name:(data[ch,time], fs, stype?, t0?)}。
 
     clock_offsets={name:[(t, off)..]}：LSL 时钟校正信息，**没有真实来源就不传**，
     writer 不再替你写一条假的 0 偏移（那会让下游误以为已经对时）。
+    markers=[(t, "SOFT")..]：来自 CSV 的真实事件，无事件就不传。
     """
     from xdf_writer import write_xdf
     norm = {}
@@ -517,7 +669,37 @@ def export_xdf(sessions: dict, out_path: Union[str, Path],
         if len(val) > 5:
             item += (val[5],)                 # 通道标签（无则 ch1..chN）
         norm[name] = item
-    return write_xdf(out_path, norm, clock_offsets=clock_offsets)
+    return write_xdf(out_path, norm, clock_offsets=clock_offsets, markers=markers,
+                     marker_name=MARKER_STREAM_NAME,
+                     marker_labels=core_events.EV_LABELS)
+
+
+def _events_from_cols(cols: dict, t) -> list:
+    """CSV 的 event_type/event_ts -> [(t_row, 标签), ...]。
+
+    时间取**该行自己的时刻**：事件是设备在那一帧里回的 event_type，行时刻就是
+    事件被采到的时刻。event_ts 是设备上电毫秒，与 timestamp_s 不同源，
+    这里不拿它当时间轴（那会把事件挪到另一个时基上）。
+    同一事件若被固件连续若干帧锁存，这里就会连着写几条——按文件原样转录，
+    不做推测性去重；要确认锁存行为看下位机文档，不在导出层猜。
+    """
+    ev = cols.get("event_type") or []
+    if not ev:
+        return []
+    try:
+        n = len(t)
+    except TypeError:
+        return []
+    if n != len(ev):
+        # 时间轴与行数对不上时宁可丢掉标记也不能标错位置，但要留痕。
+        print(f"[XDF] 事件列 {len(ev)} 行与时间轴 {n} 行不一致，本次未写 Markers 流")
+        return []
+    out = []
+    for i, code in enumerate(ev):
+        c = int(round(float(code)))
+        if c != 0:
+            out.append((float(t[i]), core_events.ev_label(c)))
+    return out
 
 
 def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
@@ -527,6 +709,8 @@ def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
     时钟校正：CSV 的 time_abs_ms 是设备对时后的 Unix ms；用它减去同行的
     timestamp_s（记录内相对秒）得到这台设备的时钟偏移，写进 XDF tag=4。
     未对时（time_abs_ms 全空）就不写 tag=4，明确表示"无校正信息"。
+    事件标记：CSV 的 event_type 非 0 行原样转成一条 Markers 流（tag/字符串样本），
+    时间取该行自己的时刻；没有事件就不写这条流。
     多设备联合记录需由调用方把各设备的 CSV 分别导出后合并，本函数不伪造多设备流。
     """
     import statistics
@@ -553,7 +737,12 @@ def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
         wl = list(contract.FNIRS_WLS)
         ch_labels = [f"{src}_{wl[i % len(wl)]}_ch{i // len(wl) + 1}"
                      for i in range(len(intensity_cols))]
-        streams["Aidsleep_fNIRS_1"] = (fn, fs, "fNIRS", float(t[0]),
+        # 只写光学帧并给出真实采样率(约 100 Hz)。整表按 EEG 的 1000 Hz 写会让
+        # 下游读到"1000 Hz + 90% NaN"(实测 2234 点含 42162 个 NaN)，滤波与 MBLL
+        # 全按错采样率算 —— 文件能打开、看起来正常，比导不出来更难查。
+        fn_live, t_fn, fs_fn = _optical_frame_slice(fn, t, fs)
+        streams["Aidsleep_fNIRS_1"] = (fn_live, fs_fn, "fNIRS",
+                                       float(t_fn[0]) if t_fn.size else 0.0,
                                        None, ch_labels)
     # S2 截图(2026-12-02)：ΔOD/ΔHbO/ΔHbR 也要进通用格式，单独一条 stream，
     # 通道标签写清来源，避免下游把原始光强和浓度混为一谈。
@@ -561,8 +750,9 @@ def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
     if usable:
         derived = np.asarray([cols[n] for n, _, _ in usable], dtype=np.float64)
         labels = [_channel_label(name, label, ch) for name, label, ch in usable]
+        d_live, t_d, fs_d = _optical_frame_slice(derived, t, fs, "结果列")
         streams["Aidsleep_fnirs_derived_1"] = (
-            derived, fs, "fNIRS", float(t[0]) if t.size else 0.0, None, labels)
+            d_live, fs_d, "fNIRS", float(t_d[0]) if t_d.size else 0.0, None, labels)
     abs_ms = [v for v in cols.get("time_abs_ms", []) if v > 0]
     offsets = None
     if abs_ms and t.size == len(cols.get("time_abs_ms", [])):
@@ -571,4 +761,16 @@ def export_xdf_from_csv(csv_path: Union[str, Path], out_path: Union[str, Path],
         if diff:
             off = float(statistics.median(diff))
             offsets = {name: [(float(t[0]), off)] for name in streams}
-    return export_xdf(streams, out_path, clock_offsets=offsets)
+    markers = _events_from_cols(cols, t)
+    if markers:
+        print(f"[XDF] 事件标记 {len(markers)} 条 -> {MARKER_STREAM_NAME}"
+              f"（{', '.join(sorted({m[1] for m in markers}))}）")
+        if offsets:
+            # 标记流与数据流同一台上位机时间戳，共用同一条校正信息。
+            first_off = next(iter(offsets.values()))[0][1]
+            offsets[MARKER_STREAM_NAME] = [(float(markers[0][0]), first_off)]
+    elif "event_type" in cols:
+        # 有事件列但全 0 = 本次确实没触发过事件。静默不写流也可以，但现场
+        # 会以为"导出漏了标记"，所以这里明确打一行。
+        print("[XDF] 本次记录无事件（event_type 全为 0），未写 Markers 流")
+    return export_xdf(streams, out_path, clock_offsets=offsets, markers=markers)

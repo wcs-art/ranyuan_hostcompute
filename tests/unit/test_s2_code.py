@@ -236,6 +236,36 @@ def test_s2_5_snirf_code_readback(tmp_path):
         assert n_ml == 20, f"measurementList {n_ml}≠20"
 
 
+def test_s2_5a_four_by_four_channel_map(tmp_path):
+    """[规格, 甲方 Figure S3] 4 LED × 4 PD 的 10 条有效配对写进 measurementList。
+
+    旧代码写死 sourceIndex=1、detectorIndex=k//2+1，甲方实际是时分复用
+    4×4 拓扑，这样 Homer3 画的源探连线是错的。这里钉住配对表驱动的口径。
+    坐标为自造数据，只验证结构(E1)，不是 S4 真实布局。
+    """
+    import h5py
+
+    probe = {
+        "source": [[i * 10.0, 0.0, 30.0] for i in range(4)],
+        "detector": [[i * 10.0, 0.0, 0.0] for i in range(4)],
+        "channel_map": [(1, 1), (1, 2), (2, 1), (2, 2), (2, 3),
+                        (3, 2), (3, 3), (3, 4), (4, 3), (4, 4)],
+    }
+    csv_path = _write_csv(tmp_path / "m.csv", n=40)
+    out = tmp_path / "m.snirf"
+    export_snirf(csv_path, out, probe=probe)
+
+    with h5py.File(out, "r") as f:
+        d = f["nirs/data1"]
+        got = [(int(d[f"measurementList{k}"]["sourceIndex"][()]),
+                int(d[f"measurementList{k}"]["detectorIndex"][()]))
+               for k in range(1, 21)]
+        expected = [pair for pair in probe["channel_map"] for _ in range(2)]
+        assert got == expected, f"配对表未写进 measurementList: {got}"
+        assert f["nirs/probe/sourcePos3D"].shape == (4, 3)
+        assert f["nirs/probe/detectorPos3D"].shape == (4, 3)
+
+
 def test_s2_5b_no_zero_probe_fallback(tmp_path):
     """[工程纪律] S4 坐标未冻结时显式报错，不再写全零矩阵冒充真实布局。"""
     csv_path = _write_csv(tmp_path / "p.csv", n=20)

@@ -17,6 +17,20 @@ def _chunk(tag: int, stream_id: Optional[int], payload: bytes) -> bytes:
 
 _HDR = '<?xml version="1.0"?><info><version>1.0</version></info>'
 
+def _markers_xml(name: str, labels: dict[int, str]) -> bytes:
+    """Markers 流：type=Markers / channel_format=string / 1 通道。
+
+    事件编码表写进 <desc>，下游拿到 "SOFT" 这种短标签也知道它等于 event_type=3，
+    不必回来翻上位机源码。
+    """
+    codes = "".join(f"<event><code>{c}</code><label>{l}</label></event>"
+                    for c, l in sorted(labels.items()))
+    return (f'<?xml version="1.0"?><info><name>{name}</name><type>Markers</type>'
+            f"<channel_count>1</channel_count><nominal_srate>0</nominal_srate>"
+            f"<channel_format>string</channel_format><desc><channels>"
+            f"<channel><label>event</label></channel></channels>"
+            f"<event_codes>{codes}</event_codes></desc></info>").encode()
+
 def _stream_xml(name: str, stype: str, nch: int, fs: float, fmt: str,
                 labels: Optional[list[str]] = None) -> bytes:
     if labels is None:
@@ -26,10 +40,18 @@ def _stream_xml(name: str, stype: str, nch: int, fs: float, fmt: str,
             f"<channel_count>{nch}</channel_count><nominal_srate>{fs}</nominal_srate>"
             f"<channel_format>{fmt}</channel_format><desc><channels>{chs}</channels></desc></info>").encode()
 
-def write_xdf(path: Union[str, Path], streams: dict, clock_offsets: Optional[dict] = None) -> Path:
+def write_xdf(path: Union[str, Path], streams: dict, clock_offsets: Optional[dict] = None,
+              markers: Optional[list] = None,
+              marker_name: str = "Aidsleep_Markers_1",
+              marker_labels: Optional[dict] = None) -> Path:
     """streams={name:(data[ch,time] float32, fs, type, ts0[, timestamps])};
     clock_offsets={name:[(t,off)..]}。第 5 位 timestamps 给逐样本真实时间戳（秒），
-    有就原样写出，没有才按 ts0 + k/fs 合成。"""
+    有就原样写出，没有才按 ts0 + k/fs 合成。
+
+    markers=[(t, "SOFT"), ...]：事件标记，写成一条独立的 Markers 流（字符串通道）。
+    时间戳与数据流同一套时基（都来自记录的行时刻），调用方**不许**在这里补事件：
+    没有真实事件就不要传，宁可文件里没有 Markers 流，也不要凭空造一个。
+    """
     import numpy as np
     out = Path(path); out.parent.mkdir(parents=True, exist_ok=True)
     buf = bytearray(b"XDF:")
@@ -63,6 +85,26 @@ def write_xdf(path: Union[str, Path], streams: dict, clock_offsets: Optional[dic
         ts_last = float(ts_arr[-1]) if ts_arr is not None and n > 0 else ts0 + (n-1)*step
         foot = (f'<?xml version="1.0"?><info><first_timestamp>{ts_first}</first_timestamp>'
                 f"<last_timestamp>{ts_last}</last_timestamp><sample_count>{n}</sample_count></info>").encode()
+        buf += _chunk(6, sid, foot)
+    if markers:
+        # 事件标记单独一条流：XDF 规范里字符串样本 = 时间戳标志(0x08) + double + 变长字符串。
+        # 与数据流分开写是通行做法（MoBI/EEGLAB 都按 type=Markers 找事件），
+        # 塞进数值流的某一列反而没人认。
+        sid = len(streams) + 1
+        evs = sorted(((float(t), str(lab)) for t, lab in markers), key=lambda m: m[0])
+        buf += _chunk(2, sid, _markers_xml(marker_name, marker_labels or {}))
+        samp = bytearray(_varlen(len(evs)))
+        for t, lab in evs:
+            raw = lab.encode("utf-8")
+            samp += b"\x08" + struct.pack("<d", t) + _varlen(len(raw)) + raw
+        buf += _chunk(3, sid, bytes(samp))
+        # 标记与数据流同一台上位机打的时间戳，就跟着主流用同一条时钟校正信息；
+        # 没有校正信息时一条都不写（不能只给标记流补 0，那等于谎报已对时）。
+        for _, off in (clock_offsets or {}).get(marker_name, []):
+            buf += _chunk(4, sid, struct.pack("<dd", evs[0][0], off))
+        foot = (f'<?xml version="1.0"?><info><first_timestamp>{evs[0][0]}</first_timestamp>'
+                f"<last_timestamp>{evs[-1][0]}</last_timestamp>"
+                f"<sample_count>{len(evs)}</sample_count></info>").encode()
         buf += _chunk(6, sid, foot)
     out.write_bytes(bytes(buf))
     return out

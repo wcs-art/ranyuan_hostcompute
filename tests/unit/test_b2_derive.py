@@ -71,10 +71,20 @@ def test_od_follows_constructed_extinction_change():
     assert np.isclose(od[0, 1], np.log10(2.0), atol=1e-12)
 
 
-def test_zero_lux_gives_finite_od():
-    """0 光强(断纤)不得产生 -inf, 只能被 od_eps 夹住。[规格] 数值下限"""
+def test_nonpositive_lux_is_invalid_not_a_fake_od():
+    """0/负光强(断纤、暗场)是无效点，返回 NaN。[fnirs_760_850 docx §3.1 + C:314]
+
+    旧实现把光强夹到 od_eps=1e-9，得到 log10(I0/1e-9)≈+9 的假 ΔOD ——
+    断纤会被写成"光密度暴涨"并存进 CSV。文档要求的是判无效、报具体原因。
+    """
     od = derive.od_delta(np.zeros((10, 4)), np.full((10, 1), 1000.0))
-    assert np.all(np.isfinite(od))
+    assert np.all(np.isnan(od))
+    neg = derive.od_delta(np.full((2, 2), -5.0), np.full((2, 1), 1000.0))
+    assert np.all(np.isnan(neg))
+    # 非正基线同样无效；正常点不受影响
+    mixed = derive.od_delta(np.array([500.0, 0.0]), np.array([1000.0, 1000.0]))
+    assert np.isclose(mixed[0], np.log10(2.0), atol=1e-12)
+    assert np.isnan(mixed[1])
 
 
 def test_baseline_window_is_parameterised():

@@ -52,8 +52,16 @@ class OverlayViewTest(unittest.TestCase):
         m._tick(force=True)
         self.assertIs(m._stack.currentWidget(), m._overlay_page)
         self.assertEqual(len(m._overlay_curves), 14)
-        self.assertEqual(len(m._overlay_curves[0].getData()[0]), 5000)
-        self.assertEqual(len(m._overlay_curves[4].getData()[0]), 5000)
+        # 屏上点数按像素密度抽稀（保留峰谷），不拿样本数当绘制点数；
+        # 这里锁的是"所有曲线覆盖同一段时间"。
+        from monitor_14ch import MAX_DRAW
+        xe = m._overlay_curves[0].getData()[0]
+        xf = m._overlay_curves[4].getData()[0]
+        self.assertGreater(len(xe), 0)
+        self.assertLessEqual(len(xe), MAX_DRAW)
+        self.assertLessEqual(len(xf), MAX_DRAW)
+        np.testing.assert_allclose(xe[0], xf[0], atol=0.01)
+        np.testing.assert_allclose(xe[-1], xf[-1], atol=0.01)
         self.assertIs(m._overlay.getAxis('right').linkedView(), m._overlay_fnirs_vb)
         self.assertEqual(m._overlay.getAxis('left').labelUnits, 'μV')
         self.assertEqual(m._overlay.getAxis('right').labelUnits, 'µM')
@@ -62,7 +70,7 @@ class OverlayViewTest(unittest.TestCase):
                                    m._overlay_fnirs_vb.viewRange()[0], atol=1e-6)
         m.view_tabs.setCurrentIndex(0)
         self.assertIs(m._stack.currentWidget(), m._grid_page)
-        self.assertEqual(len(m.curves[0].getData()[0]), 5000)
+        self.assertLessEqual(len(m.curves[0].getData()[0]), MAX_DRAW)
 
     def test_manual_time_zoom_survives_tab_switch(self):
         m = self.window.mon

@@ -31,6 +31,7 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     def setUp(self):
+        self._saved_params = derive._DEFAULT_PARAMS
         self.m = Monitor14()
         self.m.timer.stop()
         self.m.n_baseline = 4  # 缩短基线, 单测里快速进入解算段
@@ -38,7 +39,19 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.m.fnirs_quality = None
 
     def tearDown(self):
+        derive._DEFAULT_PARAMS = self._saved_params
         self.m.close()
+
+    def _use_direct_mode(self):
+        """显式切到 dod_direct 回退口径。
+
+        2026-12-11 起默认口径是文档 §3.3 的 intensity(log10)。dod_direct 仍是
+        受支持的调试回退，所以这几条用例保留，但必须自己声明口径，不能再
+        依赖"全局默认恰好是 dod_direct"。
+        """
+        from dataclasses import replace
+        derive._DEFAULT_PARAMS = replace(derive.default_params(),
+                                         input_mode="dod_direct")
 
     def _push(self, seq, raw):
         self.m.push_frame(seq=seq, eeg_uv=[0.0] * 4, hbo=[float("nan")] * 10,
@@ -82,8 +95,12 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.assertEqual(m.fnirs_unit, "µM")  # 文档 §3.6：MBLL mM ×1000 后显示
         # 唯一出口 ×1000：曲线/CSV 的数值必须等于"滤波后 ΔOD → MBLL mM ×1000"。
         # 这里用公开 API 独立复算同一条链，不复用 monitor 内部状态。
-        from derive import od_delta_direct, mbll_batch, CausalOdFilter
-        od = od_delta_direct(derive.dark_correct(drop), m._base_rows)
+        from derive import od_delta, od_delta_direct, mbll_batch, CausalOdFilter
+        # 按当前生效口径独立复算：intensity=log10(I0/I)，dod_direct=线性近似。
+        if derive.default_params().input_mode == "dod_direct":
+            od = od_delta_direct(derive.dark_correct(drop), m._base_rows)
+        else:
+            od = od_delta(derive.raw_to_lux(drop), m._base_rows)
         ref = CausalOdFilter()
         for k in range(8):
             r = ref.push(od, k * 0.01)
@@ -93,6 +110,7 @@ class HostCalcHbSwitchTest(unittest.TestCase):
 
     def test_firmware_uncalibrated_quality_does_not_block_direct_calc(self):
         """用户指定双波长直算：固件的"未标定"质检不能再把全部通道 mask 掉。"""
+        self._use_direct_mode()
         m = self.m
         m.fnirs_quality = ["未标定"] * 10
         base = np.full(20, 100000.0)
@@ -106,6 +124,7 @@ class HostCalcHbSwitchTest(unittest.TestCase):
 
     def test_dark_negative_codes_are_solved_in_user_direct_mode(self):
         """用户指定直算：暗场负码也按 ΔOD 线性近似进 MBLL，不再拒解。"""
+        self._use_direct_mode()
         m = self.m
         dark = [-27.0, 92.0] * 10
         for i in range(6):
@@ -116,16 +135,22 @@ class HostCalcHbSwitchTest(unittest.TestCase):
         self.assertIn("原始码当ΔOD直算", m.fnirs_state())
 
     def test_non_finite_codes_are_still_rejected(self):
-        """直算不是造数：NaN/Inf 仍留空并计数，不冒充浓度。"""
+        """NaN/Inf 仍计数并留空(CSV)，不冒充浓度；曲线侧零阶保持不断线。
+
+        2026-12-11 起 buf 对 NaN 做零阶保持(上一份有效值)，所以绘图缓冲不再
+        全 NaN —— 现场断点修复。CSV 仍按 _rec_row 掩码留空，n_rawpair_invalid
+        仍计数，"不冒充浓度"的契约由 CSV 侧守。
+        """
         m = self.m
         base = np.full(20, 100.0)
         for i in range(4):
             self._push(i + 1, base.tolist())
         self._push(10, [float("nan")] * 20)
         last = m._n_fn - 1
-        self.assertTrue(np.all(np.isnan(m.buf_hbo[:, last])))
-        self.assertTrue(np.all(np.isnan(m.buf_hbr[:, last])))
         self.assertGreater(m.n_rawpair_invalid, 0)
+        # 整帧 NaN 时 hold 仍有上一份有效值(基线后第4帧解算)，buf 零阶保持不断线
+        self.assertTrue(np.all(np.isfinite(m.buf_hbo[:, last])))
+        self.assertTrue(np.all(np.isfinite(m.buf_hbr[:, last])))
 
     def test_switch_shows_solved_hbo_then_hbr_on_same_frame(self):
         """同一批解算结果, 切换指标后曲线取另一份, 值来自上位机 MBLL。"""

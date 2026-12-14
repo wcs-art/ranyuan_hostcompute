@@ -41,7 +41,9 @@ class FnirsPlotBufferTest(unittest.TestCase):
         wrap_start = n_buf - n_win // 5
         sample_ids = np.arange(n_win, n_win + n_buf)
         m.buf_hbo[0, sample_ids % n_buf] = sample_ids
-        x, segment = m._take(m.buf_hbo, wrap_start, n_win, m.fs_eeg, n_win + n_buf)
+        # 本测试验证完整缓冲和回绕顺序，显式关闭绘制抽稀；实时界面另有限点测试。
+        x, segment = m._take(m.buf_hbo, wrap_start, n_win, m.fs_eeg, n_win + n_buf,
+                             max_pts=n_win)
         self.assertEqual(len(x), n_win)
         np.testing.assert_array_equal(segment[0], np.arange(wrap_start, wrap_start + n_win))
         self.assertAlmostEqual(x[-1] - x[0], (n_win - 1) / m.fs_eeg)
@@ -51,11 +53,19 @@ class FnirsPlotBufferTest(unittest.TestCase):
         m._recv = m._n_eeg = m._n_fn = int(m.fs_eeg * 45)
         m._ch_ok = [True] * m.n_total
         m._t_rx = time.time()
+        m.win_s = 10.0                 # 本用例固定 10s，不跟随界面默认档位变化
         m._tick(force=True)
         eeg_x = m.curves[0].getData()[0]
+        # 当前只绘制可见页；fNIRS 在第 2 页，切过去再取，隐藏页不重画是性能设计。
+        m._show_page(1)
+        m._tick(force=True)
         fnirs_x = m.curves[4].getData()[0]
-        self.assertEqual(len(eeg_x), int(m.fs_eeg * 10))
-        self.assertEqual(len(fnirs_x), int(m.fs_eeg * 10))
+        # 缓冲覆盖完整 10s；屏幕曲线允许按像素密度抽稀，不拿显示点数当样本数。
+        from monitor_14ch import MAX_DRAW
+        self.assertGreater(len(eeg_x), 0)
+        self.assertLessEqual(len(eeg_x), MAX_DRAW)
+        self.assertLessEqual(len(fnirs_x), MAX_DRAW)
+        self.assertAlmostEqual(eeg_x[-1] - eeg_x[0], 10.0, delta=0.05)
         np.testing.assert_array_equal(fnirs_x, eeg_x)
 
     def test_each_frame_writes_next_ring_column(self):

@@ -12,6 +12,7 @@ from device_frame import pack_frame, parse_stream
 import device_frame
 import contract
 from receivers import DEFAULT_BAUD
+from receivers import (OPTICAL_DARK_WATCHDOG_S, OPTICAL_OK_RESET_S)
 
 _RUN_CFG = contract.load_run_config()
 DEFAULT_COM = str(_RUN_CFG.get("com") or "")
@@ -55,6 +56,36 @@ def parse_sync_offset_us(text: str) -> Optional[int]:
         for m in re.finditer(rf"\b{key}\s*=\s*(-?\d+)", str(text)):
             vals.append(abs(int(m.group(1))))
     return max(vals) if vals else None
+
+
+#: 交接文档 §5 要求可见的固件光学计数。按"键名归一化后包含"匹配：
+#: 固件可能写 i2c_errors / i2c_err / I2C ERR，写死全名会在换固件版本后
+#: 静默变成"一个都没抽到"，现场反而以为没有错误。
+_FNIRS_COUNTER_PATTERNS = (
+    ("invalid", "invalid"),
+    ("overrun", "overrun"),
+    ("i2c", "i2c_errors"),
+    ("phase_fault", "phase_faults"),
+    ("overwrit", "group_overwritten"),
+)
+
+
+def parse_fnirs_counters(text: str) -> dict[str, int]:
+    """从 FNIRS STATUS 原文抽 §5 点名的计数；抽不到的键**不出现**。
+
+    不补 0：固件没报这个字段，和报了 0 是两件事。补 0 会让人以为
+    "查过了、确实没有溢出"，而实际是这一版固件根本不报。
+    """
+    out: dict[str, int] = {}
+    if not text:
+        return out
+    for m in re.finditer(r"([A-Za-z][A-Za-z0-9_]*)\s*=\s*(\d+)", str(text)):
+        key = m.group(1).lower()
+        for frag, name in _FNIRS_COUNTER_PATTERNS:
+            if frag in key and name not in out:
+                out[name] = int(m.group(2))
+                break
+    return out
 
 
 def resolve_com(preferred: str = "") -> tuple[str, str]:
@@ -137,6 +168,30 @@ _U32_MASK = 0xFFFFFFFF
 _U32_HALF = 0x80000000
 
 
+class _ReplayStream:
+    """一台设备（一个 Device ID）的序号/补包/停发状态。
+
+    多块板共用一条 UDP 链路时，各自的 seq 都从 0 起。旧实现只有一套 expected，
+    第二块板的第一帧就会被判成"序号复位"，把第一块板压着的缓存全部作废 ——
+    波形上表现为无故丢一段。交接 §3 要求"不同设备 ID 应分别维护序号、补包"，
+    这里就是那份按 ID 分开的状态；补包请求仍走链路级 `NACK,start,end`，
+    固件回包不带设备号，这一点不在上位机侧假装解决。
+    """
+
+    __slots__ = ("expected", "newest", "pending", "missing",
+                 "last_rx_t", "last_nack_t")
+
+    def __init__(self) -> None:
+        self.expected: Optional[int] = None
+        self.newest: Optional[int] = None
+        self.pending: dict[int, dict] = {}
+        self.missing: set[int] = set()
+        #: 最近一次收到本设备新帧的时刻。停发超过 hold_s 就把缓冲全放出去，
+        #: 不能让"板子刚好在缺口处停发"变成永久扣帧。
+        self.last_rx_t = 0.0
+        self.last_nack_t = 0.0
+
+
 class UdpReplayBuffer:
     """固定延迟抖动缓冲：按 fw100 帧序号排序，缺口发 NACK，补包插回后整段按序出队。
 
@@ -163,14 +218,9 @@ class UdpReplayBuffer:
         self._retry_s = float(retry_s)
         self._window = max(1, int(window_frames))
         self._max_request = max(1, int(max_request))
-        self._expected: Optional[int] = None
-        self._newest: Optional[int] = None
-        self._pending: dict[int, dict] = {}
-        self._missing: set[int] = set()
-        #: 最近一次收到新帧的时刻。停发超过 hold_s 就把缓冲里的帧全放出去，
-        #: 不能让"板子刚好在缺口处停发"变成永久扣帧。
-        self._last_rx_t = 0.0
-        self._last_nack_t = 0.0
+        #: 每台设备一套序号/补包状态（交接 §3：不同 Device ID 分别维护序号与补包）。
+        #: 单设备时只有一个桶，行为与旧实现逐帧一致。
+        self._streams: dict[int, "_ReplayStream"] = {}
         self.nack_recovered = 0
         self.nack_late = 0
         self.nack_dups = 0
@@ -184,9 +234,9 @@ class UdpReplayBuffer:
     def _delta(seq: int, expected: int) -> int:
         return (int(seq) - int(expected)) & _U32_MASK
 
-    def _note_gap(self, seq: int, now: float) -> None:
+    def _note_gap(self, st: "_ReplayStream", seq: int, now: float) -> None:
         """记录 expected..seq-1 的缺口，节流发送 NACK（只请求缓存窗口内）。"""
-        delta = self._delta(seq, self._expected)
+        delta = self._delta(seq, st.expected)
         # expected=10、先看到 seq=11，说明缺的是 10 这一帧：delta 本身就是缺口数。
         if delta <= 0:
             return
@@ -197,10 +247,10 @@ class UdpReplayBuffer:
         # 只把真正没见过的序号记成缺口：同一数据报里靠后的帧已在 pending，
         # 不能因为“先看到 12、后看到 11”就把 11 错记成丢失。
         for k in range(delta - count, delta):
-            s = (self._expected + k) & _U32_MASK
-            if s in self._pending or s in self._missing:
+            s = (st.expected + k) & _U32_MASK
+            if s in st.pending or s in st.missing:
                 continue
-            self._missing.add(s)
+            st.missing.add(s)
             if first_missing is None:
                 first_missing = s
             last_missing = s
@@ -208,113 +258,124 @@ class UdpReplayBuffer:
             return
         start, end = first_missing, last_missing
         # 首次缺口立即发，之后按 retry_s 节流；请求范围已由 max_request 夹住。
-        if self._last_nack_t and now - self._last_nack_t < self._retry_s:
+        if st.last_nack_t and now - st.last_nack_t < self._retry_s:
             return
         if self._send_nack is not None:
             self._send_nack(start, end)
-        self._last_nack_t = now
+        st.last_nack_t = now
 
-    def _release(self, now: float, out: list[dict]) -> None:
+    def _release(self, st: "_ReplayStream", now: float, out: list[dict]) -> None:
         """按恒定延迟出队：深度到 latency 帧就放，补不到的缺口直接跳过。
 
-        放行的上界是 ``_newest - (latency - 1)``，即"最新收到的帧要再压 latency-1 帧"，
+        放行的上界是 ``newest - (latency - 1)``，即"最新收到的帧要再压 latency-1 帧"，
         这样无论链路是否有缺口，每一拍吐出的帧数都等于这段时间新到的帧数——
         节拍稳定，不会有"冻住 250 ms 再灌 600 帧"的跳变。
         """
-        if not self._pending:
-            self._missing.clear()
+        if not st.pending:
+            st.missing.clear()
             return
-        depth = self._delta(self._newest, self._expected) + 1
+        depth = self._delta(st.newest, st.expected) + 1
         self.nack_depth_max = max(self.nack_depth_max, depth)
         # 兜底只看"多久没有新帧进来"，不看缓冲里哪个位置有洞：
         # 深处的洞正常下一拍就被追上，用它判断会误整段倾倒，稳态反而抽搐。
-        stalled = (now - self._last_rx_t) >= self._hold_s
+        stalled = (now - st.last_rx_t) >= self._hold_s
         if depth < self._latency and not stalled:
             return
         self.nack_timeout += 1 if stalled else 0
         # 兜底时把缺口全部放弃，直接推到最新；否则保留满 latency 帧的缓冲。
         keep = 0 if stalled else (self._latency - 1)
-        limit = (self._newest - keep) & _U32_MASK
-        span = self._delta(limit, self._expected)
+        limit = (st.newest - keep) & _U32_MASK
+        span = self._delta(limit, st.expected)
         if span >= _U32_HALF:          # 上界落在 expected 之前，没有可放行的
             return
         for _ in range(span + 1):
-            seq = self._expected
-            fr = self._pending.pop(seq, None)
+            seq = st.expected
+            fr = st.pending.pop(seq, None)
             if fr is None:
                 # 这一帧在等的时间里没补回来：跳过，时间轴继续往前，不能停住波形。
-                self._missing.discard(seq)
+                st.missing.discard(seq)
                 self.nack_giveup_frames += 1
             else:
-                if seq in self._missing:
-                    self._missing.discard(seq)
+                if seq in st.missing:
+                    st.missing.discard(seq)
                     self.nack_recovered += 1
                 out.append(fr)
-            self._expected = (seq + 1) & _U32_MASK
-        if not self._pending:
-            self._missing.clear()
+            st.expected = (seq + 1) & _U32_MASK
+        if not st.pending:
+            st.missing.clear()
 
     def flush(self, out: Optional[list[dict]] = None) -> list[dict]:
         """把已收帧立即全部放行（停止采集/切换链路时用，避免尾帧丢在缓冲里）。"""
         own = out is None
         if own:
             out = []
-        while self._pending:
-            seq = self._expected
-            fr = self._pending.pop(seq, None)
-            if fr is not None:
-                out.append(fr)
-            else:
-                self.nack_giveup_frames += 1
-            self._expected = (seq + 1) & _U32_MASK
-        self._missing.clear()
+        for dev in sorted(self._streams):
+            st = self._streams[dev]
+            while st.pending:
+                seq = st.expected
+                fr = st.pending.pop(seq, None)
+                if fr is not None:
+                    out.append(fr)
+                else:
+                    self.nack_giveup_frames += 1
+                st.expected = (seq + 1) & _U32_MASK
+            st.missing.clear()
         return out
 
     def feed(self, frames: list[dict]) -> list[dict]:
         now = time.monotonic()
         for fr in frames:
+            # 交接 §3：不同 Device ID 分别维护序号。混用一套 expected 时，
+            # 第二块板的第一帧会被判成"序号复位"，把第一块板压着的缓存清空。
+            dev = int(fr.get("device_id") or 0)
+            st = self._streams.get(dev)
+            if st is None:
+                st = self._streams[dev] = _ReplayStream()
             seq = int(fr.get("seq", 0)) & _U32_MASK
-            if self._expected is None:
-                self._expected = seq
-                self._newest = seq
-                self._pending[seq] = fr
-                self._last_rx_t = now
+            if st.expected is None:
+                st.expected = seq
+                st.newest = seq
+                st.pending[seq] = fr
+                st.last_rx_t = now
                 continue
-            delta = self._delta(seq, self._expected)
+            delta = self._delta(seq, st.expected)
             if delta >= _U32_HALF:
-                back = self._delta(self._expected, seq)
+                back = self._delta(st.expected, seq)
                 if back <= self._window:
                     # 窗口内迟到：已经放行过的时间轴不能回退，只计数。
-                    if seq in self._missing:
+                    if seq in st.missing:
                         self.nack_late += 1
                     else:
                         self.nack_dups += 1
                     continue
                 # 真复位：旧缓存全部作废，不能把新设备序号当补包吞掉。
                 self.nack_resets += 1
-                self._pending.clear()
-                self._missing.clear()
-                self._expected = seq
-                self._newest = seq
-                self._pending[seq] = fr
-                self._last_rx_t = now
+                st.pending.clear()
+                st.missing.clear()
+                st.expected = seq
+                st.newest = seq
+                st.pending[seq] = fr
+                st.last_rx_t = now
                 continue
-            if seq in self._pending:
+            if seq in st.pending:
                 self.nack_dups += 1
                 continue
-            self._pending[seq] = fr
-            self._last_rx_t = now
-            if self._delta(seq, self._newest) < _U32_HALF:
-                self._newest = seq
+            st.pending[seq] = fr
+            st.last_rx_t = now
+            if self._delta(seq, st.newest) < _U32_HALF:
+                st.newest = seq
             if delta > 0:
                 # 有缺口：立刻发 NACK，并用固定延迟窗口等它插回来。
-                self._note_gap(seq, now)
+                self._note_gap(st, seq, now)
         out: list[dict] = []
-        if len(self._pending) > NACK_MAX_PENDING:
+        pending_total = sum(len(s.pending) for s in self._streams.values())
+        if pending_total > NACK_MAX_PENDING:
             # 兜底：序号大幅乱跳时不能让缓冲无限长，宁可放弃按序也要先恢复流动。
             self.flush(out)
         else:
-            self._release(now, out)
+            # 每台设备各自按延迟出队；单设备时就是原来的一个循环。
+            for dev in sorted(self._streams):
+                self._release(self._streams[dev], now, out)
         return out
 
     def stats(self) -> dict:
@@ -325,10 +386,12 @@ class UdpReplayBuffer:
             "nack_resets": self.nack_resets,
             "nack_timeout": self.nack_timeout,
             "nack_giveup_frames": self.nack_giveup_frames,
-            "nack_pending": len(self._pending),
-            "nack_missing": len(self._missing),
+            "nack_pending": sum(len(s.pending) for s in self._streams.values()),
+            "nack_missing": sum(len(s.missing) for s in self._streams.values()),
             # 正常应 <= latency；远大于它说明按序缓冲又在扣帧，波形会看出停顿。
             "nack_depth_max": self.nack_depth_max,
+            #: 当前有几台设备在各自维护序号（单板时恒为 1，>1 说明多板同时在发）。
+            "nack_devices": len(self._streams),
         }
 
 
@@ -459,15 +522,25 @@ class RealSource(Source):
                  com: str = DEFAULT_COM, baud: int = DEFAULT_BAUD,
                  raw_dump: Optional[Union[str, Path]] = None,
                  target_ip: Optional[str] = None,
-                 udp_replay: bool = True):
+                 udp_replay: bool = True, protocol: str = "fw100"):
         from receivers import make_receiver
 
         self.proto = proto
+        self.protocol = str(protocol or "fw100").lower()
         self.com = com
         self.baud = int(baud)
         self.target_ip = target_ip
         self._rx = make_receiver(proto, port=port, host=host, com=com, baud=baud,
-                                 target_ip=target_ip)
+                                 target_ip=target_ip, protocol=self.protocol)
+        self.v04 = bool(getattr(self._rx, "v04", False))
+        #: v04 分组率：组帧约 400/s（四组各约 100/s），每槽约 100/s。
+        #: 不把 bit0 总计叫"fNIRS 采样率"——那是组发布率，不是单槽率。
+        self.v04_group_rates: dict[int, float] = {}
+        self.v04_slot_rates: list[float] = [0.0] * 10
+        self._v04_group_n: dict[int, int] = {}
+        self._v04_slot_n: list[int] = [0] * 10
+        self._v04_slot_last: list[float] = [0.0] * 10
+        self._v04_rate_t0 = 0.0
         self._buf = bytearray()
         self._dump = RawDumper(raw_dump) if raw_dump else None
         self.n_frames = 0
@@ -475,6 +548,10 @@ class RealSource(Source):
         self.n_hdr_bad = 0        # 帧头自报的通道数与配置不符: 说明切帧边界本身就是错的
         self.fnirs_version_seen = 0
         self.fnirs_new_frames = 0
+        #: 光学看门狗：只收到暗场帧(版本 01)的起始时刻 / 正常版本的起始时刻。
+        #: 用帧里的版本字节判定，只看真实帧，不看界面状态文字。
+        self._dark_since = 0.0
+        self._ok_since = 0.0
         self.fnirs_phase_unlocked = False
         self.fnirs_phase_unlocked_frames = 0
         #: 容差内放行：多大同步偏移算可接受（µs），0=关闭容差
@@ -499,29 +576,81 @@ class RealSource(Source):
                 self._dump.close()
                 self._dump = None
 
-    def poll_frames(self) -> list[dict]:
+    def _poll_v04(self) -> list[dict]:
+        """v04 UDP：接收器已按单数据报逐帧验过 CRC，这里只做契约转换。
+
+        不把 v04 字节塞进 parse_stream —— 那是定长 fw100 的切帧器，
+        变长帧交给它必然错位。原始报文仍由 RawDumper 原样留痕。
+        """
+        out: list[dict] = []
         while True:
-            chunk = self._rx.pop()
-            if chunk is None:
+            pkt = self._rx.pop()
+            if pkt is None:
                 break
             if self._dump:
-                self._dump.write(chunk)
-            self._buf += chunk
-        frames = []
-        for df in parse_stream(self._buf):
-            if not df.crc_ok:
-                self.n_crc_bad += 1
-                continue
-            if not getattr(df, "header_ok", True):
-                self.n_hdr_bad += 1
-                continue
-            self.fnirs_phase_unlocked = bool(
-                int(getattr(df, "proto_ver", 0)) == 3 and
-                int(getattr(df, "flags", 0)) & device_frame.FLAG_FNIRS_EEG_UNLOCKED)
-            if self.fnirs_phase_unlocked:
-                self.fnirs_phase_unlocked_frames += 1
-            fr = contract.from_protocol(df, t_host_s=time.time())
-            frames.append(contract.frame_to_ui_dict(fr))
+                self._dump.write(pkt.raw)
+            for df in pkt.frames:
+                if not df.crc_ok:
+                    self.n_crc_bad += 1
+                    continue
+                if not getattr(df, "header_ok", True):
+                    self.n_hdr_bad += 1
+                    continue
+                fr = contract.from_protocol(df, t_host_s=time.time())
+                out.append(contract.frame_to_ui_dict(fr))
+        return out
+
+    def _note_v04_rates(self, frames: list[dict]) -> None:
+        """每槽更新率与组发布率分别统计，绝不混称"fNIRS 采样率"。"""
+        now = time.monotonic()
+        if not self._v04_rate_t0:
+            self._v04_rate_t0 = now
+        for fr in frames:
+            g = int(fr.get("group_id") or 0)
+            self._v04_group_n[g] = self._v04_group_n.get(g, 0) + 1
+            for s in (fr.get("slot_mask") or ()):
+                s = int(s)
+                if 0 <= s < len(self._v04_slot_n):
+                    self._v04_slot_n[s] += 1
+                    self._v04_slot_last[s] = now
+        span = now - self._v04_rate_t0
+        if span < 1.0:
+            return
+        self.v04_group_rates = {g: round(n / span, 1)
+                                for g, n in self._v04_group_n.items()}
+        self.v04_slot_rates = [round(n / span, 1) for n in self._v04_slot_n]
+        self._v04_group_n.clear()
+        self._v04_slot_n = [0] * 10
+        self._v04_rate_t0 = now
+
+    def poll_frames(self) -> list[dict]:
+        if self.v04:
+            frames = self._poll_v04()
+            if frames:
+                self._note_v04_rates(frames)
+        else:
+            while True:
+                chunk = self._rx.pop()
+                if chunk is None:
+                    break
+                if self._dump:
+                    self._dump.write(chunk)
+                self._buf += chunk
+            frames = []
+            for df in parse_stream(self._buf):
+                if not df.crc_ok:
+                    self.n_crc_bad += 1
+                    continue
+                if not getattr(df, "header_ok", True):
+                    self.n_hdr_bad += 1
+                    continue
+                self.fnirs_phase_unlocked = bool(
+                    int(getattr(df, "proto_ver", 0)) == 3 and
+                    int(getattr(df, "flags", 0)) & device_frame.FLAG_FNIRS_EEG_UNLOCKED)
+                if self.fnirs_phase_unlocked:
+                    self.fnirs_phase_unlocked_frames += 1
+                fr = contract.from_protocol(df, t_host_s=time.time())
+                frames.append(contract.frame_to_ui_dict(fr))
         # 先按 seq 排序/去重，再把补回的帧交给界面；否则固件穿插的重传帧
         # 会被 Monitor14 当成"序号复位"，丢包窗口和波形都被打乱。
         if self._replay is not None:
@@ -550,7 +679,50 @@ class RealSource(Source):
             if self._t_first is None:
                 self._t_first = now
             self._t_last = now
+            self._optical_watch(frames)
         return frames
+
+    def _optical_watch(self, frames: list[dict]) -> None:
+        """光学掉了就拉回来：连续 OPTICAL_DARK_WATCHDOG_S 只有暗场帧(版本 01)时
+        请求重发光学启动。次数上限与间隔由接收器把关，这里只负责"看出问题"。
+
+        依据是帧里的版本字节，不是界面文案；没有请求光学模式(留空)时完全不动，
+        免得在只做 EEG 的会话里乱发 FNIRS 命令。
+        """
+        rx = self._rx
+        # v04 帧版本恒为 04（分组帧格式），而定长帧的期望版本是光学模式 02/03。
+        # 拿它比大小会把正常 v04 误判成"暗场"并不断重发光学启动 —— 必须退出。
+        # v04 的组停更告警由 group_id / 每槽最后样本时间负责，见 stats()。
+        if getattr(rx, "v04", False):
+            return
+        expected = int(getattr(rx, "expected_version", 0) or 0)
+        if not expected or not hasattr(rx, "request_optical_restart"):
+            return
+        vers = [int(f.get("fnirs_version") or 0) for f in frames
+                if f.get("fnirs_version")]
+        if not vers:
+            return
+        ver = vers[-1]
+        now = time.time()
+        if hasattr(rx, "note_optical_alert"):
+            rx.note_optical_alert(ver != expected)
+        if ver == expected:
+            if not self._ok_since:
+                self._ok_since = now
+            elif now - self._ok_since >= OPTICAL_OK_RESET_S:
+                rx.note_optical_ok()
+            self._dark_since = 0.0
+            return
+        self._ok_since = 0.0
+        if ver != 1:            # 既非期望版本也非暗场：交给界面报"未按模式运行"
+            self._dark_since = 0.0
+            return
+        if not self._dark_since:
+            self._dark_since = now
+            return
+        if now - self._dark_since >= OPTICAL_DARK_WATCHDOG_S:
+            rx.request_optical_restart(
+                f"连续 {now - self._dark_since:.0f}s 只收到暗场帧（版本 01）")
 
     def measured_fps(self) -> float:
         """实测帧率：优先用帧内设备时钟, 没有才回退挂钟。
@@ -577,6 +749,9 @@ class RealSource(Source):
         d = self._rx.stats()
         # 同步偏移容差判据：只在"固件报了偏移"时说话，报不出偏移不算合格。
         off_us = parse_sync_offset_us(d.get("optical_status_raw") or "")
+        # 交接 §5：invalid/overrun/i2c_errors/phase_faults/group_overwritten
+        # 拆成字段，不只在链路日志里贴原文。抽不到的键不出现（不是 0）。
+        fnirs_counters = parse_fnirs_counters(d.get("optical_status_raw") or "")
         tol = int(getattr(self, "sync_tolerance_us", 0) or 0)
         sync_ok = off_us is not None and (tol <= 0 or off_us <= tol)
         d.update({
@@ -590,12 +765,24 @@ class RealSource(Source):
             "fnirs_sync_offset_us": off_us,
             "fnirs_sync_tolerance_us": tol,
             "fnirs_sync_ok": sync_ok,
+            "fnirs_counters": fnirs_counters,
             "fps": round(self.measured_fps(), 1),
             "buffered_bytes": len(self._buf),
             "dump": str(self._dump.path) if self._dump else None,
         })
         if self._replay is not None:
             d.update(self._replay.stats())
+        if self.v04:
+            now = time.monotonic()
+            d.update({
+                "v04": True,
+                "v04_protocol": self.protocol,
+                "v04_group_rates": dict(self.v04_group_rates),
+                "v04_slot_rates": list(self.v04_slot_rates),
+                # None = 从未收到该槽的新样本；否则是距上次新样本的秒数。
+                "v04_slot_idle_s": [None if not t else round(now - t, 1)
+                                    for t in self._v04_slot_last],
+            })
         return d
 
 
@@ -642,8 +829,13 @@ class DrySource(Source):
 def make_source(kind: str = "real", **kw) -> Source:
     # 帧布局与增益折算在这里统一设定: 三种来源(sim/real/dry)都必须同源,
     # 否则仿真按 4 通道组帧、真机按 6 通道切帧, 现场会对不上还找不到原因。
+    layout = kw.get("protocol") or None
+    if str(layout).lower() == device_frame.V04_PROTOCOL_NAME:
+        # v04 是变长分组帧，由 decode_v04_datagram 逐帧定界；
+        # 定长布局只适用于 fw100/v1 等旧协议，不能按名字硬塞给 set_layout。
+        layout = None
     device_frame.configure(
-        layout=kw.get("protocol") or None,
+        layout=layout,
         gain=kw.get("eeg_gain") or None,
         vref=kw.get("eeg_vref") or None,
         preamp_gain=kw.get("eeg_preamp_gain") or None,
@@ -655,7 +847,7 @@ def make_source(kind: str = "real", **kw) -> Source:
     if kind in ("real", "udp", "tcp", "tcp-client", "serial", "uart", "com"):
         opts = {k: v for k, v in kw.items()
                 if k in ("port", "proto", "host", "com", "baud", "raw_dump",
-                         "target_ip", "udp_replay")}
+                         "target_ip", "udp_replay", "protocol")}
         if kind != "real":
             opts["proto"] = kind
         return RealSource(**opts)
@@ -692,6 +884,9 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
     # 避免现场"看到波形在动就以为板子通了"。(2026-11-12)
     out = {"source": "real", "port": DEFAULT_PORT, "proto": "serial", "replay": None,
            "extra_cols": False, "headless": False,
+           # 启动不自动连接(2026-12-11 用户要求)：打开上位机只预填参数，
+           # 等"连接并采集"按钮；要旧行为需显式 --auto-connect。
+           "auto_connect": False,
            "host": DEFAULT_HOST, "target_ip": "", "com": DEFAULT_COM, "baud": DEFAULT_BAUD,
            "raw_dump": None,
            # 帧布局与 ADS1299 增益: 合同 F2 要求折算系数随增益联动, 所以增益必须是配置项
@@ -734,4 +929,6 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
             out["extra_cols"] = True
         elif a == "--headless":
             out["headless"] = True
+        elif a == "--auto-connect":
+            out["auto_connect"] = True
     return out

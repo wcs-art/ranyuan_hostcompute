@@ -183,7 +183,7 @@ def fnirs_flags_raw(raw, sat_code: float = 65535.0) -> list[str]:
 def fnirs_raw_levels(raw) -> list[tuple[float, float, float, float]]:
     """每通道 (最小, 中位, 最大, 峰峰值/中位) 原始码可观测量。
 
-    质量判"正常"不等于信号好用，把这三个数一起摆出来，现场能自己判断
+    质量判"正常"不等于信号好用，把这些数一起摆出来，现场能自己判断
     这一路是不是"有光但没变化"。相对峰峰值无量纲，未定标也能比较通道间
     谁在动、谁是死线。
     """
@@ -198,4 +198,73 @@ def fnirs_raw_levels(raw) -> list[tuple[float, float, float, float]]:
         p2p = float(a.max() - a.min())
         rel = p2p / abs(med) if med else float("nan")
         out.append((float(a.min()), med, float(a.max()), rel))
+    return out
+
+
+# --------------------------------------------------------------------------
+# 三档评级：好 / 中 / 差 —— 现场要的是能一眼看的结论
+# --------------------------------------------------------------------------
+#
+# 细状态(正常/暗噪声/饱和/异常)是给排障用的，不是给现场操作员看的。
+# 这里压成三档，判据仍只用与标定无关的量，未定标也有判别力。
+#
+# 阈值是经验值，不是甲方验收口径（2026-12-11 按现场反馈放宽）：
+#   现场十路相对峰峰常见 0.7%~38.5%；旧阈值 0.5%/20% 把七路判成"中"，
+#   操作员无法分辨哪路真有问题。改成"好是默认档、三级递进"：
+#     < LOW       -> 几乎不动(死线)，判"中"
+#     LOW..HIGH   -> 正常起伏(含真机 38.5%)，判"好"
+#     HIGH..BAD   -> 跳得偏大(有点差/运动伪迹)，判"中"
+#     > BAD       -> 跳得离谱(接触不良/光路松动)，判"差"
+#     无数据/NaN/非正/饱和 -> 直接"差"
+# 甲方给出定标与验收阈值后，这几个常量按定标值替换。
+
+GRADE_LOW_REL = 0.002       # 0.2% 相对峰峰，低于视为"几乎不动"
+GRADE_HIGH_REL = 0.50       # 50% 相对峰峰，高于视为"偏大"
+GRADE_BAD_REL = 2.00        # 200% 相对峰峰，高于视为"离谱"-> 差
+SAT_CODE_DEFAULT = 65535.0  # 16bit 满量程占位（待甲方给真实 ADC 位宽）
+
+#: 细状态 -> 三档。已定标走 lux 口径时用这张表折算。
+GRADE_MAP = {"正常": "好", "饱和": "差", "暗噪声": "差", "异常": "差",
+             "无数据": "差", "--": "差", "未标定": "中"}
+
+
+def fnirs_grade_from_flags(flags) -> list[str]:
+    """把细状态(正常/饱和/暗噪声/异常)折算成 好/中/差。"""
+    return [GRADE_MAP.get(str(f), "中") for f in flags]
+
+
+def fnirs_grade_raw(raw, sat_code: float = SAT_CODE_DEFAULT) -> list[str]:
+    """未定标时直接按 ADC 码给每通道三档评级: 好 / 中 / 差。
+
+    "差"是不可用(没数据、坏值、无光、饱和、跳得离谱>200%)，不看曲线也知道不能信；
+    "中"是"有光但波形可疑"(几乎不动或跳得偏大)，需要人看一眼探头；
+    其余"好"(默认档，正常起伏不降级)。
+    """
+    out: list[str] = []
+    for v in np.atleast_2d(raw):
+        a = np.asarray(v, dtype=float).reshape(-1)
+        if a.size == 0:
+            out.append("差")
+            continue
+        if not np.all(np.isfinite(a)):
+            out.append("差")          # NaN/Inf：坏数据，不是"没送"
+            continue
+        med = float(np.median(a))
+        if med <= 0.0:
+            out.append("差")          # 全零/非正：没有有效光强
+            continue
+        if sat_code > 0 and med >= sat_code:
+            out.append("差")          # 顶满量程
+            continue
+        p2p = float(a.max() - a.min())
+        if p2p <= 0.0:
+            out.append("中")          # 一点变化都没有，可疑的死线
+            continue
+        rel = p2p / abs(med)
+        if rel > GRADE_BAD_REL:
+            out.append("差")          # 跳得离谱，不能当真实信号
+        elif rel < GRADE_LOW_REL or rel > GRADE_HIGH_REL:
+            out.append("中")          # 几乎不动 / 跳得偏大
+        else:
+            out.append("好")
     return out

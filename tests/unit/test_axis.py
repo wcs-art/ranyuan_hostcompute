@@ -1071,3 +1071,37 @@ def test_full_history_replay_any_segment(mon):
         # 首值尾值应与绝对时间对应（喂的是 v=t），验证取的是正确那段而非错位
         assert seg[0][0] == pytest.approx(lo, abs=0.1)
         assert seg[0][-1] == pytest.approx(hi, abs=0.1)
+
+
+def test_30s_boundary_scrolls_in_one_tick_with_bounded_draw_points(mon):
+    """[回归] 30s 写满并归档后，曲线与 X 轴仍同拍前进，不开第二个重绘定时器。
+
+    旧版曲线 25Hz + X 轴 50Hz 各自触发 paint，且每图画 4000 点；
+    到持续滚动阶段两套重绘互相抢 UI 线程。这里用真实 push_frame 跨过缓冲边界，
+    同时锁住归档、横轴、曲线非空和绘制点数上限。
+    """
+    import monitor_14ch
+
+    mon.timer.stop()
+    assert not hasattr(mon, "_x_smooth"), "不能再启动独立的 50Hz X 轴重绘定时器"
+    mon.win_s = 30.0
+    calls = 0
+    original = mon._x_smooth_tick
+
+    def counted():
+        nonlocal calls
+        calls += 1
+        original()
+
+    mon._x_smooth_tick = counted
+    n = mon.buf_eeg.shape[1] + 10       # 真跨过 30s 环形缓冲/归档边界
+    _push(mon, range(n))
+    assert calls == 1, "一次主绘制必须只推进一次 X 轴"
+    assert mon._hist_eeg.n_samples >= mon.buf_eeg.shape[1], "跨边界后历史未归档"
+    lo, hi = _xrange(mon.plots[0])
+    assert hi - lo == pytest.approx(30.0)
+    assert lo > 0.0 and hi > 30.0, "30s 写满后横轴应持续向右滚动"
+    x, y = mon.curves[0].getData()
+    assert x is not None and len(x) > 0, "跨边界后曲线被清空"
+    assert len(x) <= monitor_14ch.MAX_DRAW
+    assert x[-1] >= lo and x[-1] <= hi, "最新曲线点跑出可视窗口"

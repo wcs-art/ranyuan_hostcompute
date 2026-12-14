@@ -4,6 +4,7 @@ from typing import Optional, Union
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
+import warnings
 
 import numpy as np
 
@@ -12,6 +13,9 @@ import config_loader  # 唯一的光学配置入口, 不允许在代码里再写
 _CFG = config_loader.load_fnirs_calibration()
 _OPT = _CFG["optical"]
 _MB = _CFG["mbll"]
+# 逐通道实测表（十槽×两波长）。全 null 时下面两个字段是 None，运行期走标量回退，
+# 与没引入这段结构之前逐位一致。
+_PC = config_loader.load_per_channel(_CFG)
 # 未标定时 lux_per_lsb 只能是显示占位；绝不能据此把 raw 当 lux 写进 CSV。
 _LUX_DEFAULT = float(_OPT["lux_per_lsb"] if _OPT["lux_per_lsb"] is not None
                      else _OPT["display_placeholder"])
@@ -38,6 +42,15 @@ class FnirsOpticalParams:
     # 默认来自配置的调试值 0；正式使用前必须换成遮光实测值，不允许在代码里写死。
     dark_760: float = float(_OPT["dark_760"])
     dark_850: float = float(_OPT["dark_850"])
+
+    # ---- 逐通道实测表（十槽×两波长，None=没测过）----
+    # 为什么需要：CAL DARK RESULT 给的是 20 个各不相同的暗值，CAL 拟合的 k 也是
+    # 逐通道的。用上面两个标量统一减，是把对的数变成错的；这个字段装得下 20 个值。
+    # 排列 = 帧内波位（第1列 wave1、第2列 wave2），不按 760/850 命名，
+    # 因为 760/850 与 wave1/wave2 的对应尚未实物确认。
+    # 非 None 时 dark_correct / raw_to_lux 走逐元素路径，标量字段仅作交付记录。
+    dark_per_slot: Optional[tuple] = _PC["dark"]
+    k_per_slot: Optional[tuple] = _PC["k"]
 
     # ---- 输入口径（唯一事实源：optical.input_mode）----
     # intensity     = 文档 §1.1：两路是照明下的 PD 光强，走 log10(I0/I)；
@@ -80,10 +93,15 @@ def _build_params(cfg: dict) -> FnirsOpticalParams:
     mode = str(opt.get("input_mode", "intensity"))
     if mode not in config_loader.INPUT_MODES:
         raise ValueError(f"optical.input_mode 必须是 {config_loader.INPUT_MODES} 之一，收到 {mode!r}")
+    p = config_loader.load_per_channel(cfg)
     return FnirsOpticalParams(
         lux_per_lsb=float(opt["lux_per_lsb"] if opt.get("lux_per_lsb") is not None
                           else opt["display_placeholder"]),
         dark_760=float(opt["dark_760"]), dark_850=float(opt["dark_850"]),
+        dark_per_slot=p["dark"],
+        # k 只在已定标时进计算链：未定标时配置里的 k 只是实验室草稿，
+        # 不能悄悄拿它去乘 raw（那会输出看起来像已定标的光强）。
+        k_per_slot=p["k"] if bool(opt["calibrated"]) else None,
         input_mode=mode,
         e_hbo_760=float(mb["e_hbo_760"]), e_hbr_760=float(mb["e_hbr_760"]),
         e_hbo_850=float(mb["e_hbo_850"]), e_hbr_850=float(mb["e_hbr_850"]),
@@ -156,8 +174,11 @@ class CausalOdFilter:
     1. advance=False（固件占位帧/没有新光学采样）**不推进任何状态**，直接回上一份
        结果。1000Hz 的 EEG 帧里只有 bit0 帧带新光学采样，若每帧都推进，~100Hz 的
        光学样本会被重复喂 10 次，窗口与导数全错。
-    2. 非有限输入不参与平均：该元素窗口整体清空并输出 NaN（文档 §1.5 异常通道
-       不做处理），绝不用 nan_to_num 当 0 混进均值。
+    2. 非有限输入不参与平均：该元素本点输出 NaN，但**保留它的历史窗口**
+       （2026-12-11 改）。文档 §3.4 的滑动平均分母写的是"当前有效点数"，
+       甲方 C 在光强非正时直接返回 ERR_SIGNAL、不推进任何滤波状态 —— 两种
+       口径都不是"把历史清零"。旧实现一遇到非正光强就清窗，真机约 16% 的
+       非正采样点会让平滑窗口反复清空、曲线成片断线。绝不用 nan_to_num 当 0。
     3. 时间非有限或倒退不产生导数，计入 n_bad_time；失败可见，不静默补 0。
     """
 
@@ -173,7 +194,7 @@ class CausalOdFilter:
         self._prev_t: Optional[float] = None
         self._last: Optional[OdFilterResult] = None
         self.n_push = 0          # 真正推进过的样本数
-        self.n_nan_reset = 0     # 因非有限值被清窗的元素次数
+        self.n_nan_reset = 0     # 非有限(无效)输入采样点计数，失败必须可见
         self.n_bad_time = 0      # 时间非有限/倒退导致无导数的次数
 
     def push(self, od, t_s, advance: bool = True) -> OdFilterResult:
@@ -186,31 +207,31 @@ class CausalOdFilter:
                                   np.zeros(cur.shape, dtype=bool), False)
 
         self.n_push += 1
+        # 无效采样点在入口就计数（中值会把孤立 NaN 补成有效中值，事后就数不到了）。
+        self.n_nan_reset += int(np.count_nonzero(~np.isfinite(cur)))
         # §3.4 因果三点中值：不足 3 点直接用当前值（与甲方 C 一致）。
-        # 三点里只要有一个非有限，该元素就判为不可用 -> NaN，不取"看起来正常"的中值。
+        # 三点里按"有效点取中值"：只有一个点非有限不该把另外两个有效点也废掉；
+        # 三个都非有限才输出 NaN。
         if self.params.median3_enabled:
             self._med.append(cur.copy())
             if len(self._med) > 3:
                 self._med.pop(0)
             if len(self._med) == 3:
                 stack3 = np.stack(self._med)
-                ok3 = np.isfinite(stack3).all(axis=0)
-                med = np.median(np.where(ok3, stack3, 0.0), axis=0)
-                f = np.where(ok3, med, np.nan)
+                with warnings.catch_warnings():
+                    # 全 NaN 列是"三点都无效"，输出 NaN；这不是需要刷屏的异常。
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    f = np.nanmedian(stack3, axis=0)
             else:
                 f = cur.copy()
         else:
             f = cur.copy()
 
-        # §3.4 因果滑动平均：窗长来自配置；不足窗长按实有点数平均。
+        # §3.4 因果滑动平均：窗长来自配置；分母是"当前有效点数"。
+        # 非有限点留在窗口里占位但不参与求和，历史不被清空（见类纪律 2）。
         self._win.append(f)
         if len(self._win) > self.params.smooth_window:
             self._win.pop(0)
-        bad = ~np.isfinite(f)
-        if bad.any():
-            for row in self._win:          # 清掉这些元素的历史，防止被旧值污染
-                row[bad] = np.nan
-            self.n_nan_reset += int(np.count_nonzero(bad))
         stack = np.stack(self._win)
         fin = np.isfinite(stack)
         cnt = fin.sum(axis=0)
@@ -251,10 +272,11 @@ class CausalOdFilter:
 
 def reload_params() -> FnirsOpticalParams:
     """界面保存系数后调用：重读 JSON 并替换进程内默认参数，不重启也生效。"""
-    global _CFG, _OPT, _MB, _LUX_DEFAULT, _DEFAULT_PARAMS, _DEFAULT_FILTER
+    global _CFG, _OPT, _MB, _PC, _LUX_DEFAULT, _DEFAULT_PARAMS, _DEFAULT_FILTER
     _CFG = config_loader.load_fnirs_calibration()
     _OPT = _CFG["optical"]
     _MB = _CFG["mbll"]
+    _PC = config_loader.load_per_channel(_CFG)
     _LUX_DEFAULT = float(_OPT["lux_per_lsb"] if _OPT["lux_per_lsb"] is not None
                          else _OPT["display_placeholder"])
     _DEFAULT_PARAMS = _build_params(_CFG)
@@ -272,6 +294,64 @@ def optical_calibration_status(params: Optional[FnirsOpticalParams] = None) -> d
     }
 
 
+def export_coefficients(params: Optional[FnirsOpticalParams] = None) -> dict:
+    """S2③：导出本次生效的全部换算系数，供 CSV 旁车文件交付甲方独立复算。
+
+    数值全部来自 fnirs_calibration.json（经本模块注入），不在此复制、不写死。
+    关键纪律：未标定时 lux_per_lsb 必须是 None，绝不把 display_placeholder
+    (1.0) 当定标系数交付——那会让甲方把 raw 当成已换算的光功率密度。
+    """
+    p = _p(params)
+    f = _DEFAULT_FILTER
+    pc = config_loader.load_per_channel()
+    # 甲方复算必须知道用的是哪一套暗值/系数：逐通道表优先，标量只是回退。
+    # 不写这一条，甲方拿标量去复算一份用逐通道表算出来的 CSV，必然对不上，
+    # 而且会误判成"上位机算错"。
+    dark_source = ("per_channel" if p.dark_per_slot is not None else "scalar")
+    k_source = ("per_channel" if p.k_per_slot is not None else "scalar")
+    # 元数据只在真的用了逐通道表时才给：否则会出现"dark_source=scalar，
+    # 却附带一次逐通道实测时间"的自相矛盾交付，甲方无从判断该信哪个。
+    has_pc = p.dark_per_slot is not None or p.k_per_slot is not None
+    return {
+        "optical": {
+            "calibrated": bool(p.optical_calibrated),
+            "lux_per_lsb": float(p.lux_per_lsb) if p.optical_calibrated else None,
+            "input_mode": p.input_mode,
+            "dark_760": float(p.dark_760),
+            "dark_850": float(p.dark_850),
+            "dark_source": dark_source,
+            "k_source": k_source,
+            # 逐通道表原样交付（20 个值）；未定标时 k 不给，与 lux_per_lsb=None 同一口径。
+            "per_channel": {
+                "status": pc["status"],
+                "columns": list(config_loader.PER_CHANNEL_COLUMNS),
+                "dark": ([list(r) for r in p.dark_per_slot]
+                         if p.dark_per_slot is not None else None),
+                "k": ([list(r) for r in p.k_per_slot]
+                      if p.k_per_slot is not None else None),
+                "measured_at": pc["measured_at"] if has_pc else None,
+                "instrument": pc["instrument"] if has_pc else None,
+                "operator": pc["operator"] if has_pc else None,
+            },
+        },
+        "mbll": {
+            "e_hbo_760": float(p.e_hbo_760), "e_hbr_760": float(p.e_hbr_760),
+            "e_hbo_850": float(p.e_hbo_850), "e_hbr_850": float(p.e_hbr_850),
+            "dpf_760": float(p.dpf_760), "dpf_850": float(p.dpf_850),
+            "src_det_cm": float(p.src_det_cm),
+        },
+        "filter": {
+            "median3_enabled": bool(f.median3_enabled),
+            "smooth_window": int(f.smooth_window),
+            "motion_threshold_od_per_s": float(f.motion_threshold_od_per_s),
+        },
+        "numeric": {
+            "od_eps": float(p.od_eps), "det_eps": float(p.det_eps),
+            "hbt_eps": float(p.hbt_eps),
+        },
+    }
+
+
 def _p(params: Optional[FnirsOpticalParams]) -> FnirsOpticalParams:
     return _DEFAULT_PARAMS if params is None else params
 
@@ -281,10 +361,30 @@ def _p(params: Optional[FnirsOpticalParams]) -> FnirsOpticalParams:
 # --------------------------------------------------------------------------
 
 
+def _slot_vector(values, last_dim: int, name: str) -> np.ndarray:
+    """把 10×2 逐通道表摊平，取前 last_dim 个值（= 前 last_dim/2 槽）。
+
+    允许少于 10 槽调用：单槽调试/单通道复算只传 2 路，按「前 N 槽」取，
+    语义明确。但 last_dim 大于表长一律报错——那说明帧布局比定标表还宽，
+    静默补 0 会把没定标的槽当成暗值 0。
+    """
+    v = np.asarray(values, dtype=float).ravel()
+    if last_dim % 2:
+        raise ValueError(f"fNIRS 列数必须成对(760/850)，实际 {last_dim}")
+    if v.size < last_dim:
+        raise ValueError(
+            f"{name} 只有 {v.size} 个值，本次数据末维却是 {last_dim} 路"
+            f"（{last_dim // 2} 槽）；定标表比帧布局窄，拒绝补 0 继续算")
+    return v[:last_dim]
+
+
 def dark_correct(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
     """文档 §3.1：I = Raw - Dark，仍在 ADC 单位；最后一维按 760/850 成对。
 
-    暗电流来自唯一配置 optical.dark_760/dark_850，默认调试值 0；
+    暗电流来源有两条，优先级明确：
+      1. optical.per_channel.dark（十槽两波长实测表）存在 → 逐元素相减。
+         CAL DARK RESULT 给的就是 20 个各不相同的值，标量减会把对的值减错。
+      2. 否则回退到 optical.dark_760/dark_850 两个标量（默认调试值 0）。
     界面判"是否合法光强"也必须走这里，不能另写一份减暗逻辑。
     """
     p = _p(params)
@@ -292,15 +392,26 @@ def dark_correct(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -
     if a.shape[-1] % 2:
         raise ValueError(f"fNIRS 原始码必须成对(760/850)，实际末维 {a.shape[-1]}")
     a = a.copy()
+    if p.dark_per_slot is not None:
+        return a - _slot_vector(p.dark_per_slot, a.shape[-1], "optical.per_channel.dark")
     a[..., 0::2] -= p.dark_760
     a[..., 1::2] -= p.dark_850
     return a
 
 
 def raw_to_lux(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
-    """原始码值 -> 暗修正后的光强：先减暗电流，再乘定标系数。"""
+    """原始码值 -> 暗修正后的光强：先减暗电流，再乘定标系数。
+
+    定标系数同样两条路：per_channel.k（逐通道逐波长拟合）优先，否则用标量
+    lux_per_lsb。未定标（calibrated=false）时 k 表根本不会注入 params，
+    所以这里乘的一定是显示占位系数 —— 这也是 CSV 不写该列的原因。
+    """
     p = _p(params)
-    return dark_correct(raw, p) * p.lux_per_lsb
+    corrected = dark_correct(raw, p)
+    if p.k_per_slot is not None:
+        return corrected * _slot_vector(p.k_per_slot, corrected.shape[-1],
+                                        "optical.per_channel.k")
+    return corrected * p.lux_per_lsb
 
 
 # --------------------------------------------------------------------------
@@ -328,13 +439,20 @@ def od_delta(
     """ΔOD = log10(I0/I)，无量纲（文档 §3.3 明确用 log10，不是自然对数）。
 
     baseline 可传外部暗帧/参考帧, 也可用 leading_mean_baseline。
-    分子分母都夹到 od_eps 以上, 保证暗场时返回有限值而非 -inf。
     写成 ln 会把 HbO/HbR 放大 ln(10)=2.3026 倍，属于静默数值错误。
+
+    2026-12-11 按 fnirs_760_850_HbO_HbR.docx §3.1 + 甲方 C 参考实现
+    (fnirs_mathlib_embedded.c:314) 改为：**暗修正后光强 <=0 的点是无效点，
+    返回 NaN**，不再夹到 od_eps。旧写法 log10(I0/1e-9)≈+9 会造出一个巨大的
+    假 ΔOD 写进 CSV —— 断纤/暗场被记成"光密度暴涨"，比 -inf 更误导。
+    无效点由调用方按 §7 FNIRS_ML_ERR_SIGNAL 报"信号非正"，不进入基线与滤波。
     """
-    e = _p(params).od_eps
     i = np.asarray(lux, dtype=float)
     b = np.asarray(baseline, dtype=float)
-    return np.log10(np.maximum(b, e) / np.maximum(i, e))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = np.log10(b / i)
+    bad = ~(np.isfinite(i) & np.isfinite(b)) | (i <= 0) | (b <= 0)
+    return np.where(bad, np.nan, out)
 
 
 def od_delta_direct(

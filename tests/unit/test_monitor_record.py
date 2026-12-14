@@ -34,8 +34,10 @@ def _monitor(app):
 # 1 -----------------------------------------------------------------------
 def test_recording_writes_rows_with_full_columns(app, tmp_path, monkeypatch):
     """[规格, S2] 点开始记录后必须真的落盘, 且行宽等于表头(列数从契约推导)。"""
+    # 落盘目录由 tests/conftest.py 的 _isolate_records_dir 统一钉到临时目录
+    # (EV1_RECORDS_DIR)。不要在这里 chdir：录制路径是绝对路径，chdir 拦不住，
+    # 旧写法让本用例把假帧写进了真实 ev1/records/。
     w = _monitor(app)
-    monkeypatch.chdir(tmp_path)
     w.btn_record.setChecked(True)
     for i in range(30):
         w.push_frame(i, [10.0] * 4, [0.0] * 10, [0.0] * 10,
@@ -45,9 +47,13 @@ def test_recording_writes_rows_with_full_columns(app, tmp_path, monkeypatch):
     path = w._csv_path
     assert path is not None and path.exists(), "记录没有产生文件"
     rows = list(csv.DictReader(open(path, encoding="utf-8-sig")))
-    assert len(rows) == 30
+    # 停止时 pad_csv_to_wall 会按墙钟时长补 seq=-1 的占位行，文件行数不等于
+    # 实测行数。断言要只看实测行，否则这台机器跑得快慢都会让数字飘。
+    assert w._n_saved == 30, f"30 帧应写 30 行实测, 实得 {w._n_saved}"
+    measured = [r for r in rows if str(r.get("seq")) not in ("-1", "")]
+    assert len(measured) == 30, f"实测行应 30, 实得 {len(measured)}"
     header = contract.csv_header(optional=True)
-    assert len(rows[0]) == len(header)
+    assert len(measured[0]) == len(header)
     # CSV 只保留合同列; ΔHbT/占比是项目扩展, 2026-11-25 起不落盘
     assert not [c for c in header if c.startswith("hbt_")]
     assert not [c for c in header if c.startswith("sto2_delta_")]
@@ -94,7 +100,6 @@ def test_od_columns_filled_after_baseline(app, tmp_path, monkeypatch):
     OD = -ln(I/I0) 是无量纲比值, 与 lux 标定系数无关, 因此不需要等光学标定就能算。
     """
     w = _monitor(app)
-    monkeypatch.chdir(tmp_path)
     w.btn_record.setChecked(True)
     for i in range(w.n_baseline + 20):
         raw = [1000.0 + 50 * math.sin(i / 20.0 + c) for c in range(20)]
@@ -152,7 +157,6 @@ def test_csv_timestamp_is_sampling_time_even_when_pushed_in_a_burst(app, tmp_pat
     导出 _fs_from_time 算出 3642 Hz，EDF/SNIRF 时间轴全错。
     """
     w = _monitor(app)
-    monkeypatch.chdir(tmp_path)
     w.btn_record.setChecked(True)
     for i in range(300):
         w.push_frame(i + 1, [10.0] * 4, [0.0] * 10, [0.0] * 10,
@@ -166,7 +170,6 @@ def test_csv_timestamp_is_sampling_time_even_when_pushed_in_a_burst(app, tmp_pat
 
     # 设备给了单调毫秒时优先用它，不受界面 fs 估计影响
     w2 = _monitor(app)
-    monkeypatch.chdir(tmp_path)
     w2.btn_record.setChecked(True)
     for i in range(100):
         w2.push_frame(i + 1, [10.0] * 4, [0.0] * 10, [0.0] * 10,
@@ -178,15 +181,50 @@ def test_csv_timestamp_is_sampling_time_even_when_pushed_in_a_burst(app, tmp_pat
 
 
 def test_quality_panel_shows_dark_noise_baseline(app):
-    """[规格, S3] fnirs_levels 之前是死代码；暗噪声基线必须真的显示在界面上。"""
+    """[规格, S3] 每通道质量显示成 好/中/差，并附相对波动做判级依据。
+
+    现场要的是一眼能看的结论，不要"正常/暗噪声/饱和"这套排障术语；
+    细状态与原始数收进 tooltip。
+    """
     w = _monitor(app)
     for i in range(100):
         w.push_frame(i + 1, [10.0] * 4, [0.0] * 10, [0.0] * 10,
                      raw=[1000.0 + i % 5 for _ in range(20)])
     assert len(w._fnirs_levels) == 10
     text = w.lbl_quality.text()
-    assert "暗噪声基线" in text, f"界面上没有基线读数: {text[:200]}"
-    assert "CSV intensity=暗修正 ADC" in text, "必须显式提示 intensity 列口径"
+    assert "CH10" in text, f"十路都要显示: {text[:200]}"
+    # 2026-12-11 用户要求：相对波动不在界面、也不在 tooltip 显示
+    assert "相对波动" not in text, f"相对波动行应已去掉: {text[:200]}"
+    # 十路幅度完全相同(p2p=0)，只能落在"中"，不可能判"好"
+    assert w._fnirs_quality_detail[:10] == ["中"] * 10, w._fnirs_quality_detail
+    assert "暗噪声" not in text, "界面不该再露排障术语"
+    assert "CH1:" not in w.lbl_quality.toolTip(), "逐通道原始数不应再在 tooltip 里"
+
+
+def test_fnirs_three_grade_defaults_to_good():
+    """[规格, 现场反馈 2026-12-11] 三档以"好"为默认，降级要有明确理由。
+
+    现场十路相对峰峰常见 0.7%~38.5%（真机 bin 离线复算）。旧阈值
+    0.5%/20% 把七路判"中"，操作员看不出哪路真有问题。放宽后三级递进：
+      正常起伏(含 38.5%) -> 好
+      死线(p2p=0) / 偏大(50%~200%) -> 中
+      离谱(>200%) / 无光 / NaN / 饱和 -> 差
+    """
+    import quality
+
+    def rel(a, pct):
+        """造一组中位数为 a、相对峰峰为 pct 的有限样本。"""
+        half = a * pct / 200.0        # 峰峰 = a*pct/100，单边 = 一半
+        return [a - half, a, a + half]
+
+    good = [rel(1000.0, p) for p in (0.7, 2.6, 9.4, 38.5)]
+    mid = [rel(1000.0, 50.1), [1000.0] * 3]
+
+    assert quality.fnirs_grade_raw(good) == ["好"] * 4
+    assert quality.fnirs_grade_raw(mid) == ["中"] * 2
+    assert quality.fnirs_grade_raw([rel(1000.0, 200.1)]) == ["差"]
+    assert quality.fnirs_grade_raw([[0.0] * 3, [float("nan")] * 3,
+                                    [70000.0] * 3]) == ["差"] * 3
 
 
 def test_lux_coefficient_has_single_source(app):
@@ -199,3 +237,57 @@ def test_lux_coefficient_has_single_source(app):
     assert w.lux_per_lsb == default_params().lux_per_lsb
     src = Path(monitor_14ch.__file__).read_text(encoding="utf-8")
     assert "lux_per_lsb = 1.0" not in src, "monitor_14ch 里又写了一份系数"
+
+
+def test_quality_window_ignores_firmware_placeholder_frames(app):
+    """[回归, S3] 固件占位帧不得进质量窗口（2026-12-11 真机 bin 复现）。
+
+    现场现象：曲线在动、质量却十路全"差"、相对波动全是横线。
+    根因：固件约 90% 的帧是 flags bit0=0 的全零占位帧，旧代码每帧都
+    塞进 raw_tail，50 帧窗口被零填满 → 中位数 0 → 全判暗噪声。
+    这里用"1 个真实帧 + 49 个占位帧"钉住：真实帧必须留下、质量不得全差。
+    """
+    w = _monitor(app)
+    real = [1000.0 + c for c in range(20)]
+    zero = [0.0] * 20
+    w.push_frame(1, [10.0] * 4, [0.0] * 10, [0.0] * 10,
+                 raw=real, fnirs_version=2, fnirs_new=True)
+    for i in range(2, 51):
+        w.push_frame(i, [10.0] * 4, [0.0] * 10, [0.0] * 10,
+                     raw=zero, fnirs_version=2, fnirs_new=False)
+    assert len(w.raw_tail) == 1, f"占位帧进了质量窗口: {len(w.raw_tail)}"
+    assert all(v == real[j] for j, v in enumerate(w.raw_tail[0]))
+
+    # 强制触发质量刷新（按挂钟 1Hz，单测连续推帧不跨秒）
+    w._last_quality_t = 0.0
+    w._tick()
+    text = w.lbl_quality.text()
+    assert "差" not in text, f"真实帧有值，不该判差: {text[:200]}"
+    assert "相对波动" not in text, "相对波动行已按用户要求去掉"
+
+
+def test_quality_window_ignores_firmware_placeholder_frames(app):
+    """[回归, S3] 固件占位帧不得进质量窗口（2026-12-11 真机 bin 复现）。
+
+    现场现象：曲线在动、质量却十路全"差"、相对波动全是横线。
+    根因：固件约 90% 的帧是 flags bit0=0 的全零占位帧，旧代码每帧都
+    塞进 raw_tail，50 帧窗口被零填满 → 中位数 0 → 全判暗噪声。
+    这里用"1 个真实帧 + 49 个占位帧"钉住：真实帧必须留下、质量不得全差。
+    """
+    w = _monitor(app)
+    real = [1000.0 + c for c in range(20)]
+    zero = [0.0] * 20
+    w.push_frame(1, [10.0] * 4, [0.0] * 10, [0.0] * 10,
+                 raw=real, fnirs_version=2, fnirs_new=True)
+    for i in range(2, 51):
+        w.push_frame(i, [10.0] * 4, [0.0] * 10, [0.0] * 10,
+                     raw=zero, fnirs_version=2, fnirs_new=False)
+    assert len(w.raw_tail) == 1, f"占位帧进了质量窗口: {len(w.raw_tail)}"
+    assert all(v == real[j] for j, v in enumerate(w.raw_tail[0]))
+
+    # 强制触发质量刷新（按挂钟 1Hz，单测连续推帧不跨秒）
+    w._last_quality_t = 0.0
+    w._tick()
+    text = w.lbl_quality.text()
+    assert "差" not in text, f"真实帧有值，不该判差: {text[:200]}"
+    assert "相对波动" not in text, "相对波动行已按用户要求去掉"

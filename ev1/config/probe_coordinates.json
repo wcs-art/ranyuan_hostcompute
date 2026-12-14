@@ -2,32 +2,52 @@
   "_说明": [
     "S4 fNIRS 源探坐标表：请甲方填写真实探头布局坐标。",
     "单位：mm。坐标系原点与轴向由甲方 S4 坐标表定义。",
-    "sourcePos3D 必须且只能有 1 个光源；detectorPos3D 必须且只能有 10 个探测器。",
-    "每行格式为 [x, y, z]，必须把 null 全部替换为有限数字；不要填全零占位。",
-    "未拿到甲方坐标表时保持 confirmed=false；此时 SNIRF 导出会明确跳过，不会写假布局。",
-    "填写完成后把 confirmed 改为 true，保存本文件，回到上位机重新点 S2 导出即可，无需重启。"
+    "当前 fNIRS 布局为 4 光源 × 4 探测器 + 10 条有效通道（channelMap），与数据通道 fNIRS1~fNIRS10 一一对应。",
+    "sourcePos3D / detectorPos3D 各填 4 行 [x, y, z]；channelMap 第 i 项就是数据通道 fNIRSi 的 [光源序号, 探测器序号]。",
+    "channelMap 已按甲方时分复用时序图填 10 条；若甲方重排通道编号，只改这张表，不要改绘图代码。",
+    "每行 [x, y, z] 必须是甲方坐标表原值；不要填全零占位，也不要编造 Y。",
+    "2026-12-11 现状：X/Z 按甲方 2.3 节 image10（Adult frontal reference，fsaverage）估读填入；",
+    "Y 统一填 10.0 mm 固定占位值（y_source=placeholder_fixed_10），仅让坐标离开 y=0 平面、导出后 3D 视图可辨；",
+    "8 个点的 Y 全部相同，因此通道间相对几何与 Y=0 时完全一致，不影响任何距离或解算结果，但这不是实测值。",
+    "甲方补齐 Y 后：把对应行的第二个数改成实测 mm（各点可以不同），y_source 改 measured_by_partner，confirmed 改 true。",
+    "只改这张表即可，不要改绘图/导出代码；保存后 S4 映射图 1 秒内自动重载。",
+    "allow_unverified_export=true：Y 仍是占位值时也允许导出 SNIRF，但文件内会写明几何未验证；",
+    "把该开关改 false 可恢复「坐标未冻结则拒绝导出」的严格行为。"
   ],
   "schema_version": 1,
   "probe": {
     "confirmed": false,
-    "status": "pending_s4_layout",
+    "status": "pending_s4_y_axis",
+    "xy_source": "estimated_from_partner_xz_figure",
+    "y_source": "placeholder_fixed_10",
+    "y_placeholder_mm": 10.0,
+    "allow_unverified_export": true,
     "source": "S4 甲方探头布局坐标表（待填写）",
     "contact": "",
     "coordinate_system": "mm；原点与轴向由甲方 S4 坐标表定义",
     "sourcePos3D": [
-      [null, null, null]
+      [-39.0, 10.0, -9.0],
+      [-18.0, 10.0, -8.0],
+      [18.0, 10.0, 15.0],
+      [40.0, 10.0, 13.0]
     ],
     "detectorPos3D": [
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null],
-      [null, null, null]
+      [-42.0, 10.0, 13.0],
+      [-19.0, 10.0, 16.0],
+      [17.0, 10.0, -9.0],
+      [39.0, 10.0, -10.0]
+    ],
+    "channelMap": [
+      [1, 1],
+      [1, 2],
+      [2, 1],
+      [2, 2],
+      [2, 3],
+      [3, 2],
+      [3, 3],
+      [3, 4],
+      [4, 3],
+      [4, 4]
     ]
   }
 }
