@@ -10,6 +10,10 @@ from frame_slicer import FrameSlicer
 FRAME_HEAD = b"\xAA\x55"
 PROTO_VER = 1
 FW100_VERSIONS = (1, 2, 3)  # 01=暗场；02=十槽光学；03=三板七槽，均为 100 B
+V04_GROUP_SLOTS = {
+    0x01: (0, 1), 0x02: (2, 3, 4), 0x03: (5, 6, 7),
+    0x04: (8, 9), 0x11: (0, 1, 8, 9), 0xFF: tuple(range(10)),
+}
 
 #: flags 位定义
 FLAG_FNIRS_NEW = 0x01
@@ -108,6 +112,9 @@ LAYOUT_V1 = _default_layout()
 #: 帧长必须跟着变（280 B），不能在解析器里留一个写死的 4。
 LAYOUT_FW100 = FrameLayout("fw100", has_counts=False, has_abs_ts=True,
                            has_short_header=True, **_counts())
+#: 四板 v04 变长分组帧；同一串口在光学启动前仍可能出现 100B v01 帧。
+LAYOUT_FW04 = FrameLayout("fw04", has_counts=False, has_abs_ts=True,
+                          has_short_header=True, **_counts())
 LAYOUT_COMPAT90 = FrameLayout("compat90", has_counts=False, has_abs_ts=False,
                               **_counts())
 
@@ -133,7 +140,8 @@ def get_layout() -> FrameLayout:
 
 def layouts() -> dict[str, FrameLayout]:
     return {"v1": LAYOUT_V1, "v1r5": LAYOUT_V1R5,
-            "fw100": LAYOUT_FW100, "compat90": LAYOUT_COMPAT90}
+            "fw04": LAYOUT_FW04, "fw100": LAYOUT_FW100,
+            "compat90": LAYOUT_COMPAT90}
 
 
 def set_layout(name_or_layout: "Union[str, FrameLayout]") -> FrameLayout:
@@ -253,6 +261,8 @@ class DataFrame:
     eeg_uv_all: list[float] = field(default_factory=list)      # ratio>1 时本帧全部样点
     header_ok: bool = True                                     # 帧头通道数与配置是否一致
     fw100: bool = False
+    fnirs_group_id: int = 0
+    opt_dt_us: int = 0
 
     @property
     def fnirs_is_new(self) -> bool:
@@ -370,6 +380,137 @@ def _parse_frame(raw: bytes, ly: FrameLayout) -> DataFrame:
     )
 
 
+def _parse_v04_frame(raw: bytes) -> DataFrame:
+    """解析固件 AppDataFrame_BuildV04() 输出的单条变长帧。"""
+    dev, ver, flags = raw[2:5]
+    seq, ts, ts_abs = struct.unpack_from("<IIQ", raw, 5)
+    eeg_len, opt_len, group_id = raw[21:24]
+    slots = V04_GROUP_SLOTS.get(group_id, ())
+    header_ok = (dev in range(1, 9) and ver == 4 and
+                 eeg_len == LAYOUT_FW04.n_eeg * 3 and
+                 opt_len == len(slots) * 6 and
+                 bool(flags & FLAG_FNIRS_NEW) == bool(group_id) and
+                 len(raw) == 31 + eeg_len + opt_len + (2 if group_id else 0))
+    p = 24
+    eeg_raw = [_s24(raw[p + i * 3:p + i * 3 + 3])
+               for i in range(eeg_len // 3)]
+    p += eeg_len
+    opt_dt_us = 0
+    fnirs = [[0, 0] for _ in range(LAYOUT_FW04.n_fnirs)]
+    if group_id:
+        opt_dt_us = struct.unpack_from("<H", raw, p)[0]
+        p += 2
+        for slot in slots:
+            fnirs[slot] = [_s24(raw[p:p + 3]), _s24(raw[p + 3:p + 6])]
+            p += 6
+    ev_t = raw[p]
+    ev_ts = struct.unpack_from("<I", raw, p + 1)[0]
+    crc_ok = (struct.unpack_from("<H", raw, len(raw) - 2)[0] ==
+              crc16_modbus(raw[2:-2]))
+    uv = [value * EEG_GAIN_UV_PER_LSB for value in eeg_raw]
+    return DataFrame(
+        device_id=dev, seq=seq, timestamp_ms=ts,
+        timestamp_abs_ms=ts_abs, eeg_uv=uv, eeg_uv_all=uv,
+        eeg_raw=eeg_raw, fnirs_raw=fnirs, event_type=ev_t,
+        event_ts=ev_ts, crc_ok=crc_ok, header_ok=header_ok,
+        proto_ver=ver, flags=flags, fw100=True,
+        fnirs_group_id=group_id, opt_dt_us=opt_dt_us,
+    )
+
+
+class V04RoundAssembler:
+    """把分组采样合成十槽完整轮次，沿用现有 100 Hz 显示和导出入口。"""
+
+    def __init__(self) -> None:
+        self._values = [[0, 0] for _ in range(10)]
+        self._mask = 0
+
+    def consume(self, frame: DataFrame) -> DataFrame:
+        if frame.proto_ver != 4:
+            self._mask = 0
+            return frame
+        group_id = frame.fnirs_group_id
+        if group_id in (0x01, 0x11, 0xFF):
+            self._mask = 0
+        for slot in V04_GROUP_SLOTS.get(group_id, ()):
+            self._values[slot] = list(frame.fnirs_raw[slot])
+            self._mask |= 1 << slot
+        if self._mask == 0x3FF:
+            frame.fnirs_raw = [list(row) for row in self._values]
+            frame.flags |= FLAG_FNIRS_NEW
+            self._mask = 0
+        else:
+            # 组帧不等于完整十槽轮次；不要让旧显示管线把空槽当新光强。
+            frame.fnirs_raw = [[0, 0] for _ in range(10)]
+            frame.flags &= ~FLAG_FNIRS_NEW
+        return frame
+
+
+class VariableFrameSlicer:
+    """按版本和 v04 长度字段切帧；坏 CRC 从下一字节重新找帧头。"""
+
+    def __init__(self, layout: FrameLayout) -> None:
+        self.frame_len = 0  # 标记为变长，不能与固定 100B 解码器复用
+        self._legacy_len = LAYOUT_FW100.frame_len
+        self._eeg_len = layout.n_eeg * 3
+        self._buf = bytearray()
+        self.resync_count = 0
+        self.resync_bytes = 0
+
+    @property
+    def pending(self) -> bytes:
+        return bytes(self._buf)
+
+    def reset(self) -> None:
+        self._buf.clear()
+
+    def _drop(self, count: int) -> None:
+        if count:
+            del self._buf[:count]
+            self.resync_count += 1
+            self.resync_bytes += count
+
+    def feed(self, data: bytes) -> list[bytes]:
+        self._buf.extend(data)
+        frames = []
+        while True:
+            head = self._buf.find(FRAME_HEAD)
+            if head < 0:
+                self._drop(len(self._buf) - (1 if self._buf[-1:] == b"\xaa" else 0))
+                break
+            self._drop(head)
+            if len(self._buf) < 4:
+                break
+            version = self._buf[3]
+            if version in FW100_VERSIONS:
+                length = self._legacy_len
+            elif version == 4:
+                if len(self._buf) < 24:
+                    break
+                eeg_len, opt_len, group_id = self._buf[21:24]
+                slots = V04_GROUP_SLOTS.get(group_id)
+                if (self._buf[2] not in range(1, 9) or
+                    eeg_len != self._eeg_len or
+                    opt_len != (len(slots) * 6 if slots else 0) or
+                    bool(self._buf[4] & FLAG_FNIRS_NEW) != bool(group_id) or
+                    (group_id != 0 and slots is None)):
+                    self._drop(1)
+                    continue
+                length = 31 + eeg_len + opt_len + (2 if group_id else 0)
+            else:
+                self._drop(1)
+                continue
+            if len(self._buf) < length:
+                break
+            raw = bytes(self._buf[:length])
+            frames.append(raw)
+            if struct.unpack_from("<H", raw, length - 2)[0] == crc16_modbus(raw[2:-2]):
+                del self._buf[:length]
+            else:
+                self._drop(1)
+        return frames
+
+
 # --------------------------------------------------------------------------
 # 流解码（跨调用存活 + 半帧归属解码器，原实现缺陷见下）
 # --------------------------------------------------------------------------
@@ -387,9 +528,10 @@ class StreamDecoder:
 
     def __init__(self, layout: FrameLayout) -> None:
         self.layout_name = layout.name
-        self.frame_len = layout.frame_len
+        self.frame_len = 0 if layout.name == "fw04" else layout.frame_len
         self._layout = layout
-        self._slicer = FrameSlicer(layout.frame_len, FRAME_HEAD)
+        self._slicer = (VariableFrameSlicer(layout) if layout.name == "fw04"
+                        else FrameSlicer(layout.frame_len, FRAME_HEAD))
         #: 上次留给调用方缓冲的半帧镜像; 空表示上一轮没有残余
         self._mirror = b""
         #: 调用方丢弃镜像(clear/重建缓冲)的次数, 以及由此作废的字节数
@@ -437,7 +579,7 @@ _DECODER_CAPACITY = 16
 def _decoder_for(buf: bytearray) -> StreamDecoder:
     key = id(buf)
     dec = _DECODERS.pop(key, None)
-    if dec is not None and dec.frame_len == _LAYOUT.frame_len:
+    if dec is not None and dec.layout_name == _LAYOUT.name:
         _DECODERS[key] = dec                  # 命中后挪到末尾 => 淘汰最久未用
         return dec
     if len(_DECODERS) >= _DECODER_CAPACITY:
@@ -456,6 +598,9 @@ def parse_stream(buf: bytearray) -> list[DataFrame]:
     调用方 clear() 时半帧作废并计入 stream_stats(buf) 的 handoff_dropped。
     """
     dec = _decoder_for(buf)
+    if dec.layout_name == "fw04":
+        return [_parse_v04_frame(raw) if raw[3] == 4 else
+                _parse_frame(raw, LAYOUT_FW100) for raw in dec.feed(buf)]
     return [_parse_frame(raw, dec._layout) for raw in dec.feed(buf)]
 
 

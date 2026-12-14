@@ -382,7 +382,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 轴单位: 二进制链路是折算后的 μV / µM; 文本链路的单位还没确认, 只能标"原始值"
         self.eeg_unit = "μV"
         self.fnirs_unit = "µM"
-        self.fnirs_version = 0  # fw100: 1=暗场，2=十槽，3=三板七槽
+        self.fnirs_version = 0  # 1=暗场，2=十槽旧帧，3=三板，4=十槽分组帧
         self._fw_fnirs_latest = np.full((N_FNIRS, len(contract.FNIRS_WLS)), np.nan)
         self._light_valid = None  # 本帧双波长是否全为正(合法 PD 光强), push_frame 每帧刷新
         # 本帧哪些槽真带双波长字段 / 哪些是固件"没有新光学采样"的全零占位。
@@ -2092,7 +2092,7 @@ class Monitor14(QtWidgets.QMainWindow):
                    ts_abs_ms=0, event_type=0, event_ts=0, device_id=1, eeg_n=None, t_dev_ms=None,
                    fnirs_version=0, fnirs_new=False):
         self._t_rx = time.time()
-        firmware_fnirs = fnirs_version in (1, 2, 3)
+        firmware_fnirs = fnirs_version in (1, 2, 3, 4)
         if firmware_fnirs and self.fnirs_version != fnirs_version:
             self.fnirs_version = fnirs_version
             # 默认 S1：ΔHbO2/ΔHbR，浓度由上位机 MBLL 解出，单位 µM。

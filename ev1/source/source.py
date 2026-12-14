@@ -427,18 +427,23 @@ class RealSource(Source):
         from receivers import make_receiver
 
         self.proto = proto
+        self.protocol = device_frame.get_layout().name
         self.com = com
         self.baud = int(baud)
         self.target_ip = target_ip
         self._rx = make_receiver(proto, port=port, host=host, com=com, baud=baud,
                                  target_ip=target_ip)
         self._buf = bytearray()
+        self._v04_assembler = device_frame.V04RoundAssembler()
         self._dump = RawDumper(raw_dump) if raw_dump else None
         self.n_frames = 0
         self.n_crc_bad = 0
         self.n_hdr_bad = 0        # 帧头自报的通道数与配置不符: 说明切帧边界本身就是错的
         self.fnirs_version_seen = 0
         self.fnirs_new_frames = 0
+        self.optical_fallbacks = 0
+        self.optical_fallback_seq = None
+        self.optical_fallback_t_dev_ms = None
         self.fnirs_phase_unlocked = False
         self.fnirs_phase_unlocked_frames = 0
         self._t_first = None
@@ -477,8 +482,9 @@ class RealSource(Source):
             if not getattr(df, "header_ok", True):
                 self.n_hdr_bad += 1
                 continue
+            df = self._v04_assembler.consume(df)
             self.fnirs_phase_unlocked = bool(
-                int(getattr(df, "proto_ver", 0)) == 3 and
+                int(getattr(df, "proto_ver", 0)) in (3, 4) and
                 int(getattr(df, "flags", 0)) & device_frame.FLAG_FNIRS_EEG_UNLOCKED)
             if self.fnirs_phase_unlocked:
                 self.fnirs_phase_unlocked_frames += 1
@@ -495,7 +501,16 @@ class RealSource(Source):
         # t_dev_ms<=0 视为老协议未填设备时间，本帧不进设备时钟口径，回退挂钟。
         for fr in frames:
             if fr.get("fnirs_version"):
-                self.fnirs_version_seen = int(fr["fnirs_version"])
+                version = int(fr["fnirs_version"])
+                if (self.proto == "serial" and
+                        self.fnirs_version_seen == 4 and version == 1):
+                    self.optical_fallbacks += 1
+                    self.optical_fallback_seq = int(fr["seq"])
+                    self.optical_fallback_t_dev_ms = int(fr.get("t_dev_ms") or 0)
+                    request_status = getattr(self._rx, "request_optical_status", None)
+                    if request_status is not None:
+                        request_status()
+                self.fnirs_version_seen = version
             if fr.get("fnirs_new"):
                 self.fnirs_new_frames += 1
             seq, tick = int(fr["seq"]), int(fr.get("t_dev_ms") or 0)
@@ -543,6 +558,9 @@ class RealSource(Source):
             "hdr_bad": self.n_hdr_bad,
             "fnirs_version": self.fnirs_version_seen,
             "fnirs_new_frames": self.fnirs_new_frames,
+            "optical_fallbacks": self.optical_fallbacks,
+            "optical_fallback_seq": self.optical_fallback_seq,
+            "optical_fallback_t_dev_ms": self.optical_fallback_t_dev_ms,
             "fnirs_phase_unlocked": self.fnirs_phase_unlocked,
             "fnirs_phase_unlocked_frames": self.fnirs_phase_unlocked_frames,
             "fps": round(self.measured_fps(), 1),
@@ -570,6 +588,7 @@ class DrySource(Source):
         self._data = self.path.read_bytes()
         self._pos = 0
         self._buf = bytearray()
+        self._v04_assembler = device_frame.V04RoundAssembler()
         self._chunk_idx = 0
         self._chunk_sizes = list(chunk_sizes) or [1024]
         self.frames_read = 0
@@ -585,7 +604,8 @@ class DrySource(Source):
         self._chunk_idx += 1
         self._buf += self._data[self._pos:self._pos + n]
         self._pos += n
-        frames = [contract.frame_to_ui_dict(contract.from_protocol(df))
+        frames = [contract.frame_to_ui_dict(contract.from_protocol(
+                      self._v04_assembler.consume(df)))
                   for df in parse_stream(self._buf) if df.crc_ok and df.header_ok]
         self.frames_read += len(frames)
         return frames
@@ -642,7 +662,7 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
     base: 来自 config/run.json 的默认值, 命令行参数覆盖它。这样"双击 exe"
           也能连真机, 不必每次都敲命令行。
     """
-    # 默认 real/serial/fw100: 对应当前固件 USART1 的 100 字节二进制帧。
+    # 默认四板 v04 变长帧；同一解码器兼容启动期间的旧 100B 帧。
     # 合成数据必须显式 --source=sim,
     # 避免现场"看到波形在动就以为板子通了"。(2026-11-12)
     out = {"source": "real", "port": DEFAULT_PORT, "proto": "serial", "replay": None,
@@ -650,7 +670,7 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
            "host": DEFAULT_HOST, "target_ip": "", "com": DEFAULT_COM, "baud": DEFAULT_BAUD,
            "raw_dump": None,
            # 帧布局与 ADS1299 增益: 合同 F2 要求折算系数随增益联动, 所以增益必须是配置项
-           "protocol": "fw100", "eeg_gain": 24.0, "eeg_vref": 4.5,
+           "protocol": "fw04", "eeg_gain": 24.0, "eeg_vref": 4.5,
            # 合同 A3 前置 INA333 G=1000±5%（硬件固定值）。显示值要折算到电极端,
            # 必须除以它; 漏除就是所有 EEG 数值大 1000 倍。
            "eeg_preamp_gain": 1000.0}

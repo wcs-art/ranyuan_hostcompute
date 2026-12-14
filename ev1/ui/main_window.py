@@ -1,6 +1,6 @@
 """主界面：左侧波形区、右侧功能控制区、底部采集与保存条。"""
 from __future__ import annotations
-import sys, time
+import re, sys, time
 import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
@@ -128,13 +128,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-10c]")
+                            "  [build 2026-12-14-v04b]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
             self._base_title += (f"  [E5 {contract.N_EEG}EEG+{contract.N_FNIRS}fNIRS"
                                  f" 来自 {contract.EEG_CHANNELS_SOURCE}]")
-        self.protocol = protocol        # 来自 config/run.json，经 main() 传入；界面重连时沿用
+        self.protocol = protocol or "fw04"  # 启动默认值；重连以帧格式下拉框为准
         # 波特率也走同一条链：config/run.json -> main() -> 这里。没传时退回
         # parse_argv 的缺省（receivers.DEFAULT_BAUD），界面不许自带第二份常量。
         if baud is None:
@@ -321,6 +321,15 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.cmb_baud = QtWidgets.QComboBox(); self.cmb_baud.setEditable(True)
         self.cmb_baud.addItems([str(self.baud_default), "921600",
                                 "460800", "230400", "115200"])
+        self.cmb_frame = QtWidgets.QComboBox()
+        self.cmb_frame.addItem("04 分组变长（兼容 100B）", "fw04")
+        self.cmb_frame.addItem("01/02/03 固定 100B", "fw100")
+        frame_index = self.cmb_frame.findData(self.protocol)
+        if frame_index < 0:
+            self.cmb_frame.addItem(f"历史布局 {self.protocol}", self.protocol)
+            frame_index = self.cmb_frame.count() - 1
+        self.cmb_frame.setCurrentIndex(frame_index)
+        self.cmb_frame.setToolTip("选择后点连接；已连接时再次点击可按新格式重连")
         self.lbl_com = QtWidgets.QLabel("控制串口")
         self.lbl_udp_ip = QtWidgets.QLabel("ESP IP")
         self.ed_udp_ip = QtWidgets.QLineEdit()
@@ -337,6 +346,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.btn_conn.setStyleSheet("font-weight:bold;")
         self.btn_conn.clicked.connect(self._toggle_link)
         r1 = QtWidgets.QHBoxLayout(); r1.addWidget(self.cmb_src, stretch=2)
+        r1.addWidget(QtWidgets.QLabel("帧格式"))
+        r1.addWidget(self.cmb_frame, stretch=2)
         r1.addWidget(self.cmb_baud, stretch=1)
         r2 = QtWidgets.QHBoxLayout(); r2.addWidget(self.lbl_com)
         r2.addWidget(self.cmb_com, stretch=1)
@@ -349,6 +360,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         bl.addWidget(self.btn_conn)
         self._rescan_ports()
         self.cmb_src.currentIndexChanged.connect(self._update_connection_fields)
+        self.cmb_frame.currentIndexChanged.connect(self._update_connection_fields)
         self._update_connection_fields()
 
         rec_box = QtWidgets.QVBoxLayout()
@@ -508,7 +520,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self._connect()
         else:
             active = getattr(self.source, "proto", getattr(self.source, "kind", ""))
-            if active == self.cmb_src.currentData():
+            frame_changed = (active in ("serial", "udp", "tcp-client") and
+                             getattr(self.source, "protocol", None) !=
+                             self.cmb_frame.currentData())
+            if active == self.cmb_src.currentData() and not frame_changed:
                 self._disconnect()
             else:
                 self._connect()
@@ -519,14 +534,20 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         control = kind in ("udp", "serial", "text")
         for widget in (self.lbl_com, self.cmb_com, self.cmb_baud, self.btn_scan):
             widget.setVisible(control)
+        self.cmb_frame.setEnabled(kind in ("serial", "udp", "tcp-client") and
+                                  self._connection_worker is None)
         self.lbl_com.setText("控制串口" if udp else "串口")
         for widget in (self.lbl_udp_ip, self.ed_udp_ip,
                        self.lbl_udp_port, self.ed_udp_port):
             widget.setVisible(udp)
         if self.source is None:
             self.btn_conn.setText("▶ 接收 EEG" if udp else "▶ 连接并采集")
-        elif getattr(self.source, "proto", getattr(self.source, "kind", "")) != kind:
+        elif (getattr(self.source, "proto", getattr(self.source, "kind", "")) != kind or
+              (kind in ("serial", "udp", "tcp-client") and
+               getattr(self.source, "protocol", None) != self.cmb_frame.currentData())):
             self.btn_conn.setText("↪ 切换并连接")
+        else:
+            self.btn_conn.setText("■ 停止接收并断开")
 
     def _connect(self):
         """按界面选项建链路并开采集。失败原因直接显示在链路行，不让窗口空着。"""
@@ -558,12 +579,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._disconnect(silent=True)
         self.mon.extra_cols = False
         self._connection_worker = _ConnectionWorker(
-            kind, com, baud, port, target_ip, self, protocol=self.protocol)
+            kind, com, baud, port, target_ip, self,
+            protocol=self.cmb_frame.currentData())
         self._connection_worker.ready.connect(self._connection_ready)
         self._connection_worker.failed.connect(self._connection_failed)
         self._connection_worker.finished.connect(self._connection_finished)
         self.btn_conn.setEnabled(False)
-        for widget in (self.cmb_src, self.cmb_com, self.cmb_baud, self.btn_scan,
+        for widget in (self.cmb_src, self.cmb_frame, self.cmb_com, self.cmb_baud, self.btn_scan,
                        self.ed_udp_ip, self.ed_udp_port):
             widget.setEnabled(False)
         self.lbl_link.setText("链路: 正在切换设备模式并连接…")
@@ -595,7 +617,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self.btn_conn.setEnabled(True)
-        for widget in (self.cmb_src, self.cmb_com, self.cmb_baud, self.btn_scan,
+        for widget in (self.cmb_src, self.cmb_frame, self.cmb_com, self.cmb_baud, self.btn_scan,
                        self.ed_udp_ip, self.ed_udp_port):
             widget.setEnabled(True)
         self._update_connection_fields()
@@ -705,6 +727,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         idx = self.cmb_src.findData(kind)
         if idx >= 0:
             self.cmb_src.setCurrentIndex(idx)
+        frame_index = self.cmb_frame.findData(getattr(src, "protocol", self.protocol))
+        if frame_index >= 0:
+            self.cmb_frame.setCurrentIndex(frame_index)
         com = getattr(src, "com", None) or getattr(getattr(src, "_rx", None), "port", None)
         if com:
             self.cmb_com.setCurrentText(str(com))
@@ -834,7 +859,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         optical_status = str(st.get("optical_status_raw") or "").strip()
         if optical_status and optical_status != getattr(self, "_last_optical_status_log", ""):
             self._last_optical_status_log = optical_status
-            self._say("[FNIRS STATUS] " + optical_status, True)
+            self._say("[FNIRS STATUS] " + optical_status,
+                      "active=0" not in optical_status)
         optical_anchor = str(st.get("optical_anchor_raw") or "").strip()
         if optical_anchor and optical_anchor != getattr(self, "_last_optical_anchor_log", ""):
             self._last_optical_anchor_log = optical_anchor
@@ -843,6 +869,18 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if optical_time and optical_time != getattr(self, "_last_optical_time_log", ""):
             self._last_optical_time_log = optical_time
             self._say("[FNIRS TIME] " + optical_time, True)
+        optical_control = str(st.get("optical_control_raw") or "").strip()
+        if optical_control and optical_control != getattr(self, "_last_optical_control_log", ""):
+            self._last_optical_control_log = optical_control
+            self._say("[FNIRS CONTROL] " + optical_control,
+                      "fault_reason=0" in optical_control)
+        for field, label in (("optical_rdy_raw", "FNIRS RDY"),
+                             ("optical_bus_raw", "FNIRS BUS")):
+            detail = str(st.get(field) or "").strip()
+            cache = "_last_" + field + "_log"
+            if detail and detail != getattr(self, cache, ""):
+                setattr(self, cache, detail)
+                self._say(f"[{label}] {detail}", True)
         if link == "serial" and frames:
             version = int(st.get("fnirs_version") or 0)
             base += (f" | 光学 {requested_optical or '未请求'} / 帧版本 {version:02d}"
@@ -920,12 +958,26 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
+        elif (requested_optical and int(st.get("optical_fallbacks") or 0) and
+              int(st.get("fnirs_version") or 0) == 1):
+            seq = st.get("optical_fallback_seq")
+            reason_match = re.search(r"\bfault_reason=(\d+)", optical_control)
+            reason = (f"；EEG 同步故障码 {reason_match.group(1)}"
+                      if reason_match else "")
+            latest = (f"；{optical_status}{reason}" if optical_status else
+                      "；正在读取停采后的 FNIRS STATUS")
+            self.lbl_link.setText(
+                base + f"\n⚠ 光学数据在 EEG 序号 {seq} 从 04 退到 01"
+                f"，EEG 仍在发送{latest}")
+            self.lbl_link.setStyleSheet("color:#c25e00;")
         elif (requested_optical and frames >= 100 and
               int(st.get("fnirs_version") or 0) !=
-              (2 if requested_optical in ("SEQ", "PAR") else 3)):
+              (4 if getattr(self.source, "protocol", "") == "fw04" and
+               requested_optical in ("SEQ", "PAR") else
+               2 if requested_optical in ("SEQ", "PAR") else 3)):
             self.lbl_link.setText(
                 base + f"\n⚠ EEG 帧仍是版本 {int(st.get('fnirs_version') or 0):02d}；"
-                f"{requested_optical} 光学尚未持续运行。" +
+                f"请核对 {requested_optical} 光学状态与所选帧格式。" +
                 (f"FNIRS STATUS: {optical_status}" if optical_status else
                  "正在等待 FNIRS STATUS 诊断回包"))
             self.lbl_link.setStyleSheet("color:#c25e00;")

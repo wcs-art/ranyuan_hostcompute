@@ -1008,7 +1008,12 @@ class SerialReceiver(_ByteReceiver):
         self.optical_status_raw = ""
         self.optical_anchor_raw = ""
         self.optical_time_raw = ""
+        self.optical_control_raw = ""
+        self.optical_rdy_raw = ""
+        self.optical_bus_raw = ""
+        self.optical_status_updated_at = 0.0
         self._optical_status_tail = b""
+        self._optical_status_requested = threading.Event()
         self._optical_status_queried = False
         self._eeg_status_queried = False
         self._opened_at = 0.0
@@ -1276,7 +1281,12 @@ class SerialReceiver(_ByteReceiver):
         self.optical_status_raw = ""
         self.optical_anchor_raw = ""
         self.optical_time_raw = ""
+        self.optical_control_raw = ""
+        self.optical_rdy_raw = ""
+        self.optical_bus_raw = ""
+        self.optical_status_updated_at = 0.0
         self._optical_status_tail = b""
+        self._optical_status_requested.clear()
         self.running = True
         self.error = None
         pre, self._pre_bytes = self._pre_bytes, b""
@@ -1293,12 +1303,19 @@ class SerialReceiver(_ByteReceiver):
             matches = re.findall(rb"FNIRS OPTICAL active=[ -~]*\r?\n", optical_text)
             if matches:
                 self.optical_status_raw = matches[-1].decode("ascii").strip()
+                self.optical_status_updated_at = time.monotonic()
             anchors = re.findall(rb"FNIRS EEG_ANCHOR pending=[ -~]*\r?\n", optical_text)
             if anchors:
                 self.optical_anchor_raw = anchors[-1].decode("ascii").strip()
             times = re.findall(rb"FNIRS TIME rounds=[ -~]*\r?\n", optical_text)
             if times:
                 self.optical_time_raw = times[-1].decode("ascii").strip()
+            for prefix, field in ((rb"FNIRS EEG_CONTROL rev=", "optical_control_raw"),
+                                  (rb"FNIRS RDY_DETAIL rdy1=", "optical_rdy_raw"),
+                                  (rb"FNIRS BUS_DETAIL io_age_us=", "optical_bus_raw")):
+                details = re.findall(prefix + rb"[ -~]*\r?\n", optical_text)
+                if details:
+                    setattr(self, field, details[-1].decode("ascii").strip())
             self._optical_status_tail = optical_text[-512:]
         tail, bat_raw, pct, status_raw, dropped = _extract_status_fields(
             d, self._ascii_tail)
@@ -1345,17 +1362,15 @@ class SerialReceiver(_ByteReceiver):
         """
         if self._text_waiter is not None:
             return                      # CHARGE 命令事务期间不插别的文本命令
+        if self.optical_mode and self._optical_status_requested.is_set():
+            self._optical_status_requested.clear()
+            self._send_optical_status_query(ser)
+            return
         if (self.optical_mode and not self._force_battery and
                 self._opened_at > 0.0 and not self._optical_status_queried and
                 now - self._opened_at >= 0.5):
             self._optical_status_queried = True
-            try:
-                with self._w_lock:
-                    ser.write(b"FNIRS STATUS\r\n")
-                    ser.flush()
-                self.last_query = "FNIRS STATUS"
-            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
-                self.query_error = f"FNIRS STATUS 发送失败: {exc}"
+            self._send_optical_status_query(ser)
             return
         if (self.optical_mode and not self._force_battery and
                 self._opened_at > 0.0 and not self._eeg_status_queried and
@@ -1376,6 +1391,29 @@ class SerialReceiver(_ByteReceiver):
         force = self._force_battery
         self._force_battery = False
         self._query_commands(ser, force_battery=force)
+
+    def request_optical_status(self) -> None:
+        """帧从 04 退到 01 时，要求读线程在同一个串口句柄查询停采原因。"""
+        if not self.optical_mode:
+            return
+        self.optical_status_raw = ""
+        self.optical_anchor_raw = ""
+        self.optical_control_raw = ""
+        self.optical_rdy_raw = ""
+        self.optical_bus_raw = ""
+        self.optical_status_updated_at = 0.0
+        self._optical_status_tail = b""
+        self._optical_status_requested.set()
+
+    def _send_optical_status_query(self, ser) -> None:
+        try:
+            with self._w_lock:
+                ser.write(b"FNIRS STATUS\r\n")
+                ser.flush()
+            self.query_error = ""
+            self.last_query = "FNIRS STATUS"
+        except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+            self.query_error = f"FNIRS STATUS 发送失败: {exc}"
 
     def _read_loop(self, ser) -> None:
         pending = bytearray()
@@ -1453,7 +1491,12 @@ class SerialReceiver(_ByteReceiver):
                 self.optical_status_raw = ""
                 self.optical_anchor_raw = ""
                 self.optical_time_raw = ""
+                self.optical_control_raw = ""
+                self.optical_rdy_raw = ""
+                self.optical_bus_raw = ""
+                self.optical_status_updated_at = 0.0
                 self._optical_status_tail = b""
+                self._optical_status_requested.clear()
                 break
 
     def request_battery(self) -> None:
@@ -1474,6 +1517,11 @@ class SerialReceiver(_ByteReceiver):
             "optical_status_raw": self.optical_status_raw,
             "optical_anchor_raw": self.optical_anchor_raw,
             "optical_time_raw": self.optical_time_raw,
+            "optical_control_raw": self.optical_control_raw,
+            "optical_rdy_raw": self.optical_rdy_raw,
+            "optical_bus_raw": self.optical_bus_raw,
+            "optical_status_age_s": (time.monotonic() - self.optical_status_updated_at
+                                      if self.optical_status_updated_at else None),
             "query_error": self.query_error,
             "last_query": self.last_query,
         })
