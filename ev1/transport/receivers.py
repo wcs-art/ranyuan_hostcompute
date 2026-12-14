@@ -15,7 +15,6 @@ from collections import deque
 from pathlib import Path
 
 import contract
-import device_frame
 
 #: 2026-12-03 新采集板 USART1 3,000,000 baud（EEG 1000 SPS / 100B 帧）。
 #: 缺省值从 config/run.json 取，exe 旁配置改了立即生效；找不到配置才退回 3M。
@@ -55,22 +54,6 @@ QUEUE_MAX = 1000
 #: 导致"命令发了但一直等待应答"。
 STATUS_QUERY_INTERVAL_S = 30.0
 POLL_COMMANDS = (b"BAT READ\r\n", b"EEG STATUS\r\n")
-
-#: 光学状态查询间隔(秒)。原来只在开流后 0.5s 问一次，之后永不重发 ——
-#: 跑几十分钟后光学掉了，界面只能一直显示"正在等待 FNIRS STATUS 诊断回包"
-#: (2026-12-11 19:34 现场就是这句)，诊断信息永远等不到。改成周期问。
-OPTICAL_STATUS_INTERVAL_S = 8.0
-EEG_STATUS_INTERVAL_S = 20.0
-
-#: 光学看门狗：连续多久（秒）只收到暗场帧（帧版本 01）就判定"光学已停"。
-#: 4s = 1000 帧，足够排除个别错帧，又不会让现场干等。
-OPTICAL_DARK_WATCHDOG_S = 4.0
-#: 自动重发光学启动的次数上限与最小间隔。到上限就停手并明说，不无限重试 ——
-#: 一直重试会把"固件真的坏了"伪装成"上位机还在努力"。
-OPTICAL_RESTART_MAX_ATTEMPTS = 3
-OPTICAL_RESTART_MIN_INTERVAL_S = 20.0
-#: 光学恢复正常多久后清零重试计数（避免抖动时每抖一次就多给 3 次机会）
-OPTICAL_OK_RESET_S = 30.0
 #: 2026-12-07 E3 真机（COM4@3M，EEG 流式与 EEG UART OFF 两种状态各测）：
 #: 固件对 BAT READ 一律回 `IP5356M CACHED unavailable while EEG streaming`，
 #: 前缀是 IP5356M 而不是 IP5356M CHARGE。只认 CHARGE 会连原文都收不到，界面
@@ -157,21 +140,6 @@ def _stop_optical_until_idle(ser, capture: Optional[bytearray] = None,
             raise LinkError(f"FNIRS OPTICAL STOP 未完成: {reply[-160:]!r}")
         time.sleep(0.02)
     raise LinkError("FNIRS OPTICAL STOP 一直返回 hal=2，光学清理未完成")
-
-
-#: 光学启动命令序（交接文档 §5：MODE → 逐源 LED 码 → START）。
-#: 开流与"光学掉了以后重发"必须走同一份定义，否则改一处漏一处：
-#: 曾经的现场问题就是重连路径少发 LED 码，固件停在 0=暗场。
-def _optical_start_sequence(mode: str,
-                            led: list[tuple[int, int]]) -> list[tuple[str, Union[bytes, re.Pattern]]]:
-    """返回 [(命令, 期望回包)]。LED 回包格式按固件实际格式精确校验。"""
-    cmds: list[tuple[str, Union[bytes, re.Pattern]]] = [
-        (f"FNIRS MODE {mode}", f"OK FNIRS MODE {mode}".encode("ascii"))]
-    for source, pair in enumerate(led, 1):
-        cmds.append((f"FNIRS LED {source} {pair[0]} {pair[1]}",
-                     re.compile(rb"OK FNIRS LED source=\d+ wave1=\d+ wave2=\d+ preset=1[^\r\n]*\r?\n")))
-    cmds.append(("FNIRS OPTICAL START", b"OK FNIRS OPTICAL START"))
-    return cmds
 
 
 #: 充电控制命令与回包格式来自下位机 README_UART_COMMANDS.md:43-44：
@@ -522,15 +490,8 @@ class EspUdpReceiver(_ByteReceiver):
     kind = "udp-eeg"
 
     def __init__(self, target_ip: str, port: int = 5000, bufsize: int = MAX_DGRAM,
-                 status_com: Optional[str] = None, status_baud: int = DEFAULT_BAUD,
-                 protocol: str = "fw100"):
+                 status_com: Optional[str] = None, status_baud: int = DEFAULT_BAUD):
         super().__init__(bufsize)
-        # fw_v04_udp 是显式选择：不因为"数据是 AA55"就自动切，避免旧 100B
-        # 链路被 v04 解析器误读、或 v04 被定长解析器切成垃圾帧。
-        self.protocol = str(protocol or "fw100").lower()
-        self.v04 = self.protocol == device_frame.V04_PROTOCOL_NAME
-        self.v04_bad_packets = 0
-        self.v04_error_counts: dict[str, int] = {}
         try:
             self.target_ip = str(ipaddress.IPv4Address(target_ip))
         except ipaddress.AddressValueError as exc:
@@ -732,25 +693,6 @@ class EspUdpReceiver(_ByteReceiver):
         if len(self.test_sequences) < 10:
             self.invalid_packets += 1
             return
-        if self.v04:
-            # 交接 §3：一个数据报 = 数条变长 v04 帧拼接，不能用 %100 判错。
-            # 在这里就逐条验边界/设备/版本/CRC，坏帧不过关；不把坏报文尾部
-            # 留给下一包拼接（拼出来的"合法帧"无法证明真存在）。
-            res = device_frame.decode_v04_datagram(data)
-            res.raw = data
-            if res.error_counts:
-                self.v04_bad_packets += 1
-                for kind, n in res.error_counts.items():
-                    self.v04_error_counts[kind] = self.v04_error_counts.get(kind, 0) + n
-            if not res.frames:
-                self.invalid_packets += 1
-                return
-            self._streaming = True
-            self.phase = "接收 v04"
-            self._last_eeg = time.monotonic()
-            self.error = None
-            self._push(res)
-            return
         if len(data) < 100 or len(data) % 100 or data[:2] != b"\xAA\x55":
             self.invalid_packets += 1
             return
@@ -766,9 +708,6 @@ class EspUdpReceiver(_ByteReceiver):
                      "local_ip": self.local_ip,
                      "local_port": self.local_port, "phase": self.phase,
                      "tests": len(self.test_sequences), "test_packets": self.test_packets,
-                     "protocol": self.protocol,
-                     "v04_bad_packets": self.v04_bad_packets,
-                     "v04_errors": dict(self.v04_error_counts),
                      "invalid_packets": self.invalid_packets,
                      "foreign_packets": self.foreign_packets,
                      "port_unreachable": self.port_unreachable,
@@ -1030,38 +969,6 @@ def _open_serial_handle(com: str, baud: int):
         raise LinkError(f"{why} 原始错误: {raw}") from e
 
 
-def _led_codes(raw) -> list[tuple[int, int]]:
-    """把 config 的 fnirs_led_code 归一成 [(W1码, W2码)] × 4 源。
-
-    接受三种写法（2026-12-10 交接文档 §4.3：正式光学取值必须来自可见配置，
-    不能把某次试验用的 25/25 静默写成所有设备的永久默认）：
-      - 整数 N        → S1..S4 全部 [N, N]
-      - [N, M]        → S1..S4 全部 [N, M]
-      - [[a,b],[c,d],[e,f],[g,h]] → 逐源
-    留空/0 视为不下发；非法值报错而不是猜。
-    """
-    if raw is None or raw == "" or raw == 0:
-        return []
-    vals = raw
-    if isinstance(vals, (int, float)):
-        vals = [[int(vals), int(vals)]] * 4
-    elif isinstance(vals, (list, tuple)) and len(vals) == 2 and \
-            all(isinstance(v, (int, float)) for v in vals):
-        vals = [[int(vals[0]), int(vals[1])]] * 4
-    if not isinstance(vals, (list, tuple)) or len(vals) != 4:
-        raise LinkError(
-            "config/run.json 的 fnirs_led_code 只能是整数、[W1,W2] 或 4 组 [W1,W2]")
-    out: list[tuple[int, int]] = []
-    for pair in vals:
-        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-            raise LinkError("fnirs_led_code 每源必须是 [W1码, W2码]")
-        w1, w2 = int(pair[0]), int(pair[1])
-        if not (0 <= w1 <= 255 and 0 <= w2 <= 255):
-            raise LinkError(f"fnirs_led_code 电流码必须在 0..255，收到 {w1}/{w2}")
-        out.append((w1, w2))
-    return [] if all(p == (0, 0) for p in out) else out
-
-
 class SerialReceiver(_ByteReceiver):
     """Type-C(USB转串口) 有线链路。需 pyserial。"""
 
@@ -1073,28 +980,18 @@ class SerialReceiver(_ByteReceiver):
         run_config = contract.load_run_config()
         optical_mode = str(run_config.get("optical_mode") or "").strip().upper()
         if optical_mode not in ("", "SEQ", "PAR", "SEQ3", "PAR3"):
-            raise LinkError(
-                "config/run.json 的 optical_mode 只能留空、SEQ/PAR（四板十槽）"
-                "或 SEQ3/PAR3（三板七槽）")
+            raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ、PAR、SEQ3 或 PAR3")
         self.optical_mode = optical_mode
-        #: 该模式应看到的帧版本：SEQ/PAR=02（四板十槽），SEQ3/PAR3=03（三板七槽），留空=不判定。
-        #: 界面按它判"光学是否真的跑起来了"，不能再拿 version != 3 一把尺子量两种模式。
-        self.expected_version = {"SEQ": 2, "PAR": 2, "SEQ3": 3, "PAR3": 3}.get(optical_mode, 0)
-        #: EEG 推送速率：必须与固件一致，否则解帧与时间轴全错。
         self.eeg_rate_hz = int(run_config.get("eeg_rate_hz") or 1000)
         if self.eeg_rate_hz not in (250, 500, 1000):
             raise LinkError("eeg_rate_hz 只能为 250、500 或 1000")
-        #: 本次要下发的 LED 电流码：[(W1, W2)] × 4 源；空=不下发（固件上电默认 0=暗场）。
-        #: 两个配置键都认：optical_led_codes（逐板数组，优先）> fnirs_led_code（统一码）。
-        led_array = run_config.get("optical_led_codes") or []
-        if (not isinstance(led_array, list) or len(led_array) not in (0, 4)
+        led_codes = run_config.get("optical_led_codes") or []
+        if (not isinstance(led_codes, list) or len(led_codes) not in (0, 4)
                 or any(not isinstance(pair, list) or len(pair) != 2
                        or any(type(code) is not int or code not in range(64)
-                              for code in pair) for pair in led_array)):
+                              for code in pair) for pair in led_codes)):
             raise LinkError("optical_led_codes 必须为空或四组 [W1码,W2码]，每码 0..63")
-        self.optical_led_codes = [tuple(p) for p in led_array]
-        self.fnirs_led = (self.optical_led_codes
-                          or _led_codes(run_config.get("fnirs_led_code")))
+        self.optical_led_codes = led_codes
         self.com = com
         self.baud = int(baud)
         self._ser = None
@@ -1111,7 +1008,12 @@ class SerialReceiver(_ByteReceiver):
         self.optical_status_raw = ""
         self.optical_anchor_raw = ""
         self.optical_time_raw = ""
+        self.optical_control_raw = ""
+        self.optical_rdy_raw = ""
+        self.optical_bus_raw = ""
+        self.optical_status_updated_at = 0.0
         self._optical_status_tail = b""
+        self._optical_status_requested = threading.Event()
         self._optical_status_queried = False
         self._eeg_status_queried = False
         self._opened_at = 0.0
@@ -1121,16 +1023,6 @@ class SerialReceiver(_ByteReceiver):
         self._ascii_tail = b""
         self._last_query_t = 0.0
         self._query_idx = 0          # 探测阶段轮换 POLL_COMMANDS，避免连发同一条
-        #: 光学看门狗状态。命中"只收到暗场帧"时由 source 调 request_optical_restart()，
-        #: 真正重发命令在读线程里做（串口只有一个读者，另起线程读会抢字节）。
-        self._restart_pending = ""
-        self.optical_restart_attempts = 0
-        self.optical_restart_msg = ""
-        self.optical_restart_last_t = 0.0
-        self._optical_status_t = 0.0
-        self._eeg_status_t = 0.0
-        #: 光学疑似异常时把 FNIRS STATUS 的问询加密到 8s；正常时按 30s，别拿命令刷固件。
-        self._optical_alert = False
         # 下行命令要写**同一个**句柄：串口模式端口被本类的读线程独占，
         # 另开一个句柄会 PermissionError（现场表现：点"工程测试"没反应）。
         self._w_lock = threading.Lock()
@@ -1339,17 +1231,20 @@ class SerialReceiver(_ByteReceiver):
                     capture=cmd_bytes)
                 _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF",
                                   3.0, capture=cmd_bytes)
-                # 交接文档 §5 的命令顺序：STOP（hal=2 暂忙要重试到 hal=0）
-                # → EEG RATE → MODE → 逐源 LED 码 → START。LED 码不设就只读到暗场，不能省。
                 _stop_optical_until_idle(ser, capture=cmd_bytes)
                 _send_eeg_command(ser, f"EEG RATE {self.eeg_rate_hz}",
                                   re.compile(
                                       rf"OK EEG RATE selected={self.eeg_rate_hz} active={self.eeg_rate_hz}[^\r\n]*\r?\n".encode("ascii")),
                                   3.0, capture=cmd_bytes)
                 # 只配置采集时序；LED 电流码需由本次测试配置明确给出。
-                for command, expected in _optical_start_sequence(self.optical_mode,
-                                                                 self.fnirs_led):
-                    # LED 回包按固件实际格式精确校验；格式不符抛 LinkError（可见失败）。
+                for command in (f"FNIRS MODE {self.optical_mode}",
+                                *(f"FNIRS LED {source} {pair[0]} {pair[1]}"
+                                  for source, pair in enumerate(self.optical_led_codes, 1)),
+                                "FNIRS OPTICAL START"):
+                    expected = (re.compile(
+                        rb"OK FNIRS LED source=\d+ wave1=\d+ wave2=\d+ preset=1[^\r\n]*\r?\n")
+                        if command.startswith("FNIRS LED ") else
+                        f"OK {command}".encode("ascii"))
                     _send_eeg_command(ser, command,
                                       expected, 3.0,
                                       capture=cmd_bytes)
@@ -1362,11 +1257,10 @@ class SerialReceiver(_ByteReceiver):
                               f"{self.com} @{self.baud} 设备 ID={self.device_id}，模式/校时/开流已确认")
             if self.optical_mode:
                 boards = "四板十槽" if self.optical_mode in ("SEQ", "PAR") else "三板七槽"
-                led_txt = ("；LED 码=" + "/".join(f"S{i}{p}" for i, p in
-                                                  enumerate(self.fnirs_led, 1))
-                           if self.fnirs_led else "；未设 LED 码（固件默认 0=暗场）")
+                led_note = (f"LED 码={self.optical_led_codes}"
+                            if self.optical_led_codes else "LED 码未由上位机设置")
                 self.mode_note += (f"；{boards}光学 {self.optical_mode} 启动命令已确认"
-                                   f"（期望帧版本 {self.expected_version:02d}）" + led_txt)
+                                   f"（等待固件 DRDY 同步；{led_note}）")
             else:
                 self.mode_note += "；未请求光学模式"
         except Exception as exc:
@@ -1384,12 +1278,15 @@ class SerialReceiver(_ByteReceiver):
         self._opened_at = time.monotonic()
         self._optical_status_queried = False
         self._eeg_status_queried = False
-        self._optical_status_t = 0.0
-        self._eeg_status_t = 0.0
         self.optical_status_raw = ""
         self.optical_anchor_raw = ""
         self.optical_time_raw = ""
+        self.optical_control_raw = ""
+        self.optical_rdy_raw = ""
+        self.optical_bus_raw = ""
+        self.optical_status_updated_at = 0.0
         self._optical_status_tail = b""
+        self._optical_status_requested.clear()
         self.running = True
         self.error = None
         pre, self._pre_bytes = self._pre_bytes, b""
@@ -1406,12 +1303,19 @@ class SerialReceiver(_ByteReceiver):
             matches = re.findall(rb"FNIRS OPTICAL active=[ -~]*\r?\n", optical_text)
             if matches:
                 self.optical_status_raw = matches[-1].decode("ascii").strip()
+                self.optical_status_updated_at = time.monotonic()
             anchors = re.findall(rb"FNIRS EEG_ANCHOR pending=[ -~]*\r?\n", optical_text)
             if anchors:
                 self.optical_anchor_raw = anchors[-1].decode("ascii").strip()
             times = re.findall(rb"FNIRS TIME rounds=[ -~]*\r?\n", optical_text)
             if times:
                 self.optical_time_raw = times[-1].decode("ascii").strip()
+            for prefix, field in ((rb"FNIRS EEG_CONTROL rev=", "optical_control_raw"),
+                                  (rb"FNIRS RDY_DETAIL rdy1=", "optical_rdy_raw"),
+                                  (rb"FNIRS BUS_DETAIL io_age_us=", "optical_bus_raw")):
+                details = re.findall(prefix + rb"[ -~]*\r?\n", optical_text)
+                if details:
+                    setattr(self, field, details[-1].decode("ascii").strip())
             self._optical_status_tail = optical_text[-512:]
         tail, bat_raw, pct, status_raw, dropped = _extract_status_fields(
             d, self._ascii_tail)
@@ -1458,28 +1362,20 @@ class SerialReceiver(_ByteReceiver):
         """
         if self._text_waiter is not None:
             return                      # CHARGE 命令事务期间不插别的文本命令
-        if (self.optical_mode and not self._force_battery and
-                self._opened_at > 0.0 and
-                now - max(self._opened_at, getattr(self, "_optical_status_t", 0.0))
-                >= (0.5 if not self._optical_status_queried else
-                    (OPTICAL_STATUS_INTERVAL_S if self._optical_alert
-                     else STATUS_QUERY_INTERVAL_S))):
-            self._optical_status_queried = True
-            self._optical_status_t = now
-            try:
-                with self._w_lock:
-                    ser.write(b"FNIRS STATUS\r\n")
-                    ser.flush()
-                self.last_query = "FNIRS STATUS"
-            except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
-                self.query_error = f"FNIRS STATUS 发送失败: {exc}"
+        if self.optical_mode and self._optical_status_requested.is_set():
+            self._optical_status_requested.clear()
+            self._send_optical_status_query(ser)
             return
         if (self.optical_mode and not self._force_battery and
-                self._opened_at > 0.0 and
-                now - max(self._opened_at, getattr(self, "_eeg_status_t", 0.0))
-                >= (1.0 if not self._eeg_status_queried else EEG_STATUS_INTERVAL_S)):
+                self._opened_at > 0.0 and not self._optical_status_queried and
+                now - self._opened_at >= 0.5):
+            self._optical_status_queried = True
+            self._send_optical_status_query(ser)
+            return
+        if (self.optical_mode and not self._force_battery and
+                self._opened_at > 0.0 and not self._eeg_status_queried and
+                now - self._opened_at >= 1.0):
             self._eeg_status_queried = True
-            self._eeg_status_t = now
             try:
                 with self._w_lock:
                     ser.write(b"EEG STATUS\r\n")
@@ -1496,84 +1392,33 @@ class SerialReceiver(_ByteReceiver):
         self._force_battery = False
         self._query_commands(ser, force_battery=force)
 
-    def request_optical_restart(self, reason: str) -> bool:
-        """请求重发光学启动。只置标志，真正执行在读线程里（串口只能有一个读者）。
-
-        为什么要自动重发：2026-12-11 19:34 现场跑了约 6.5 分钟后帧版本从 02 变成 01
-        （暗场），固件的十槽光学自己停了。旧上位机遇到这个只会把曲线清空并显示
-        "正在等待 FNIRS STATUS 诊断回包"，既不再问状态，也不会把光学拉回来 ——
-        现场唯一出路是关掉程序重连。这里补上"有界重试"，重试次数写进状态行。
-        """
+    def request_optical_status(self) -> None:
+        """帧从 04 退到 01 时，要求读线程在同一个串口句柄查询停采原因。"""
         if not self.optical_mode:
-            return False
-        if self._restart_pending:
-            return False
-        if self.optical_restart_attempts >= OPTICAL_RESTART_MAX_ATTEMPTS:
-            return False
-        now = time.monotonic()
-        if now - self.optical_restart_last_t < OPTICAL_RESTART_MIN_INTERVAL_S:
-            return False
-        self._restart_pending = reason
-        return True
+            return
+        self.optical_status_raw = ""
+        self.optical_anchor_raw = ""
+        self.optical_control_raw = ""
+        self.optical_rdy_raw = ""
+        self.optical_bus_raw = ""
+        self.optical_status_updated_at = 0.0
+        self._optical_status_tail = b""
+        self._optical_status_requested.set()
 
-    def note_optical_ok(self) -> None:
-        """光学连续恢复正常一段时间后清零重试计数（抖动时不额外给机会）。"""
-        self._optical_alert = False
-        if self.optical_restart_attempts or self.optical_restart_msg:
-            self.optical_restart_attempts = 0
-            self.optical_restart_msg = ""
-
-    def note_optical_alert(self, on: bool) -> None:
-        """光学帧版本不对时把状态问询加密，恢复正常后再降回来。"""
-        self._optical_alert = bool(on)
-
-    def _do_optical_restart(self) -> None:
-        """在读线程里重发 STOP → RATE → MODE → LED → START。
-
-        等待回包期间读到的二进制帧全部 capture 下来再入队，不静默丢弃；
-        唯一会丢的是每条命令 `reset_input_buffer()` 那一瞬间的在途字节，量级 1~2ms。
-        """
-        reason, self._restart_pending = self._restart_pending, ""
-        self.optical_restart_attempts += 1
-        self.optical_restart_last_t = time.monotonic()
-        n = self.optical_restart_attempts
-        cap = bytearray()
+    def _send_optical_status_query(self, ser) -> None:
         try:
-            ser = self._ser
-            if ser is None or not self.running:
-                raise LinkError(f"串口 {self.com} 未打开，光学启动命令未发送")
-            if self._text_waiter is not None:
-                # 充电/文本命令事务正在进行：两套应答会互相吃字节，这一轮让开。
-                raise LinkError("文本命令事务进行中，本轮跳过")
-            with self._w_lock:          # 与 write_frame/send_charge 互斥，避免命令交叉
-                _stop_optical_until_idle(ser, capture=cap)
-                _send_eeg_command(ser, f"EEG RATE {self.eeg_rate_hz}",
-                                  re.compile(
-                                      rf"OK EEG RATE selected={self.eeg_rate_hz} active={self.eeg_rate_hz}[^\r\n]*\r?\n".encode("ascii")),
-                                  3.0, capture=cap)
-                for command, expected in _optical_start_sequence(self.optical_mode,
-                                                                 self.fnirs_led):
-                    _send_eeg_command(ser, command, expected, 3.0, capture=cap)
-            self.optical_restart_msg = (f"第 {n}/{OPTICAL_RESTART_MAX_ATTEMPTS} 次重发光学启动"
-                                        f"已确认（{reason}）")
-        except Exception as exc:  # noqa: BLE001 - 串口/固件异常类型不固定
-            self.optical_restart_msg = (f"第 {n}/{OPTICAL_RESTART_MAX_ATTEMPTS} 次重发光学启动"
-                                        f"失败: {exc}")
-        finally:
-            if cap:
-                self._push(bytes(cap))
+            with self._w_lock:
+                ser.write(b"FNIRS STATUS\r\n")
+                ser.flush()
+            self.query_error = ""
+            self.last_query = "FNIRS STATUS"
+        except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
+            self.query_error = f"FNIRS STATUS 发送失败: {exc}"
 
     def _read_loop(self, ser) -> None:
         pending = bytearray()
         last_push = time.monotonic()
         while self.running:
-            if self._restart_pending:
-                if pending:
-                    self._push(bytes(pending))
-                    pending.clear()
-                self._do_optical_restart()
-                last_push = time.monotonic()
-                continue
             self._poll_if_due(ser, time.monotonic())
             n = ser.in_waiting or 1
             d = ser.read(min(n, self.bufsize))
@@ -1643,12 +1488,15 @@ class SerialReceiver(_ByteReceiver):
                 self._opened_at = time.monotonic()
                 self._optical_status_queried = False
                 self._eeg_status_queried = False
-                self._optical_status_t = 0.0
-                self._eeg_status_t = 0.0
                 self.optical_status_raw = ""
                 self.optical_anchor_raw = ""
                 self.optical_time_raw = ""
+                self.optical_control_raw = ""
+                self.optical_rdy_raw = ""
+                self.optical_bus_raw = ""
+                self.optical_status_updated_at = 0.0
                 self._optical_status_tail = b""
+                self._optical_status_requested.clear()
                 break
 
     def request_battery(self) -> None:
@@ -1669,10 +1517,13 @@ class SerialReceiver(_ByteReceiver):
             "optical_status_raw": self.optical_status_raw,
             "optical_anchor_raw": self.optical_anchor_raw,
             "optical_time_raw": self.optical_time_raw,
+            "optical_control_raw": self.optical_control_raw,
+            "optical_rdy_raw": self.optical_rdy_raw,
+            "optical_bus_raw": self.optical_bus_raw,
+            "optical_status_age_s": (time.monotonic() - self.optical_status_updated_at
+                                      if self.optical_status_updated_at else None),
             "query_error": self.query_error,
             "last_query": self.last_query,
-            "optical_restart_attempts": self.optical_restart_attempts,
-            "optical_restart_msg": self.optical_restart_msg,
         })
         return d
 
@@ -1840,18 +1691,14 @@ class StatusSerialProbe(_ByteReceiver):
 
 def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",
                   com: str = "COM3", baud: int = DEFAULT_BAUD,
-                  target_ip: Optional[str] = None,
-                  protocol: str = "fw100") -> _ByteReceiver:
-    """按链路类型造接收器。proto 是链路类型，protocol 是帧格式（两套选择）。"""
+                  target_ip: Optional[str] = None) -> _ByteReceiver:
+    """按链路类型造接收器。proto 取值见模块头注释。"""
     p = (proto or "udp").lower()
     if p == "udp":
         if target_ip:
             # com/baud 只用于状态查询(BAT READ/EEG STATUS)，不会切走 UDP 输出。
             return EspUdpReceiver(target_ip=target_ip, port=port,
-                                  status_com=com, status_baud=baud, protocol=protocol)
-        if str(protocol or "").lower() == device_frame.V04_PROTOCOL_NAME:
-            raise LinkError("fw_v04_udp 需要 --target-ip（ESP 的 IPv4）；"
-                            "纯监听 UDP 无法完成 HELLO 握手")
+                                  status_com=com, status_baud=baud)
         return UdpReceiver(port=port, host=host)
     if p == "tcp":
         return TcpReceiver(port=port, host=host)

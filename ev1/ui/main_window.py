@@ -1,6 +1,6 @@
 """主界面：左侧波形区、右侧功能控制区、底部采集与保存条。"""
 from __future__ import annotations
-import sys, time
+import re, sys, time
 import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
@@ -128,13 +128,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-10c]")
+                            "  [build 2026-12-14-v04b]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
             self._base_title += (f"  [E5 {contract.N_EEG}EEG+{contract.N_FNIRS}fNIRS"
                                  f" 来自 {contract.EEG_CHANNELS_SOURCE}]")
-        self.protocol = protocol        # 来自 config/run.json，经 main() 传入；界面重连时沿用
+        self.protocol = protocol or "fw04"  # 启动默认值；重连以帧格式下拉框为准
         # 波特率也走同一条链：config/run.json -> main() -> 这里。没传时退回
         # parse_argv 的缺省（receivers.DEFAULT_BAUD），界面不许自带第二份常量。
         if baud is None:
@@ -147,9 +147,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 限定最小宽度，避免底部状态文案变化/窗口缩放时右边界左右跳。
         self.setMinimumWidth(1000)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
-        # 首次启动门控：没点过"连接并采集"前不画波形，保持空白（2026-12-11 用户要求）。
-        # 一旦连接过就置真，之后断开/重连都走原有逻辑，不再拦。
-        self._ever_connected = False
         self._connection_worker = None
         # 导出必须用独立进程：QThread 仍和 GUI 抢同一个 Python GIL，
         # CPU 密集的 CSV 解析/EDF 写出会让波形像暂停一样停住。
@@ -178,10 +175,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.btn_export.hide()  # S2: 上面内嵌条的导出隐藏, 统一用底部导出 (格式+目录自选)
         self.mon.btn_record.hide()  # S2: 上面内嵌条的记录隐藏, 统一用底部记录 (单窗调试时仍可用)
         self.mon.lbl_store.hide()  # S2: 记录状态统一看底部lbl_store
-        # F8 软标记：主窗口把「当前会话」的下行出口交给波形窗，按钮才真能到板子。
-        # 原先只有右侧栏那个按钮，而那一组是 hide() 的，现场没有可用入口。
-        self.mon.marker_sender = self._send_soft_marker
-        self.mon.btn_marker.setEnabled(True)
         if hasattr(self.mon, "ch_scroll"):
             self.mon.ch_scroll.hide()  # S1: 通道开关只留外部一条, 内嵌条隐藏
         left_box = QtWidgets.QGroupBox(
@@ -242,9 +235,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         f2.addWidget(self.btn_text_replay)
         self.btn_old = QtWidgets.QPushButton("旧离线分析工具")
         self.btn_old.clicked.connect(self.open_old); f2.addWidget(self.btn_old)
-        # S6 回放分组暂时隐藏（2026-12-11 用户要求）；控件与信号都保留，
-        # 需要恢复时把下一行改回 vl.addWidget(g2) 即可。
-        g2.hide()
+        vl.addWidget(g2)
 
         # 质量映射电量 S3/S4/H6
         g3 = QtWidgets.QGroupBox("质量·映射·电量 (S3/S4/H6)"); f3 = QtWidgets.QVBoxLayout(g3)
@@ -264,9 +255,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
             f4.addWidget(b)
-        # S7 分组暂时隐藏（2026-12-11 用户要求），控件与信号保留；
-        # 恢复时把下一行改回 vl.addWidget(g4)。
-        g4.hide()
+        vl.addWidget(g4)
 
         # 姿态指标 S8/S9
         g5 = QtWidgets.QGroupBox("运动姿态·状态指标 (S8/S9)"); f5 = QtWidgets.QVBoxLayout(g5)
@@ -276,8 +265,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
             f5.addWidget(b)
-        # S8/S9 分组暂时隐藏（2026-12-11 用户要求），恢复时改回 vl.addWidget(g5)。
-        g5.hide()
+        vl.addWidget(g5)
 
         # 工程 F4/F8/验证
         g6 = QtWidgets.QGroupBox("工程·同步·验收 (F4/F8/§十四)"); f6 = QtWidgets.QVBoxLayout(g6)
@@ -288,8 +276,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
             f6.addWidget(b)
-        # F4/F8/§十四 分组暂时隐藏（2026-12-11 用户要求），恢复时改回 vl.addWidget(g6)。
-        g6.hide()
+        vl.addWidget(g6)
         vl.addStretch(1)
         scroll.setWidget(inner); right_lay.addWidget(scroll)
 
@@ -334,6 +321,15 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.cmb_baud = QtWidgets.QComboBox(); self.cmb_baud.setEditable(True)
         self.cmb_baud.addItems([str(self.baud_default), "921600",
                                 "460800", "230400", "115200"])
+        self.cmb_frame = QtWidgets.QComboBox()
+        self.cmb_frame.addItem("04 分组变长（兼容 100B）", "fw04")
+        self.cmb_frame.addItem("01/02/03 固定 100B", "fw100")
+        frame_index = self.cmb_frame.findData(self.protocol)
+        if frame_index < 0:
+            self.cmb_frame.addItem(f"历史布局 {self.protocol}", self.protocol)
+            frame_index = self.cmb_frame.count() - 1
+        self.cmb_frame.setCurrentIndex(frame_index)
+        self.cmb_frame.setToolTip("选择后点连接；已连接时再次点击可按新格式重连")
         self.lbl_com = QtWidgets.QLabel("控制串口")
         self.lbl_udp_ip = QtWidgets.QLabel("ESP IP")
         self.ed_udp_ip = QtWidgets.QLineEdit()
@@ -350,6 +346,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.btn_conn.setStyleSheet("font-weight:bold;")
         self.btn_conn.clicked.connect(self._toggle_link)
         r1 = QtWidgets.QHBoxLayout(); r1.addWidget(self.cmb_src, stretch=2)
+        r1.addWidget(QtWidgets.QLabel("帧格式"))
+        r1.addWidget(self.cmb_frame, stretch=2)
         r1.addWidget(self.cmb_baud, stretch=1)
         r2 = QtWidgets.QHBoxLayout(); r2.addWidget(self.lbl_com)
         r2.addWidget(self.cmb_com, stretch=1)
@@ -362,6 +360,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         bl.addWidget(self.btn_conn)
         self._rescan_ports()
         self.cmb_src.currentIndexChanged.connect(self._update_connection_fields)
+        self.cmb_frame.currentIndexChanged.connect(self._update_connection_fields)
         self._update_connection_fields()
 
         rec_box = QtWidgets.QVBoxLayout()
@@ -521,7 +520,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self._connect()
         else:
             active = getattr(self.source, "proto", getattr(self.source, "kind", ""))
-            if active == self.cmb_src.currentData():
+            frame_changed = (active in ("serial", "udp", "tcp-client") and
+                             getattr(self.source, "protocol", None) !=
+                             self.cmb_frame.currentData())
+            if active == self.cmb_src.currentData() and not frame_changed:
                 self._disconnect()
             else:
                 self._connect()
@@ -532,14 +534,20 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         control = kind in ("udp", "serial", "text")
         for widget in (self.lbl_com, self.cmb_com, self.cmb_baud, self.btn_scan):
             widget.setVisible(control)
+        self.cmb_frame.setEnabled(kind in ("serial", "udp", "tcp-client") and
+                                  self._connection_worker is None)
         self.lbl_com.setText("控制串口" if udp else "串口")
         for widget in (self.lbl_udp_ip, self.ed_udp_ip,
                        self.lbl_udp_port, self.ed_udp_port):
             widget.setVisible(udp)
         if self.source is None:
             self.btn_conn.setText("▶ 接收 EEG" if udp else "▶ 连接并采集")
-        elif getattr(self.source, "proto", getattr(self.source, "kind", "")) != kind:
+        elif (getattr(self.source, "proto", getattr(self.source, "kind", "")) != kind or
+              (kind in ("serial", "udp", "tcp-client") and
+               getattr(self.source, "protocol", None) != self.cmb_frame.currentData())):
             self.btn_conn.setText("↪ 切换并连接")
+        else:
+            self.btn_conn.setText("■ 停止接收并断开")
 
     def _connect(self):
         """按界面选项建链路并开采集。失败原因直接显示在链路行，不让窗口空着。"""
@@ -571,12 +579,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._disconnect(silent=True)
         self.mon.extra_cols = False
         self._connection_worker = _ConnectionWorker(
-            kind, com, baud, port, target_ip, self, protocol=self.protocol)
+            kind, com, baud, port, target_ip, self,
+            protocol=self.cmb_frame.currentData())
         self._connection_worker.ready.connect(self._connection_ready)
         self._connection_worker.failed.connect(self._connection_failed)
         self._connection_worker.finished.connect(self._connection_finished)
         self.btn_conn.setEnabled(False)
-        for widget in (self.cmb_src, self.cmb_com, self.cmb_baud, self.btn_scan,
+        for widget in (self.cmb_src, self.cmb_frame, self.cmb_com, self.cmb_baud, self.btn_scan,
                        self.ed_udp_ip, self.ed_udp_port):
             widget.setEnabled(False)
         self.lbl_link.setText("链路: 正在切换设备模式并连接…")
@@ -608,7 +617,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self.btn_conn.setEnabled(True)
-        for widget in (self.cmb_src, self.cmb_com, self.cmb_baud, self.btn_scan,
+        for widget in (self.cmb_src, self.cmb_frame, self.cmb_com, self.cmb_baud, self.btn_scan,
                        self.ed_udp_ip, self.ed_udp_port):
             widget.setEnabled(True)
         self._update_connection_fields()
@@ -688,12 +697,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _install_source(self, src):
         """接管一个已启动的数据源：清旧缓冲、挂到波形区、按格式加标注。"""
         self.source = src
-        self._ever_connected = True  # 首次连接后放行波形绘制，断开也不再回到门控
         self._link_error = None
         self.mon.attach_receiver(src)
-        # v04 会话才在 CSV 里追加 group_id/opt_dt_us/slot_mask（交接 §4.5）。
-        # 由链路类型决定，不靠"收到第一帧再看"：先点记录后连接也不会漏列。
-        self.mon.trace_v04 = bool(getattr(src, "v04", False))
         self._set_paused(False)  # 新会话不能继承上次的暂停状态
         kind = getattr(src, "kind", "")
         title = self._base_title
@@ -722,6 +727,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         idx = self.cmb_src.findData(kind)
         if idx >= 0:
             self.cmb_src.setCurrentIndex(idx)
+        frame_index = self.cmb_frame.findData(getattr(src, "protocol", self.protocol))
+        if frame_index >= 0:
+            self.cmb_frame.setCurrentIndex(frame_index)
         com = getattr(src, "com", None) or getattr(getattr(src, "_rx", None), "port", None)
         if com:
             self.cmb_com.setCurrentText(str(com))
@@ -847,19 +855,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         base = (f"链路: {link}{extra} | 链路包 {pkts} 个 / {st.get('bytes', 0)} 字节 | "
                 f"解出帧 {frames} | {fps:.1f} Hz")
-        # 队列溢出丢的整包不进解析器，seq 看不到缺口 —— 必须并进丢包口径，
-        # 否则"3177 包只解出 43 帧、溢出 2126 包"现场仍报 0.0%（2026-12-08 实测）。
-        if hasattr(self.mon, "note_queue_dropped"):
-            self.mon.note_queue_dropped(st.get("queue_dropped_bytes", 0))
         requested_optical = getattr(getattr(self.source, "_rx", None), "optical_mode", "")
-        # 期望帧版本随请求模式变：SEQ/PAR=02（四板十槽），SEQ3/PAR3=03（三板七槽）。
-        # 用 != 3 一把尺子会把正确的 02 误报成"三板未运行"（2026-12-10 交接文档 §4.4）。
-        expected_version = int(getattr(getattr(self.source, "_rx", None),
-                                       "expected_version", 0) or 0)
         optical_status = str(st.get("optical_status_raw") or "").strip()
         if optical_status and optical_status != getattr(self, "_last_optical_status_log", ""):
             self._last_optical_status_log = optical_status
-            self._say("[FNIRS STATUS] " + optical_status, True)
+            self._say("[FNIRS STATUS] " + optical_status,
+                      "active=0" not in optical_status)
         optical_anchor = str(st.get("optical_anchor_raw") or "").strip()
         if optical_anchor and optical_anchor != getattr(self, "_last_optical_anchor_log", ""):
             self._last_optical_anchor_log = optical_anchor
@@ -868,18 +869,24 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if optical_time and optical_time != getattr(self, "_last_optical_time_log", ""):
             self._last_optical_time_log = optical_time
             self._say("[FNIRS TIME] " + optical_time, True)
+        optical_control = str(st.get("optical_control_raw") or "").strip()
+        if optical_control and optical_control != getattr(self, "_last_optical_control_log", ""):
+            self._last_optical_control_log = optical_control
+            self._say("[FNIRS CONTROL] " + optical_control,
+                      "fault_reason=0" in optical_control)
+        for field, label in (("optical_rdy_raw", "FNIRS RDY"),
+                             ("optical_bus_raw", "FNIRS BUS")):
+            detail = str(st.get(field) or "").strip()
+            cache = "_last_" + field + "_log"
+            if detail and detail != getattr(self, cache, ""):
+                setattr(self, cache, detail)
+                self._say(f"[{label}] {detail}", True)
         if link == "serial" and frames:
             version = int(st.get("fnirs_version") or 0)
             base += (f" | 光学 {requested_optical or '未请求'} / 帧版本 {version:02d}"
                      f" / 新光学帧 {int(st.get('fnirs_new_frames') or 0)}")
             if st.get("fnirs_phase_unlocked"):
-                if st.get("fnirs_sync_ok"):
-                    # 2026-12-10：I²C 竞态暂时不修，容差内的同步偏移放行照常显示。
-                    # 只报数值，不报"故障"；容差外的照样红字，别把两者混成一句。
-                    base += (f" | 光学相位偏移 {st.get('fnirs_sync_offset_us')} µs"
-                             f"（容差 {st.get('fnirs_sync_tolerance_us')} µs 内放行）")
-                else:
-                    base += " | ⚠ EEG/光学相位失锁"
+                base += " | ⚠ EEG/光学相位失锁"
         # 右下角链路行同步波形区状态栏的丢包口径，现场不用上下来回找。
         loss = self.mon.loss_text() if hasattr(self.mon, "loss_text") else "丢包率 --%"
         base += " | " + loss
@@ -916,10 +923,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         missed_drdy = st.get("mcu_missed_drdy")
         if missed_drdy is not None:
             base += f" | EEG DRDY 漏读 {missed_drdy}"
-        if (dropped is None or missed_drdy is None) and link in ("serial", "udp-eeg"):
-            # 交接 §5：控制串口不可用/没回包时，这些字段必须写"未查询"。
-            # 留空会被读成"没有丢样"，比不显示更糟。
-            base += " | 下位机状态 未查询"
         sraw = str(st.get("status_raw") or "").strip()
         if sraw:
             base += f" [状态回包: {sraw[:40]}]"
@@ -944,31 +947,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 base += f" | 端口不可达 {st['port_unreachable']}"
             if st.get("mcu_send_fail"):
                 base += f" | MCU 发送失败 {st['mcu_send_fail']}"
-        if st.get("v04"):
-            # 交接 §5：组发布率与每槽采样率必须分开显示，不能把 bit0 总计
-            # 叫作"fNIRS 采样率"——四板 SEQ 时那是约 400 组/s，每槽约 100/s。
-            gr = st.get("v04_group_rates") or {}
-            sr = st.get("v04_slot_rates") or []
-            base += (f" | v04 组 " + ",".join(f"{g:02X}:{v:g}/s"
-                                              for g, v in sorted(gr.items()))
-                     + f" | 槽采样 " + ",".join(f"{v:g}" for v in sr))
-            bad = st.get("v04_errors") or {}
-            if st.get("v04_bad_packets") or bad:
-                base += (f" | ⚠v04坏包 {st.get('v04_bad_packets', 0)}"
-                         + (f"({bad})" if bad else ""))
-            idle = st.get("v04_slot_idle_s") or []
-            stale = [(i + 1, v) for i, v in enumerate(idle)
-                     if isinstance(v, (int, float)) and v > 2.0]
-            if stale:
-                base += (" | ⚠槽" + ",".join(f"{i}:{v:g}s" for i, v in stale)
-                         + " 无新样本（屏幕保留旧点，非实时）")
-        # 交接 §5：FNIRS STATUS 的 invalid/overrun/i2c_errors/phase_faults/
-        # group_overwritten 拆成字段显示。抽不到的键不出现——"固件不报"和
-        # "报了 0"必须能分清，所以连 0 也照原样打出来。
-        counters = st.get("fnirs_counters") or {}
-        if counters:
-            base += " | 光学计数 " + " ".join(f"{k}={v}"
-                                              for k, v in sorted(counters.items()))
         # 帧头通道数与配置不符 = 切帧边界本身就是错的, 这种帧即使偶过 CRC 也不能用;
         # 不显示出来的话, 现场只会看到"有波形但是在乱跳", 查不到根因。
         hdr_bad = int(st.get("hdr_bad") or 0)
@@ -980,41 +958,37 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
-        elif (not st.get("v04") and requested_optical and expected_version
-              and frames >= 100 and int(st.get("fnirs_version") or 0) != expected_version):
-            seen_ver = int(st.get("fnirs_version") or 0)
-            # 版本 01 = 暗场/光学已停：说清楚"停了"，而不是让旧十槽曲线看着还在刷新。
-            # 这个字节是**光学模式版本**(01 暗场 / 02 十槽 / 03 三板七槽)，
-            # 原来写成"EEG 帧版本"会把人引到 EEG 上去查（2026-12-11 现场）。
-            what = ("光学已停止（暗场帧，帧版本 01），旧曲线不再更新"
-                    if seen_ver == 1 else f"光学尚未按 {requested_optical} 模式持续运行")
-            attempts = int(st.get("optical_restart_attempts") or 0)
-            rmsg = str(st.get("optical_restart_msg") or "").strip()
-            if attempts and rmsg:
-                retry = f"；{rmsg}"
-                if attempts >= 3 and "已确认" not in rmsg:
-                    retry += "（已达 3 次上限，不再自动重试，需下位机排查光路/LED 驱动）"
-            elif seen_ver == 1:
-                retry = "；看门狗正在准备重发光学启动"
-            else:
-                retry = ""
+        elif (requested_optical and int(st.get("optical_fallbacks") or 0) and
+              int(st.get("fnirs_version") or 0) == 1):
+            seq = st.get("optical_fallback_seq")
+            reason_match = re.search(r"\bfault_reason=(\d+)", optical_control)
+            reason = (f"；EEG 同步故障码 {reason_match.group(1)}"
+                      if reason_match else "")
+            latest = (f"；{optical_status}{reason}" if optical_status else
+                      "；正在读取停采后的 FNIRS STATUS")
             self.lbl_link.setText(
-                base + f"\n⚠ 光学帧版本 {seen_ver:02d}（期望 {expected_version:02d}）：{what}。"
-                + (f"FNIRS STATUS: {optical_status}" if optical_status else
-                   "状态查询已加密到每 8s 一次，等待回包") + retry)
+                base + f"\n⚠ 光学数据在 EEG 序号 {seq} 从 04 退到 01"
+                f"，EEG 仍在发送{latest}")
             self.lbl_link.setStyleSheet("color:#c25e00;")
-        elif (requested_optical and frames >= 1000
-              and int(st.get("fnirs_new_frames") or 0) == 0):
-            # 帧版本对得上、却没有新光学轮次：问题在 STATUS/LED/光路，不在解帧。
+        elif (requested_optical and frames >= 100 and
+              int(st.get("fnirs_version") or 0) !=
+              (4 if getattr(self.source, "protocol", "") == "fw04" and
+               requested_optical in ("SEQ", "PAR") else
+               2 if requested_optical in ("SEQ", "PAR") else 3)):
+            self.lbl_link.setText(
+                base + f"\n⚠ EEG 帧仍是版本 {int(st.get('fnirs_version') or 0):02d}；"
+                f"请核对 {requested_optical} 光学状态与所选帧格式。" +
+                (f"FNIRS STATUS: {optical_status}" if optical_status else
+                 "正在等待 FNIRS STATUS 诊断回包"))
+            self.lbl_link.setStyleSheet("color:#c25e00;")
+        elif (requested_optical and frames >= 1000 and
+              int(st.get("fnirs_new_frames") or 0) == 0):
             self.lbl_link.setText(base + "\n⚠ 已收到 EEG，但没有新光学轮次；检查 FNIRS STATUS、LED 设置与光学板连接")
             self.lbl_link.setStyleSheet("color:#c25e00;")
-        elif (requested_optical and st.get("fnirs_phase_unlocked")
-              and not st.get("fnirs_sync_ok")):
+        elif requested_optical in ("SEQ3", "PAR3") and st.get("fnirs_phase_unlocked"):
             self.lbl_link.setText(
-                base + "\n⚠ 光学继续采集，但 EEG/光学相位偏移超过容差 "
-                f"{st.get('fnirs_sync_tolerance_us')} µs"
-                f"（实测 {st.get('fnirs_sync_offset_us')} µs）；"
-                "数据按原名次保存，未做任何时间补偿")
+                base + "\n⚠ 三板七槽继续采集，但 EEG/光学相位超过 1 ms；"
+                "此数据只供试验，尚不满足同步验收")
             self.lbl_link.setStyleSheet("color:#c25e00;")
         elif hdr_bad:
             self.lbl_link.setText(base + "\n⚠ 帧头自报的通道数/版本/ratio 与上位机配置不一致 → "
@@ -1095,14 +1069,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self._log_link_diag(st, loss)
 
     def _tick_proxy(self):
-        # 首次启动、尚未点过"连接并采集"前不画波形，波形区保持空白
-        # （2026-12-11 用户要求）。连接过一次后 _ever_connected 恒为真，
-        # 之后断开/重连/等待数据都走原有逻辑，本门控不再干预。
-        # 只拦主窗口这一条绘制入口；独立 Monitor14（回放/验证）不受影响。
-        # 注意：门控只包住 mon._tick()，不能提前 return —— 否则自动充电这种
-        # 与绘制无关的状态机也被一起冻住（test_auto_charge 三个用例就是这么红的）。
-        if self._ever_connected:
-            self.mon._tick()
+        self.mon._tick()
         # 充电按钮已按用户要求移除；这里保留 getattr 只为兼容旧实例，
         # 自动充电状态由 _maybe_auto_charge_off() 按 BAT READ 判断。
         btn = getattr(self, "btn_charge", None)
@@ -1233,17 +1200,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             b.blockSignals(False)
 
     def _on_record(self, on):
-        from pathlib import Path
         self.mon._toggle_record(on)
         self.lbl_store.setText(self.mon.lbl_store.text())
-        # 现场多次出现“已结束记录但找不到文件”：状态栏只给了文件名。
-        # 录制结束时把完整保存路径写进日志和 tooltip，位置一眼可见、可直接复制。
-        path = getattr(self.mon, "_csv_path", None)
-        if path is not None:
-            full = str(Path(path).resolve())
-            self.lbl_store.setToolTip(full)
-            if not on:  # 停止=文件已落盘
-                self._say(f"[INFO] CSV 已保存: {full}", True)
         # 记录状态变化不许把正在后台运行的导出按钮重新点亮。
         self._set_export_state(self._export_busy(), None)
         self._say(("开始记录" if on else "停止记录") + ": " + self.mon.lbl_store.text(), True)
@@ -1467,8 +1425,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         from panels import FnirsMapPanel
         w = FnirsMapPanel(quality_fn=lambda: getattr(self.mon, "fnirs_quality", []))
         w.show(); self._wins.append(w)
-        return ("映射图已打开：CH1~CH10 对应数据 fNIRS1~fNIRS10，10 条通道一屏可见；"
-                "正式坐标未冻结时用甲方示意图 XZ 估算布局，界面标注为非验收；SNIRF 仍冻结")
+        return "映射图已打开（坐标待甲方填写时只显示通道口径，不画假布局）"
     def read_battery(self):
         """请求一次 BAT READ。串口/WiFi 都通过接收源自带的状态查询入口。"""
         rx = getattr(self.source, "_rx", None)
@@ -1747,21 +1704,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget(); w.setWindowTitle("工程测试")
         lay = QtWidgets.QVBoxLayout(w); lay.addWidget(TestPanel(send=_send)); w.show()
         self._wins.append(w); return "工程测试已打开（命令走当前链路）"
-    def _send_soft_marker(self, code: int = 3) -> str:
-        """波形窗「事件标记」按钮的下行出口：走**当前会话**链路，只发不让本地造事件。
-
-        与 soft_mark() 的差别：那个还会往 LSL 推一条本地事件（事件总线自己打的
-        时间戳），用在没有设备的演示链路上；这里要的是设备侧写进帧内 event_type
-        的那一条 —— CSV 的 event_type 列和 XDF 的 Markers 流都只认设备回写的值，
-        上位机自己插一条就和设备侧对不上，事后无法证明触发真的到了板子。
-        """
-        from commands import soft_marker
-        code = int(code)
-        # 设备号取波形窗最近一帧帧头里的 device_id（真机上是什么就发什么），
-        # 还没收到过帧才退回 1 —— 单设备场景下与帧头一致。
-        dev = int(getattr(self.mon, "_device_id", 1) or 1)
-        return self.send_command(soft_marker(dev, code), f"软标记 type={code}")
-
     def soft_mark(self):
         t, ts = self.events.soft_mark(); self.outlet.push_event(t)
         # 协议 §6.3：SOFT_MARKER 的载荷是 **1 字节事件类型(1~255)**，不是时间戳。
@@ -1803,16 +1745,13 @@ MainWindow = ClassicMainWindow
 
 
 def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
-         baud=None, auto_connect: bool = False):
+         baud=None):
     """source 为 None 时不产生任何数据；接上后按名字传参推给界面。
 
     start_error: 启动时链路打不开的原因。此时窗口照常打开、参数预填好，
                  让人在界面里改端口重试，而不是看到弹窗后程序消失。
     protocol: config/run.json 选的帧布局，界面"连接并采集"必须沿用，
               否则启动用 fw100、重连又变回 v1，现场 CRC 全错。
-    auto_connect: False(默认)=启动只预填参数不装源，等"连接并采集"按钮
-                  (2026-12-11 用户要求：打开上位机不直接显示数据)；
-                  True=保留旧"启动即连"行为。
     """
     app = QtWidgets.QApplication(sys.argv)
     w = ClassicMainWindow(protocol=protocol, baud=baud)
@@ -1822,7 +1761,7 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
     if start_error:
         w._say(f"[FAIL] 链路启动失败: {start_error}", False)
         w.show_link_error(start_error)
-    elif source is not None and auto_connect:
+    elif source is not None:
         try:
             source.start()          # 幂等: main() 里可能已经开过
         except Exception as e:      # noqa: BLE001 - 让窗口照开, 原因显示在链路栏
@@ -1830,10 +1769,6 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
             w.show_link_error(str(e))
         else:
             w._install_source(source)
-    elif source is not None:
-        # 默认路径：参数已预填，链路未打开、源未安装，波形区保持空白，
-        # 等用户点「连接并采集」(该按钮会按界面当前参数重建源并连接)。
-        w._say("参数已预填：选好链路与端口后点「连接并采集」开始采集")
     else:
         w._say("未接入数据源：选好类型与端口后点「连接并采集」")
     w.showMaximized()

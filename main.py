@@ -6,7 +6,7 @@
   python main.py --source=real --proto=tcp --port=5000     # 模组 TCP Client, 主动连本机
   python main.py --source=real --proto=tcp-client --host=192.168.4.1 --port=8080
                                                           # 模组 TCP Server, 本机主动连
-  python main.py --source=real --proto=serial --com=COM3 --baud=3000000 --protocol=fw100
+  python main.py --source=real --proto=serial --com=COM3 --baud=3000000 --protocol=fw04
                                                           # 默认: USART1 有线(100B AA55 二进制帧, 3M baud)
   python main.py --source=text --com=COM3 --baud=3000000    # Type-C 有线(ASCII 文本行, 如 FireWater)
   python main.py --source=text --replay=t.txt              # 文本文件回放(不碰串口)

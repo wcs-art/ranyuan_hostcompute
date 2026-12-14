@@ -296,12 +296,8 @@ def test_udp_battery_zero_is_flagged_but_not_hidden(win):
     assert any(t.startswith("[BAT!]") and "vbat=4170mV" in t for t in log), log
 
 
-def test_ui_reconnect_keeps_fw100_layout(win, monkeypatch):
-    """界面点「连接并采集」必须沿用 config 的 fw100，不能退回默认 v1(104B)。
-
-    现场证据：capture/field_main_test.bin 的 AA55 帧间距是 100 字节，
-    按 v1 的 104 字节切帧时 CRC 全错、解出帧为 0。
-    """
+def test_ui_reconnect_uses_selected_frame_format(win, monkeypatch):
+    """默认 v04；界面选择旧 100B 后，连接 worker 必须收到选择结果。"""
     import source
     import main_window
 
@@ -322,11 +318,12 @@ def test_ui_reconnect_keeps_fw100_layout(win, monkeypatch):
 
     monkeypatch.setattr(source, "make_source", fake_make_source)
 
-    # 1) 没传 protocol 时，默认值必须来自 source.py 的唯一定义，而不是界面里复制的常量
+    # 没传 protocol 时与 source.py 默认格式一致。
     main_window._ConnectionWorker("serial", "COM4", 921600, 5000, None).run()
-    assert seen["protocol"] == source.parse_argv([])["protocol"] == "fw100"
+    assert seen["protocol"] == source.parse_argv([])["protocol"] == "fw04"
+    assert win.cmb_frame.currentData() == "fw04"
 
-    # 2) main() 把 config/run.json 的 protocol 传进窗口后，_connect() 必须原样转给 worker
+    # 下拉框选择会覆盖启动配置。
     seen.clear()
 
     class _DummySignal:
@@ -342,7 +339,7 @@ def test_ui_reconnect_keeps_fw100_layout(win, monkeypatch):
             pass
 
     monkeypatch.setattr(main_window, "_ConnectionWorker", _RecorderWorker)
-    win.protocol = "fw100"
+    win.cmb_frame.setCurrentIndex(win.cmb_frame.findData("fw100"))
     win.cmb_src.setCurrentIndex(win.cmb_src.findData("serial"))
     win.cmb_com.addItem("COM4")
     win.cmb_com.setCurrentText("COM4")
