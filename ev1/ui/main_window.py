@@ -131,7 +131,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-15-v04diag]")
+                            "  [build 2026-12-15-v04retry]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -759,7 +759,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         rx = getattr(self.source, "_rx", None)
         if hasattr(rx, "drain_events"):
             for line in rx.drain_events():
-                self._say(line, "停流" not in line and "FAIL" not in line)
+                self._say(line, not any(word in line for word in
+                                        ("停流", "SEND FAIL", "WIFI FAIL", "RESET_PEER")))
 
     @staticmethod
     def _wifi_details(st):
@@ -767,7 +768,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if "recover_reason" not in d:
             return ""
         text = (f"固件最近恢复原因 {d['recover_reason']}({d['recover_text']})"
-                f" | 发送失败 {d['send_fail']} | 最近发送结果 {d['send_result']}"
+                f" | 握手时发送失败 {d['send_fail']} | 最近发送结果 {d['send_result']}"
                 f" | 握手时丢弃 {d['dropped']}")
         if "at_error" in d:
             text += (f" | AT错误 {d['at_error']} | 发送阶段 {d['send_phase']}"
@@ -812,6 +813,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                          ("crc_bad", "CRC错 {}"),
                          ("hdr_bad", "帧头不符 {}"),
                          ("mcu_dropped", "下位机丢包 {}"),
+                         ("fw_retry_ok", "固件重试成功 {}"),
+                         ("fw_wait_start", "固件等待续传 {}"),
+                         ("soft_resumes", "原端口恢复 {}"),
                          ("reconnects", "重连 {}")):
             if key == "queue_dropped" and udp:
                 continue                     # 上面已打

@@ -573,6 +573,13 @@ def _test_diagnostics(data):
     return fields
 
 
+# 保留启动时较长的等待。重连时，固件测试包退避共 550 ms，按新序号刷新期限。
+_RECOVERY_HELLO_S = 1.5
+_RECOVERY_START_S = 2.0
+_RESUME_AT_S = (1.0, 1.5)
+_REHANDSHAKE_S = 2.2
+
+
 class EspUdpReceiver(_ByteReceiver):
     """当前 ESP8285 固件：从同一本机 UDP 端口发 HELLO/START 并接收 v04 或 100B 批帧。"""
 
@@ -600,6 +607,11 @@ class EspUdpReceiver(_ByteReceiver):
         self.reconnects = 0
         self._epoch = 0
         self._stall = None
+        self._resume_attempts = 0
+        self._wait_start = threading.Event()
+        self._soft_resumes = 0
+        self._retry_successes = 0
+        self._wait_start_count = 0
         self._first_start = 0.0
         self._last_wall = None
         self._diag = {}
@@ -626,6 +638,14 @@ class EspUdpReceiver(_ByteReceiver):
     def _event(self, event, message="", **data):
         """只落盘控制与故障事件。数据包内容仅保存握手包，不写 EEG 样本。"""
         when = datetime.now().astimezone()
+        # 串口读线程只传递信号。所有恢复命令由原 UDP 线程、原端口发出。
+        if event == "firmware":
+            if message.startswith("ESP8285 UDP WAIT_START "):
+                self._wait_start_count += 1
+                if self._streaming:
+                    self._wait_start.set()
+            elif message.startswith("ESP8285 UDP RETRY_OK "):
+                self._retry_successes += 1
         if message:
             self._events.append(f"[WIFI {when:%H:%M:%S}.{when.microsecond//1000:03}] {message}")
         if self.diag_path is None:
@@ -649,19 +669,27 @@ class EspUdpReceiver(_ByteReceiver):
             yield self._events.popleft()
 
     def _check_idle(self, now):
-        if not self._streaming:
+        if not self.running or not self._streaming:
             return
         quiet = now - self._last_eeg
-        if quiet >= 1.0 and self._stall is None:
+        requested = self._wait_start.is_set()
+        if self._stall is None and (requested or quiet >= _RESUME_AT_S[0]):
             self._stall = self._last_eeg
             self._event("stall", f"停流 {quiet:.3f}s，未收到 EEG 数据包",
-                        last_packet=self._last_wall, idle_s=round(quiet, 6))
-            # START 在 STREAM 状态不会重置固件队列。仅停流时试一次，不周期发 ACK。
+                        last_packet=self._last_wall, idle_s=round(quiet, 6),
+                        firmware_wait_start=requested)
             self.phase = "等待 START 恢复"
-            if quiet < 3.0:
-                self._event("resume_attempt", command="START")
-                self._send(b"START")
-        if quiet >= 3.0:
+        if requested:
+            self._wait_start.clear()
+        # STREAM 中固件忽略 START，不触碰在途包。只在限次恢复无效后才用 HELLO。
+        if (self._stall is not None and quiet < _REHANDSHAKE_S and
+                self._resume_attempts < len(_RESUME_AT_S) and
+                (requested or quiet >= _RESUME_AT_S[self._resume_attempts])):
+            self._resume_attempts += 1
+            self._event("resume_attempt", f"原端口重发 START #{self._resume_attempts}",
+                        command="START", idle_s=round(quiet, 6))
+            self._send(b"START")
+        if quiet >= _REHANDSHAKE_S:
             self.reconnects += 1
             self._event("reconnect", f"停流 {quiet:.3f}s，重新握手 #{self.reconnects}",
                         last_packet=self._last_wall, idle_s=round(quiet, 6))
@@ -749,6 +777,9 @@ class EspUdpReceiver(_ByteReceiver):
         # 仅首次连接和流中断后的新一轮握手清空旧序号。
         if reset_tests:
             self._epoch += 1
+            self._wait_start.clear()
+            if self._stall is None:
+                self._resume_attempts = 0
             self._first_start = 0.0
             self._diag = {}
             self.last_dropped = self.last_send_fail = None
@@ -801,20 +832,26 @@ class EspUdpReceiver(_ByteReceiver):
         if self.status_probe is not None:
             self.status_probe.start()
 
+    def _advance_handshake(self, now):
+        """正常启动保留原宽限期，停流恢复按握手进度重发。"""
+        recovering = self._stall is not None
+        hello_s = _RECOVERY_HELLO_S if recovering else 5.0
+        start_s = _RECOVERY_START_S if recovering else 6.0
+        if (len(self.test_sequences) < 10 and
+                now - max(self._last_hello, self._last_test_rx) >= hello_s):
+            self._hello()
+        elif len(self.test_sequences) == 10 and not self._streaming:
+            if self._first_start and now - self._first_start >= start_s:
+                self._event("start_timeout", f"START 后 {start_s:g}s 无首包，重新握手")
+                self._hello(reset_tests=True)
+            elif now - self._last_start >= (0.5 if recovering else 1.0):
+                self._start_stream()
+
     def _loop(self) -> None:
         sk = self._sk
         while self.running:
             now = time.monotonic()
-            # 固件逐个发送测试包，发送过程可能超过 5 秒；有新序号到达就等待。
-            if (len(self.test_sequences) < 10 and
-                    now - max(self._last_hello, self._last_test_rx) >= 5.0):
-                self._hello()
-            elif len(self.test_sequences) == 10 and not self._streaming:
-                if self._first_start and now - self._first_start >= 6.0:
-                    self._event("start_timeout", "START 后 6s 无首包，重新握手")
-                    self._hello(reset_tests=True)
-                elif now - self._last_start >= 1.0:
-                    self._start_stream()
+            self._advance_handshake(now)
             try:
                 data, addr = sk.recvfrom(self.bufsize)
             except socket.timeout:
@@ -868,12 +905,18 @@ class EspUdpReceiver(_ByteReceiver):
         now = time.monotonic()
         if self._stall is not None:
             duration = now - self._stall
-            self._event("resume", f"数据包恢复，间隔 {duration:.3f}s",
+            direct = self._streaming
+            if direct:
+                self._soft_resumes += 1
+            method = "原端口恢复" if direct else "重新握手恢复"
+            self._event("resume", f"数据包恢复，间隔 {duration:.3f}s（{method}）",
                         last_packet=self._last_wall, gap_s=round(duration, 6),
+                        start_attempts=self._resume_attempts, direct=direct,
                         last_handshake=self._diag)
             self._stall = None
         elif not self._streaming:
             self._event("first_packet")
+        self._resume_attempts = 0
         self._streaming = True
         self.phase = "接收 EEG"
         self._last_eeg = now
@@ -891,6 +934,9 @@ class EspUdpReceiver(_ByteReceiver):
                      "foreign_packets": self.foreign_packets,
                      "port_unreachable": self.port_unreachable,
                      "reconnects": self.reconnects,
+                     "soft_resumes": self._soft_resumes,
+                     "fw_retry_ok": self._retry_successes,
+                     "fw_wait_start": self._wait_start_count,
                      "wifi_diag": self._diag, "wifi_log_error": self._log_error,
                      "stall_s": time.monotonic() - self._stall if self._stall is not None else 0.0,
                      "nack_sent": self.nack_sent,
