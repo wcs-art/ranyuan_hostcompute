@@ -234,6 +234,8 @@ class _IntegerTimeAxis(pg.AxisItem):
         if first > last:
             return []                      # 窗宽 <1s：无整数秒，隐藏刻度
         step = max(1, int(math.ceil((hi - lo) / max(1, size / 60))))
+        # 固定在整数秒网格上。窗口滑过一秒时，不重新排整组长窗刻度。
+        first += (-first) % step
         vals = list(range(first, last + 1, step))
         return [(step, vals)]
 
@@ -241,19 +243,7 @@ class _IntegerTimeAxis(pg.AxisItem):
         return ["%d" % int(round(v * scale)) for v in values]
 
     def generateDrawSpecs(self, p):
-        """把被 pyqtgraph 裁掉的两端刻度文字夹回轴内，尤其是初始的 "0"。
-
-        `AxisItem.generateDrawSpecs` 末尾有 `if not br.contains(rect): continue`
-        （pyqtgraph AxisItem.py:1242-1244）：标签矩形只要有一角超出轴自身范围，
-        整块就不画。X 轴视图从 0 起时，"0" 的矩形左边界是 `0 - 字宽/2`
-        （同文件 :1236），右端最后一个刻度同理越界 —— 两端必然被裁，
-        于是初始 0~10 s 上永远看不到 0 和右端那个数。刻度数据在 tickValues
-        里一直有，字是在绘制阶段被扔掉的。
-
-        这里只补"档位第一/最后一个值恰好落在视图端点、但文字没画出来"的那两个：
-        矩形贴到轴内 0 像素、文字相应左/右对齐，两端数字因此完整可见。
-        刻度位置、滚轮倍率、整数秒档位一律不动。
-        """
+        """让端点标签居中跟随刻度，由 AxisItem 的绘制裁剪处理边缘。"""
         axisSpec, tickSpecs, textSpecs = super().generateDrawSpecs(p)
         try:
             if self.orientation != 'bottom' or not textSpecs:
@@ -262,10 +252,14 @@ class _IntegerTimeAxis(pg.AxisItem):
             if not (v1 > v0):
                 return axisSpec, tickSpecs, textSpecs
             br = self.boundingRect()
-            w_axis = float(br.width())
-            if w_axis <= 1.0:
+            bounds = self.mapRectFromParent(self.geometry())
+            w_axis = float(bounds.width())
+            left = self.mapToDevice(bounds.topLeft() - QtCore.QPointF(1, 0))
+            right = self.mapToDevice(bounds.topRight() + QtCore.QPointF(1, 0))
+            if w_axis <= 1.0 or left is None or right is None:
                 return axisSpec, tickSpecs, textSpecs
-            levels = self.tickValues(v0, v1, w_axis)
+            delta = right - left
+            levels = self.tickValues(v0, v1, math.hypot(delta.x(), delta.y()))
             if not levels:
                 return axisSpec, tickSpecs, textSpecs
             spacing, vals = levels[0]
@@ -274,13 +268,7 @@ class _IntegerTimeAxis(pg.AxisItem):
                 return axisSpec, tickSpecs, textSpecs
             drawn = {str(s).strip() for _r, _f, s in textSpecs}
             ref = textSpecs[0][0]          # 借用同轴其它标签的行高/基线
-            tol = 1e-9 * max(1.0, v1 - v0, abs(v0), abs(v1))
-            cand = []
-            if abs(vals[0] - v0) <= tol:        # 第一个刻度就在左端点上
-                cand.append((vals[0], 'left'))
-            if abs(vals[-1] - v1) <= tol:       # 最后一个刻度就在右端点上
-                cand.append((vals[-1], 'right'))
-            for val, side in cand:
+            for val in (vals[0], vals[-1]):
                 txt = self.tickStrings([val],
                                        self.autoSIPrefixScale * self.scale,
                                        spacing)[0]
@@ -289,17 +277,14 @@ class _IntegerTimeAxis(pg.AxisItem):
                 tw = float(p.boundingRect(QtCore.QRectF(0, 0, 100, 100),
                                           QtCore.Qt.AlignmentFlag.AlignCenter,
                                           txt).width())
-                if side == 'left':
-                    rect = QtCore.QRectF(0.0, ref.top(), tw, ref.height())
-                    flags = (QtCore.Qt.AlignmentFlag.AlignLeft
-                             | QtCore.Qt.AlignmentFlag.AlignTop
-                             | QtCore.Qt.TextFlag.TextDontClip)
-                else:
-                    rect = QtCore.QRectF(w_axis - tw, ref.top(), tw, ref.height())
-                    flags = (QtCore.Qt.AlignmentFlag.AlignRight
-                             | QtCore.Qt.AlignmentFlag.AlignTop
-                             | QtCore.Qt.TextFlag.TextDontClip)
-                if not br.contains(rect):
+                x = (val - v0) * w_axis / (v1 - v0) - tw / 2
+                if br.left() <= x and x + tw <= br.right():
+                    continue  # 轴内标签由 pyqtgraph 的密度规则决定。
+                rect = QtCore.QRectF(x, ref.top(), tw, ref.height())
+                flags = (QtCore.Qt.AlignmentFlag.AlignHCenter
+                         | QtCore.Qt.AlignmentFlag.AlignTop
+                         | QtCore.Qt.TextFlag.TextDontClip)
+                if not br.intersects(rect):
                     continue
                 textSpecs.append((rect, flags, txt))
                 drawn.add(txt.strip())
