@@ -228,6 +228,12 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
         if capture is not None:
             capture.extend(chunk)
         total_bytes += len(chunk)
+        if command == "STATUS" and b"ERR UNKNOWN COMMAND" in received:
+            return bytes(received)
+        if command in ("RUN UART", "RUN UDP", "STOP", "STATUS"):
+            err = re.search(rb"ERR (?:RUN|STOP|BUSY|CHARGE LOCK|DEVICE|UNKNOWN)[^\r\n]*\r?\n", received)
+            if err:
+                raise LinkError(f"{command}: {err.group().decode('ascii', 'replace').strip()}")
         if (expected in received if isinstance(expected, bytes)
                 else expected.search(received) is not None):
             return bytes(received)
@@ -288,9 +294,9 @@ def _save_device_ids(mapping: dict[str, int]) -> None:
 
 
 def _assign_device_id(ser, capture: Optional[bytearray] = None,
-                      reset: bool = True) -> tuple[str, int]:
+                      reset: bool = True, reuse_id: bool = False) -> tuple[str, int]:
     """Identify a board, assign its stable 1..8 slot, and require firmware ACK."""
-    pattern = re.compile(rb"DEVICE UID ([0-9A-Fa-f]{24}) id=[0-8]\r?\n")
+    pattern = re.compile(rb"DEVICE UID ([0-9A-Fa-f]{24}) id=([0-8])\r?\n")
     raw = _send_eeg_command(ser, "DEVICE UID", pattern, 3.0,
                             capture=capture, reset=reset)
     found = pattern.search(raw)
@@ -299,9 +305,10 @@ def _assign_device_id(ser, capture: Optional[bytearray] = None,
     uid = found.group(1).decode("ascii").upper()
     with _device_id_lock:
         slot, mapping = _device_id_for_uid(uid)
-        _send_eeg_command(ser, f"DEVICE ID SET {slot}",
-                          f"OK DEVICE ID id={slot}\r\n".encode("ascii"), 3.0,
-                          capture=capture, reset=reset)
+        if not reuse_id or int(found.group(2)) != slot:
+            _send_eeg_command(ser, f"DEVICE ID SET {slot}",
+                              f"OK DEVICE ID id={slot}\r\n".encode("ascii"), 3.0,
+                              capture=capture, reset=reset)
         _save_device_ids(mapping)
     return uid, slot
 
@@ -350,7 +357,57 @@ def _wait_for_command_ready(ser, observed: bytes, capture: bytearray,
                     f"请检查固件是否完成启动（日志尾部: {bytes(trace[-160:])!r}）")
 
 
-def request_eeg_udp_mode(com: str, baud: int) -> None:
+_RUN_UART = b"OK RUN UART EEG=1000 FNIRS=SEQ FRAME=04 SYNC=OK"
+_RUN_UDP = b"OK RUN UDP EEG=1000 FNIRS=SEQ FRAME=04 SYNC=OK WAIT HELLO/START"
+_STOP_IDLE = b"OK STOP IDLE"
+
+
+def _run_profile(cfg):
+    return (cfg.get("optical_mode") == "SEQ" and
+            int(cfg.get("eeg_rate_hz") or 1000) == 1000 and
+            int(cfg.get("eeg_channels") or 4) == 4 and
+            float(cfg.get("eeg_gain") or 24) == 24 and
+            cfg.get("optical_led_codes") == [[25, 25]] * 4)
+
+
+def _quick_run(ser, output, pre=b""):
+    """仅旧固件明确不支持 STATUS 时退回旧协议，RUN 失败不得重复开流。"""
+    if _boot_log_offset(pre) >= 0:
+        _wait_for_command_ready(ser, pre, bytearray())
+    pattern = re.compile(rb"STATE=(\w+) [^\r\n]*lock=(\d+)[^\r\n]*v04=\d+\r?\n")
+    reply = _send_eeg_command(ser, "STATUS", pattern, 2.0)
+    state = pattern.search(reply)
+    if not state:
+        return None
+    if state[2] != b"0":
+        raise ChargeLockError("充电锁生效，请确认停充后再连接 (CHARGE OFF)")
+    if state[1] == b"TEST":
+        raise LinkError("设备正在自检，请等自检完成后连接")
+    if state[1] != b"IDLE":
+        _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
+    uid, slot = _assign_device_id(ser, reuse_id=True)
+    _send_eeg_command(ser, f"TIME SYNC {time.time_ns() // 1000000}", b"OK TIME SYNC", 3.0)
+    capture = bytearray()
+    udp = output == "UDP"
+    try:
+        _send_eeg_command(ser, "RUN " + output, _RUN_UDP if udp else _RUN_UART,
+                          30.0 if udp else 8.0, capture=capture)
+    except CommandTimeoutError as exc:
+        try:
+            _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
+        except Exception as stop_error:
+            raise LinkError(f"{exc}；停采也未确认: {stop_error}") from exc
+        raise
+    return uid, slot, bytes(capture)
+
+
+def stop_run_udp(com, baud):
+    # 网络 STOP 只停发包。状态串口释放后再确认光学和 EEG 都进入待机。
+    with _open_serial_handle(com, baud) as ser:
+        _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
+
+
+def request_eeg_udp_mode(com: str, baud: int, prefer_run=False) -> bool:
     """临时占用控制串口，确认切到 UDP 后立即释放，供无线接收器使用。"""
     try:
         import serial
@@ -358,16 +415,20 @@ def request_eeg_udp_mode(com: str, baud: int) -> None:
         raise LinkError("切换 UDP 模式需要 pyserial，请安装 pyserial") from exc
     try:
         with serial.Serial(com, baud, timeout=0.2, write_timeout=2) as ser:
+            if prefer_run and _run_profile(contract.load_run_config()):
+                if _quick_run(ser, "UDP") is not None:
+                    return True
             _start_eeg_with_charge_unlock(ser, "EEG OUTPUT UART",
                                           b"OK EEG OUTPUT UART result=0", 8.0)
             _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF", 3.0)
             _assign_device_id(ser)
             _start_eeg_with_charge_unlock(
                 ser, "EEG OUTPUT UDP", b"OK EEG OUTPUT UDP result=0", 8.0)
+            return False
     except LinkError:
         raise
     except Exception as exc:
-        raise LinkError(f"控制串口 {com} 无法发送 EEG OUTPUT UDP: {exc}") from exc
+        raise LinkError(f"控制串口 {com} 无法启动 UDP: {exc}") from exc
 
 
 class _ByteReceiver:
@@ -485,7 +546,7 @@ class UdpReceiver(_ByteReceiver):
 
 
 class EspUdpReceiver(_ByteReceiver):
-    """当前 ESP8285 固件：从同一本机 UDP 端口发 HELLO/START 并接收 100B 批帧。"""
+    """当前 ESP8285 固件：从同一本机 UDP 端口发 HELLO/START 并接收 v04 或 100B 批帧。"""
 
     kind = "udp-eeg"
 
@@ -693,14 +754,16 @@ class EspUdpReceiver(_ByteReceiver):
         if len(self.test_sequences) < 10:
             self.invalid_packets += 1
             return
-        if len(data) < 100 or len(data) % 100 or data[:2] != b"\xAA\x55":
+        # v04 每帧长度不同，交给共用切帧器逐帧检查长度与 CRC。
+        v04 = len(data) >= 43 and data[3] == 4
+        if data[:2] != b"\xAA\x55" or (not v04 and (len(data) < 100 or len(data) % 100)):
             self.invalid_packets += 1
             return
         self._streaming = True
         self.phase = "接收 EEG"
         self._last_eeg = time.monotonic()
         self.error = None
-        self._push(data)  # 一包可包含 1～10 个完整帧；后续统一走 fw100 CRC 解包。
+        self._push(data)  # 一包可包含 1～10 个完整帧；后续按版本做 CRC 解包。
 
     def stats(self) -> dict:
         info = super().stats()
@@ -981,6 +1044,9 @@ class SerialReceiver(_ByteReceiver):
         optical_mode = str(run_config.get("optical_mode") or "").strip().upper()
         if optical_mode not in ("", "SEQ", "PAR", "SEQ3", "PAR3"):
             raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ、PAR、SEQ3 或 PAR3")
+        self.prefer_run = False
+        self._run_profile = _run_profile(run_config)
+        self.quick_run = False
         self.optical_mode = optical_mode
         self.eeg_rate_hz = int(run_config.get("eeg_rate_hz") or 1000)
         if self.eeg_rate_hz not in (250, 500, 1000):
@@ -1111,7 +1177,8 @@ class SerialReceiver(_ByteReceiver):
                 raise LinkError(f"串口 {self.com} 已断开，{command} 未发送")
             self._text_waiter = waiter
             try:
-                ser.reset_input_buffer()
+                if command != "STOP":
+                    ser.reset_input_buffer()
                 _write_serial_command(ser, command)
             except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
                 self._text_waiter = None
@@ -1127,6 +1194,8 @@ class SerialReceiver(_ByteReceiver):
                 if (expected in received if isinstance(expected, bytes)
                         else expected.search(received) is not None):
                     return True, f"{command} 已确认", bytes(received)
+                if self.quick_run and (b"ERR RUN" in received or b"ERR STOP" in received):
+                    return False, f"{command} 失败: {bytes(received[-160:])!r}", bytes(received)
                 if (b"blocked by charge lock" in received
                         or b"ERR EEG UART" in received):
                     return False, f"{command} 被固件拒绝（充电禁传未解除）", bytes(received)
@@ -1144,6 +1213,9 @@ class SerialReceiver(_ByteReceiver):
         必须再发一条命令。若回包仍报充电禁传，先确认 CHARGE OFF 应用成功再重试一次，
         不让波形卡在"已停充却没数据"。
         """
+        if self.quick_run:
+            ok, msg, _ = self._text_transaction("RUN UART", _RUN_UART, 8.0)
+            return ok, msg
         ok, msg, raw = self._text_transaction(
             "EEG UART ON", b"OK EEG UART ON", timeout_s)
         if ok:
@@ -1195,6 +1267,14 @@ class SerialReceiver(_ByteReceiver):
         ser = _open_serial_handle(self.com, self.baud)
         try:
             pre, frame_head = self._probe_stream(ser)
+            self.quick_run = False
+            if self.prefer_run and self._run_profile:
+                result = _quick_run(ser, "UART", pre)
+                if result is not None:
+                    self.device_uid, self.device_id, self._pre_bytes = result
+                    self.quick_run = True
+                    self.mode_note = f"RUN UART 已同步，设备 {self.device_id}，1000 Hz 四板 SEQ v04"
+                    return ser
             self._pre_bytes = pre
             probe_size = len(pre)
             streaming = pre.count(frame_head) >= 2
@@ -1293,8 +1373,9 @@ class SerialReceiver(_ByteReceiver):
         if pre:
             self._consume_bytes(pre)  # 探测窗口里夹进来的状态回包照常解析
             self._push(pre)           # 探测读走的帧原样入队, 一帧不丢
-        threading.Thread(target=self._supervise, args=(self._ser,),
-                         daemon=True, name="serial-rx").start()
+        self._serial_thread = threading.Thread(target=self._supervise, args=(self._ser,),
+                                               daemon=True, name="serial-rx")
+        self._serial_thread.start()
 
     def _consume_bytes(self, d: bytes) -> None:
         """从混有 AA55 帧的字节流里摘出 ASCII 状态回包。"""
@@ -1497,6 +1578,10 @@ class SerialReceiver(_ByteReceiver):
                 self.optical_status_updated_at = 0.0
                 self._optical_status_tail = b""
                 self._optical_status_requested.clear()
+                pre, self._pre_bytes = self._pre_bytes, b""
+                if pre:
+                    self._consume_bytes(pre)
+                    self._push(pre)
                 break
 
     def request_battery(self) -> None:
@@ -1532,10 +1617,11 @@ class SerialReceiver(_ByteReceiver):
         if self.running and self._ser is not None:
             try:
                 ok, msg, _ = self._text_transaction(
-                    "EEG UART OFF", b"OK EEG UART OFF", 2.0)
+                    "STOP" if self.quick_run else "EEG UART OFF",
+                    _STOP_IDLE if self.quick_run else b"OK EEG UART OFF", 3.0)
                 if not ok:
                     stop_error = msg
-                elif self.optical_mode:
+                elif self.optical_mode and not self.quick_run:
                     deadline = time.monotonic() + 3.0
                     while time.monotonic() < deadline:
                         ok, msg, reply = self._text_transaction(
@@ -1564,6 +1650,9 @@ class SerialReceiver(_ByteReceiver):
                     ser.close()
                 except Exception:  # noqa: BLE001
                     pass
+        thread = getattr(self, "_serial_thread", None)
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=0.5)
         if stop_error:
             raise LinkError(f"串口已释放，但固件停流未确认：{stop_error}")
 
@@ -1600,8 +1689,9 @@ class StatusSerialProbe(_ByteReceiver):
             return
         self.running = True
         self.error = None
-        threading.Thread(target=self._supervise, daemon=True,
-                         name="serial-status").start()
+        self._thread = threading.Thread(target=self._supervise, daemon=True,
+                                        name="serial-status")
+        self._thread.start()
 
     def _supervise(self) -> None:
         while self.running:
@@ -1687,6 +1777,9 @@ class StatusSerialProbe(_ByteReceiver):
 
     def stop(self) -> None:
         super().stop()
+        thread = getattr(self, "_thread", None)
+        if thread:
+            thread.join(timeout=2.0)
 
 
 def make_receiver(proto: str = "udp", port: int = 5000, host: str = "0.0.0.0",

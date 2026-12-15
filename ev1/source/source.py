@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import random
+import threading
+import queue
 import time
 from pathlib import Path
 from typing import Optional, Union
@@ -435,6 +437,14 @@ class RealSource(Source):
                                  target_ip=target_ip)
         self._buf = bytearray()
         self._v04_assembler = device_frame.V04RoundAssembler()
+        self._decoder = None
+        self._halt = threading.Event()
+        self._batches = queue.Queue(maxsize=128)
+        self._tail = []
+        self._decode_error = None
+        self.quick_udp = False
+        if proto == "serial":
+            self._rx.prefer_run = self.protocol == "fw04"
         self._dump = RawDumper(raw_dump) if raw_dump else None
         self.n_frames = 0
         self.n_crc_bad = 0
@@ -458,15 +468,78 @@ class RealSource(Source):
     def start(self) -> None:
         self._rx.start()
 
+    def enable_background_decode(self):
+        """Qt 专用。API 和离线测试仍可同步调用 poll_frames。"""
+        if self._decoder is not None or not getattr(self._rx, "running", False):
+            return
+        self._halt.clear()
+        self._decode_error = None
+        self._decoder = threading.Thread(target=self._decode_loop, daemon=True,
+                                         name="frame-decoder")
+        self._decoder.start()
+
+    def _decode_loop(self):
+        try:
+            while not self._halt.is_set():
+                batch = self._decode()
+                if batch:
+                    while not self._halt.is_set():
+                        try:
+                            self._batches.put(batch, timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+                    else:
+                        # 退出时满队列不能阻塞 join，也不能丢刚解出的一批。
+                        self._tail.extend(batch)
+                self._halt.wait(0.005)
+        except Exception as exc:
+            self._decode_error = str(exc)
+            self._rx.error = "解帧失败: " + str(exc)
+
     def stop(self) -> None:
         try:
             self._rx.stop()
         finally:
+            self._halt.set()
+            if self._decoder is not None:
+                self._decoder.join()
+                self._decoder = None
+                # 串口确认 STOP 期间仍可能收到末尾数据。先排空，再关闭原始文件。
+                if not self._decode_error:
+                    try:
+                        self._tail.extend(self._decode())
+                    except Exception as exc:
+                        self._decode_error = str(exc)
             if self._dump:
                 self._dump.close()
                 self._dump = None
+            if self.quick_udp:
+                from receivers import stop_run_udp
+                self.quick_udp = False
+                stop_run_udp(self.com, self.baud)
 
     def poll_frames(self) -> list[dict]:
+        if self._decoder is None:
+            frames = []
+            while not self._batches.empty():
+                frames.extend(self._batches.get_nowait())
+            frames.extend(self._tail)
+            self._tail.clear()
+            if self._decode_error and not frames:
+                raise RuntimeError(self._decode_error)
+            return frames or self._decode()
+        frames = []
+        while len(frames) < 96:
+            try:
+                frames.extend(self._batches.get_nowait())
+            except queue.Empty:
+                break
+        if self._decode_error and not frames:
+            raise RuntimeError(self._decode_error)
+        return frames
+
+    def _decode(self) -> list[dict]:
         while True:
             chunk = self._rx.pop()
             if chunk is None:
@@ -474,6 +547,8 @@ class RealSource(Source):
             if self._dump:
                 self._dump.write(chunk)
             self._buf += chunk
+            if self._decoder is not None and len(self._buf) >= 4096:
+                break
         frames = []
         for df in parse_stream(self._buf):
             if not df.crc_ok:
@@ -540,7 +615,7 @@ class RealSource(Source):
         注意这里不把值凑到 1000：设备真发多少就显示多少。要改变真实采样率
         是下位机固件的事, 上位机只能准确测量, 不能伪造帧或抹平抖动。
         """
-        if self._first_dev_seq is not None:
+        if self._first_dev_seq is not None and self._last_dev_seq is not None:
             seq_span = (self._last_dev_seq - self._first_dev_seq) & 0xFFFFFFFF
             tick_span = (self._last_dev_tick - self._first_dev_tick) & 0xFFFFFFFF
             if seq_span and tick_span:
@@ -554,6 +629,7 @@ class RealSource(Source):
         d = self._rx.stats()
         d.update({
             "frames": self.n_frames,
+            "pending_batches": self._batches.qsize(),
             "crc_bad": self.n_crc_bad,
             "hdr_bad": self.n_hdr_bad,
             "fnirs_version": self.fnirs_version_seen,

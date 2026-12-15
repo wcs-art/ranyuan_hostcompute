@@ -290,12 +290,20 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
     不传则暂用设备时间戳换算, 并置 0 起点 —— 这属于未完成的时间映射, 见 clock_mapper。
     """
     ts = getattr(df, "timestamp_ms", 0)
-    v04 = bool(getattr(df, "v04", False))
+    # 串口 04 经 V04RoundAssembler 后是十槽列表；无线 04 则是按 slot_mask
+    # 排列的紧凑列表。两条路径须先区分，才能正确交给同一个波形入口。
+    serial_v04 = (bool(getattr(df, "fw100", False)) and
+                  int(getattr(df, "proto_ver", 0)) == 4)
+    v04 = serial_v04 or bool(getattr(df, "v04", False))
     fnirs_version = (4 if v04 else
                      (int(getattr(df, "proto_ver", 0))
                       if getattr(df, "fw100", False) else 0))
     compact = [list(ch) for ch in (getattr(df, "fnirs_raw", []) or [])]
-    if v04:
+    if serial_v04:
+        fnirs_raw = compact
+        slots = (tuple(range(N_FNIRS))
+                 if int(getattr(df, "flags", 0)) & 1 else ())
+    elif v04:
         # v04 的 fnirs_raw 是"本组槽"的紧凑列表；展开到 10 槽定长形状时，
         # 未在新组里出现的槽写 None（不是 0）——真实 ADC 码 0 是合法样本，
         # 用 0 填缺席槽会把"没测到"伪装成"测到 0"。
@@ -306,6 +314,7 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
                 fnirs_raw[s] = compact[i]
     else:
         fnirs_raw = compact
+        slots = ()
     if fnirs_version == 3:
         # 三板试验协议只有槽 1..7；即使异常固件写入后三槽也不交给显示/导出。
         for slot in range(7, min(10, len(fnirs_raw))):
@@ -324,9 +333,9 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
         fnirs_version=fnirs_version,
         fnirs_new=bool(getattr(df, "flags", 0) & 1),
         v04=v04,
-        group_id=int(getattr(df, "group_id", 0) or 0) if v04 else 0,
+        group_id=int(getattr(df, "group_id", getattr(df, "fnirs_group_id", 0)) or 0) if v04 else 0,
         opt_dt_us=int(getattr(df, "opt_dt_us", 0) or 0) if v04 else 0,
-        slot_mask=tuple(int(s) for s in (getattr(df, "slot_mask", ()) or ())) if v04 else (),
+        slot_mask=slots,
     )
 
 

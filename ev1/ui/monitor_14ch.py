@@ -4,6 +4,8 @@ import sys, time, math, numpy as np
 from collections import deque
 from PyQt5 import QtWidgets, QtCore, QtGui
 import pyqtgraph as pg
+# 启动时载入 SciPy，避免第一批样本触发耗时导入而占住 Qt 事件循环。
+from band_power import StateMetrics
 
 import contract   # _rec_row 依赖它; 缺失时 NameError 会被 _tick 的 except 吞掉,
                   # 表现为"点开始记录后一行都写不出来, 界面却毫无提示"。
@@ -38,9 +40,44 @@ AUTO_GLITCH_X = 4.0
 AUTO_PAD = 1.05
 #: 量程下限, 防止纯噪声被放大成满屏（那不是"浮动", 是没有信号）
 AUTO_MIN_SCALE = 10.0
-#: 单张图最多画的点数。缓冲能留 150 s（500 Hz 下 7.5 万点），
-#: 缩到全程时 14 张图各 7.5 万点会把 40 ms 的重绘节拍拖垮，超了就等间隔抽稀。
 MAX_DRAW = 20000
+
+
+def peak_envelope(x, y, pixels):
+    """按像素分桶，保留峰谷的实际时间、首尾和缺口。"""
+    bins = min(MAX_DRAW // 3 - 2, max(256, int(pixels)))
+    if len(y) <= max(5000, bins * 3):
+        return x, y
+    width = (len(y) - 2) // bins
+    stop = 1 + width * bins
+    rows = y[1:stop].reshape(bins, width)
+    offsets = 1 + np.arange(bins) * width
+    finite = np.isfinite(rows)
+    if finite.all():
+        lo, hi = rows.argmin(1), rows.argmax(1)
+        idx = np.column_stack((np.minimum(lo, hi) + offsets,
+                               np.maximum(lo, hi) + offsets)).ravel()
+    else:
+        lo = np.where(finite, rows, np.inf).argmin(1)
+        hi = np.where(finite, rows, -np.inf).argmax(1)
+        bad = ~finite.all(1)
+        gaps = offsets[bad] + finite[bad].argmin(1)
+        idx = np.unique(np.concatenate((offsets + lo, offsets + hi, gaps)))
+    # 余数单独处理，不能让最后一个桶吞掉大量样本。
+    tail = y[stop:-1]
+    extra = []
+    if tail.size:
+        valid = np.isfinite(tail)
+        if valid.any():
+            extra.extend([np.where(valid, tail, np.inf).argmin(),
+                          np.where(valid, tail, -np.inf).argmax()])
+        if not valid.all():
+            extra.append(valid.argmin())
+    ids = np.concatenate(([0], idx, stop + np.array(sorted(set(extra)), dtype=int),
+                          [len(y)-1]))
+    return x[ids], y[ids]
+
+
 #: 时间轴最小可视宽度（秒）。滚轮/双击"放到最大"时不许再窄下去：
 #: 窄到一个采样点以内就只剩 1~2 个点，屏幕上看不出波形（现场当成"数据没了"）。
 MIN_SPAN_S = 0.2
@@ -147,11 +184,11 @@ class HistoryArchive:
 
     def read(self, i0: int, cnt: int):
         """读绝对区间 [i0, i0+cnt)，返回 (ids 绝对序号, seg (ch,n)) 或 (None,None)。"""
-        if cnt < 2 or not self.blocks:
+        if cnt < 1 or not self.blocks:
             return None, None
         i0 = max(0, int(i0))
         i1 = min(self.n_samples, i0 + int(cnt))
-        if i1 - i0 < 2:
+        if i1 - i0 < 1:
             return None, None
         parts = []
         for idx in range(i0 // self.cap, (i1 - 1) // self.cap + 1):
@@ -664,7 +701,7 @@ class Monitor14(QtWidgets.QMainWindow):
             p.getViewBox().sigRangeChangedManually.connect(
                 lambda *_, k=r: self._on_manual_zoom(k))
             p.getViewBox().sigWheelZoom.connect(self._on_wheel_zoom)
-            c = p.plot(pen="y")
+            c = p.plot(pen="y", dynamicRangeLimit=None)
             # 空着的子图不能只是一片黑: 现场分不清"这条链路没送这个通道"和"程序没跑"
             tip = pg.TextItem("等待数据…", color="#909090", anchor=(0.5, 0.5))
             tip.setPos(self.win_s / 2.0, 0.0); tip.hide()
@@ -723,7 +760,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._big.getAxis('left').setStyle(tickTextWidth=86)
         self._big.getAxis('left').setStyle(showValues=True)
         self._style_axes(self._big)
-        self._big_curve = self._big.plot(pen="y")
+        self._big_curve = self._big.plot(pen="y", dynamicRangeLimit=None)
         self._big_tip = pg.TextItem("等待数据…", color="#909090", anchor=(0.5, 0.5))
         self._big_tip.setPos(self.win_s / 2.0, 0.0); self._big_tip.hide()
         self._big.addItem(self._big_tip)
@@ -810,7 +847,9 @@ class Monitor14(QtWidgets.QMainWindow):
         except Exception:  # noqa: BLE001
             self._esc = None
         self.t0 = time.time()
-        self.buf_eeg = np.zeros((self.n_eeg, int(self.fs_eeg*30)))
+        # 镜像环形缓冲让最近一窗始终是连续视图，写入只更新两列。
+        self._eeg_ring = np.zeros((self.n_eeg, 2 * int(self.fs_eeg*30)))
+        self.buf_eeg = self._eeg_ring[:, :self._eeg_ring.shape[1] // 2]
         # ΔHbO2/ΔHbR 各存一份：切换时整条历史曲线跟着换，不用等新帧慢慢覆盖。
         # 旧版只有 buf_fn 一份，写入时选当时指标，切完历史段还是旧的那条。
         # push_frame 每帧都写浓度曲线，容量必须与 EEG 一样覆盖完整 30 秒。
@@ -835,6 +874,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(); self.timer.timeout.connect(self._tick); self.timer.start(40)
         self._seq_last = -1; self._lost = 0; self._recv = 0; self._sim_seq = 0
         self._dups = 0; self._seq_resets = 0
+        self._draw_times = deque(maxlen=120)
         self._ui_max_batch = 0          # 一拍最多推进多少帧（卡顿诊断，只读）
         # (seq, 该帧新增的丢帧数)。只为窗口丢包率服务，最多留 LOSS_WINDOW_FRAMES 项。
         self._loss_window = deque(maxlen=LOSS_WINDOW_FRAMES)
@@ -966,6 +1006,7 @@ class Monitor14(QtWidgets.QMainWindow):
         if getattr(self, "_solo", None) is not None:
             return
         self._show_page(self._page + int(step))
+        self._tick(repaint_only=True)
 
     def eventFilter(self, obj, ev):
         """网格页滚轮缩放时间轴；翻页只用按钮/左右拖拽/滑动手势。
@@ -1070,7 +1111,7 @@ class Monitor14(QtWidgets.QMainWindow):
         ):
             first = max(0, int(math.floor(lo * fs)))
             count = max(2, int(math.ceil((hi - lo) * fs)) + 2)
-            _, segment = self._take(buf, first, count, fs, int(self._recv))
+            _, segment = self._take(buf, first, count, fs, max(self._recv, self._n_eeg))
             if segment is None:
                 continue
             rows = [segment[i - start] for i in range(start, end)
@@ -1087,10 +1128,10 @@ class Monitor14(QtWidgets.QMainWindow):
             if not (self.ch_enable[i] and self._ch_ok[i]):
                 curve.setData([], [])
             elif i < self.n_eeg and seg_e is not None:
-                curve.setData(xe, seg_e[i])
+                curve.setData(*peak_envelope(xe, seg_e[i], self._overlay.width()))
                 visible += 1
             elif i >= self.n_eeg and seg_f is not None:
-                curve.setData(xf, seg_f[i - self.n_eeg])
+                curve.setData(*peak_envelope(xf, seg_f[i - self.n_eeg], self._overlay.width()))
                 visible += 1
             else:
                 curve.setData([], [])
@@ -1280,6 +1321,32 @@ class Monitor14(QtWidgets.QMainWindow):
             return
         fe = max(self.fs_eeg, 1e-6)
         self._x_left = max(0.0, self._n_eeg / fe - self.win_s)
+    def _x_smooth_tick(self):
+        """与曲线共用一次刷新，实时滚动只更新当前视图。"""
+        self._recalc_x_left()
+        if self._receiver is None:
+            self._reset_x_range()
+            return
+        lo = float(self._x_left)
+        if self._solo is not None:
+            plots = [self._big]
+        elif self._stack.currentWidget() is self._overlay_page:
+            plots = [self._overlay]
+        else:
+            start = self._page * PAGE_SIZE
+            plots = self.plots[start:start + PAGE_SIZE]
+        for plot in plots:
+            plot.setXRange(lo, lo + self.win_s, padding=0)
+        if self._solo is not None:
+            tips = [self._big_tip]
+        elif self._stack.currentWidget() is self._overlay_page:
+            tips = [self._overlay_tip]
+        else:
+            tips = self._tips[start:start + PAGE_SIZE]
+        for tip in tips:
+            if tip.isVisible():
+                tip.setPos(lo + self.win_s / 2, 0.0)
+
     def _reset_x_range(self):
         """所有图（含大图）统一横轴：左边界 ~ 左边界+窗长，右端是最新一帧。
 
@@ -1387,7 +1454,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 旧写法 v0<0 就 v1-=v0 右移保窗宽，滚轮往回缩时 pyqtgraph 先把 v0
         # 拉得很负，右移后 v1 暴涨；下一帧 _tick 的 clamp 又把它拽回 30s，
         # 两处每帧对拉 -> 横轴反复横跳。这里提前夹好，_tick 再夹就是同一段。
-        recv = int(getattr(self, "_recv", 0))
+        recv = max(self._recv, self._n_eeg)
         fe = max(self.fs_eeg, 1e-6)
         if recv > 0:
             # 自由平移/缩放：保留用户选的区间，只把下界夹到 0（能一路拉到 0 停住），
@@ -2090,9 +2157,11 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def push_frame(self, seq, eeg_uv, hbo, hbr, raw=None, battery=-1.0, acc_xyz=None, gyro_xyz=None,
                    ts_abs_ms=0, event_type=0, event_ts=0, device_id=1, eeg_n=None, t_dev_ms=None,
-                   fnirs_version=0, fnirs_new=False):
+                   fnirs_version=0, fnirs_new=False, v04=False, group_id=0,
+                   opt_dt_us=0, slot_mask=None):
         self._t_rx = time.time()
         firmware_fnirs = fnirs_version in (1, 2, 3, 4)
+        v04_mode = bool(v04) or int(fnirs_version) == 4
         if firmware_fnirs and self.fnirs_version != fnirs_version:
             self.fnirs_version = fnirs_version
             # 默认 S1：ΔHbO2/ΔHbR，浓度由上位机 MBLL 解出，单位 µM。
@@ -2142,9 +2211,19 @@ class Monitor14(QtWidgets.QMainWindow):
         if (firmware_fnirs and raw is not None and
                 (fnirs_new or derive.default_params().input_mode == "dod_direct")):
             values = np.asarray(raw, dtype=float).reshape(contract.N_FNIRS, len(contract.FNIRS_WLS))
-            real_pair = np.all(np.isfinite(values) & (values != 0.0), axis=1)
+            if v04_mode:
+                # 04 帧的有效性由槽掩码决定；ADC 原始码 0 也是合法样本。
+                real_pair = np.zeros(N_FNIRS, dtype=bool)
+                for s in (slot_mask or ()):
+                    if 0 <= int(s) < N_FNIRS:
+                        real_pair[int(s)] = np.isfinite(values[int(s)]).all()
+                placeholder = ~real_pair
+            else:
+                real_pair = np.all(np.isfinite(values) & (values != 0.0), axis=1)
+                placeholder = np.all(values == 0.0, axis=1)
             if fnirs_version == 3:
                 real_pair[7:] = False
+                placeholder[7:] = True
             # E3 2026-12-05 真机抓帧（COM3@3M，8098 帧/8s）：
             #   flags=3(bit0 新光学帧) 807 帧 -> 槽6 有非零字段 802 帧
             #   flags=2(bit0=0)      7291 帧 -> 20 个字段全是 0 占位
@@ -2153,9 +2232,6 @@ class Monitor14(QtWidgets.QMainWindow):
             # 40ms 重绘时曲线和"无数据"提示来回跳 —— 现场表现就是 fNIRS6 一闪一闪。
             # 修法：_ch_ok 只能由"真实字段"置真，占位帧不得把它清掉。
             # 占位 = 有限且全 0（固件没送新采样）；NaN/Inf 不算占位，那是坏数据，要计数。
-            placeholder = np.all(values == 0.0, axis=1)
-            if fnirs_version == 3:
-                placeholder[7:] = True
             self._slot_real_now = real_pair
             self._slot_placeholder = placeholder
             if real_pair.any():
@@ -2240,30 +2316,20 @@ class Monitor14(QtWidgets.QMainWindow):
         self._n_eeg += 1
         self._n_fn += 1
         if battery >= 0: self.battery_pct = float(battery)
-        # 全程历史：环形缓冲写满前，把当前这块按时间顺序压进归档（O(1) 追加，
-        # 不 np.roll 整段历史）。n>B 且刚跨过一块边界时归档，cursor=0：
-        # EEG 是 roll 语义（列0最旧），hbo/hbr 此刻下一写入列也是 0。
-        B_eeg = self.buf_eeg.shape[1]
-        # 原地左移，不用 np.roll：roll 每帧新分配一份 4×15000 的数组，
-        # 高采样率下这是每秒数百 MB 垃圾，GC 一来界面就抖。
         gap = min(int(lost_delta), self._GAP_FILL_MAX)
-        if gap > 0:
-            # 一次左移 gap+1 列：前面 gap 列写 NaN 缺口，最后一列写本帧实测值。
-            # 用切片搬移而不是循环，避免丢包突发时逐帧重复搬整块缓冲。
-            self.buf_eeg[:, :-(gap + 1)] = self.buf_eeg[:, gap:-1]
-            self.buf_eeg[:, -(gap + 1):-1] = np.nan
-            self._n_eeg += gap
-            self._gap_filled += gap
-            if gap < int(lost_delta):
-                self._gap_truncated += int(lost_delta) - gap
-            # 缺口可能跨越环形块边界：补齐后再按当前列号补一次归档检查。
-            if self._n_eeg > B_eeg and self._n_eeg % B_eeg == 0:
-                self._hist_eeg.push_full(self.buf_eeg, 0)
-        else:
-            if self._n_eeg > B_eeg and (self._n_eeg - 1) % B_eeg == 0:
-                self._hist_eeg.push_full(self.buf_eeg, 0)
-            self.buf_eeg[:, :-1] = self.buf_eeg[:, 1:]
-        self.buf_eeg[:, -1] = eeg_uv
+        self._gap_filled += gap
+        self._gap_truncated += int(lost_delta) - gap
+        size = self.buf_eeg.shape[1]
+        for pos in range(self._n_eeg - 1, self._n_eeg + gap):
+            col = pos % size
+            if col == 0 and pos:
+                self._hist_eeg.push_full(self._eeg_ring[:, :size], 0)
+            value = eeg_uv if pos == self._n_eeg + gap - 1 else np.nan
+            self._eeg_ring[:, col] = value
+            self._eeg_ring[:, col + size] = value
+        self._n_eeg += gap
+        start = self._n_eeg % size
+        self.buf_eeg = self._eeg_ring[:, start:start + size]
         if self.wave_view and firmware_fnirs:
             # dc9909c 旧路径（现场测试视图）：两列原始字段直接进 hbo/hbr 缓冲，
             # 下拉框显示"原始码·波长1/波长2"，单位 ADC码。不写 CSV 浓度列。
@@ -2293,19 +2359,15 @@ class Monitor14(QtWidgets.QMainWindow):
         # 丢帧缺口必须和 EEG 同步补 NaN：两条缓冲共用同一条时间轴，
         # 只补 EEG 会让浓度曲线相对 EEG 平移。
         B_fn = self.buf_hbo.shape[1]
-        if self._n_fn > B_fn and (self._n_fn - 1) % B_fn == 0:
-            # 写指针即将回到 0：当前缓冲最旧列是 1（第 0 列已被上一轮覆盖前先归档）。
-            # 归档用 cursor=fn_col 保证时间顺序正确。
-            fn_col = (self._n_fn - 1) % B_fn
-            self._hist_hbo.push_full(self.buf_hbo, fn_col)
-            self._hist_hbr.push_full(self.buf_hbr, fn_col)
-        fn_col = (self._n_fn - 1) % B_fn
-        for _ in range(gap):
-            # 缺口写 NaN，_n_fn 与 EEG 同步前进，列号按"已写样本数-1"算。
-            self.buf_hbo[:, fn_col] = np.nan
-            self.buf_hbr[:, fn_col] = np.nan
-            self._n_fn += 1
-            fn_col = (self._n_fn - 1) % B_fn
+        for pos in range(self._n_fn - 1, self._n_fn + gap):
+            fn_col = pos % B_fn
+            if fn_col == 0 and pos:
+                self._hist_hbo.push_full(self.buf_hbo, 0)
+                self._hist_hbr.push_full(self.buf_hbr, 0)
+            if pos < self._n_fn + gap - 1:
+                self.buf_hbo[:, fn_col] = np.nan
+                self.buf_hbr[:, fn_col] = np.nan
+        self._n_fn += gap
         self.buf_hbo[:, fn_col] = hbo
         self.buf_hbr[:, fn_col] = hbr
         if raw is not None:
@@ -2343,7 +2405,6 @@ class Monitor14(QtWidgets.QMainWindow):
             self._metrics_last_t = time.monotonic()
         try:
             if not hasattr(self, "_sm"):
-                from band_power import StateMetrics
                 self._sm = StateMetrics(fs_eeg=self.fs_eeg, fs_fnirs=self.fnirs_rate)
                 self._metrics = {"brain_active": None, "brain_relax": None,
                                  "focus": None, "hr_bpm": None}
@@ -2530,7 +2591,11 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def reset_buffers(self):
         """换数据源前清空波形与分析状态，避免上一条链路的旧数据混进新曲线。"""
-        self.buf_eeg[:] = 0.0
+        self._eeg_ring.fill(0)
+        self.buf_eeg = self._eeg_ring[:, :self._eeg_ring.shape[1] // 2]
+        self._scale_key = None
+        self._last_draw = None
+        self._draw_times.clear()
         self.buf_hbo[:] = 0.0
         self.buf_hbr[:] = 0.0
         self.raw_tail.clear()
@@ -2542,6 +2607,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self._fnirs_new_count = 0
         self._fnirs_new_t0 = None
         self._metrics_last_t = 0.0
+        if hasattr(self, "_sm"):
+            del self._sm
         self.fnirs_unit = "ADC码" if self.wave_view else "µM"
         self._fw_fnirs_latest[:] = np.nan
         self._light_valid = None
@@ -2635,6 +2702,14 @@ class Monitor14(QtWidgets.QMainWindow):
             self.fs_eeg = self.fs_eeg * 0.9 + fs * 0.1
             self.fs_fnirs = self.fs_eeg
 
+    def display_rate(self):
+        """最近两秒波形更新次数，独立于设备采样率。"""
+        now = time.monotonic()
+        times = [t for t in self._draw_times if now - t < 2.0]
+        if len(times) < 2 or times[-1] <= times[0] or self.paused:
+            return 0.0
+        return (len(times) - 1) / (times[-1] - times[0])
+
     def _take_frames(self):
         """Keep the live link drained even while the plot is visually paused."""
         if self._receiver is None:
@@ -2680,6 +2755,12 @@ class Monitor14(QtWidgets.QMainWindow):
         # 一按放大就被判 stale 清成"等待数据…"，等于暂停功能失效。
         stale = False if frozen else (
             self._t_rx is None or (time.time() - self._t_rx) > 2.0)
+        if not force and not repaint_only and getattr(self._receiver, "_decoder", None):
+            draw = (self._recv, stale, self._page, self._solo, self._follow, self.win_s,
+                    self.show_hbo, self._stack.currentIndex(), tuple(self.ch_enable))
+            if self._follow and draw == getattr(self, "_last_draw", None):
+                return
+            self._last_draw = draw
         if self._recv == 0 or stale:
             for c in self.curves:
                 c.setData([], [])
@@ -2697,11 +2778,13 @@ class Monitor14(QtWidgets.QMainWindow):
                 self._unify_time_axis()
             self._paint_overlay(None, None, None, None, '等待数据…')
             return
+        if not frozen and not force:
+            self._draw_times.append(time.monotonic())
         # 画哪一段样本：跟随时取最近一窗；手动缩放过就按当前视图范围取。
         # 以前固定只取 win*fs 点，缩出去只能看到"一段 10 秒的短线"，
         # 前面几十秒明明还在缓冲里，却是一片空白（现场当成"前面的数据没了"）。
         fe = max(self.fs_eeg, 1e-6); ff = max(self.fs_fnirs, 1e-6)
-        recv = int(self._recv)
+        recv = int(max(self._recv, self._n_eeg))
         ref = (self._big if self._solo is not None else
                self._overlay if self._stack.currentWidget() is self._overlay_page else
                self.plots[self._zoom_src if 0 <= self._zoom_src < self.n_total else 0])
@@ -2730,18 +2813,35 @@ class Monitor14(QtWidgets.QMainWindow):
                 i0_e, c_e = recv - 2, 2
             if c_f < 2 and recv >= 2:
                 i0_f, c_f = recv - 2, 2
-        xe, seg_e = self._take(self.buf_eeg, i0_e, c_e, fe, recv)
-        xf, seg_f = self._take(self.buf_fn, i0_f, c_f, ff, recv)
-        if self.eeg_scale_auto and self._stack.currentWidget() is not self._overlay_page:
+        overlay = self._stack.currentWidget() is self._overlay_page
+        first = self._page * PAGE_SIZE
+        grid = range(first, min(first + PAGE_SIZE, self.n_total)) if self._solo is None else ()
+        # 未挂接数据源的离线分析可直接查询所有通道，包括未显示的图。
+        if self._receiver is None and not self.isVisible() and self._solo is None:
+            grid = range(self.n_total)
+        visible = (self._solo,) if self._solo is not None else grid
+        need_e = overlay or any(i < self.n_eeg for i in visible)
+        need_f = overlay or any(i >= self.n_eeg for i in visible)
+        xe, seg_e = self._take(self.buf_eeg, i0_e, c_e, fe, recv) if need_e else (None, None)
+        xf, seg_f = self._take(self.buf_fn, i0_f, c_f, ff, recv) if need_f else (None, None)
+        now = time.monotonic()
+        key = (self._page, self._solo, overlay, self.win_s, self._follow,
+               self.eeg_scale_auto, self.fnirs_scale_auto, self.eeg_scale, self.fnirs_version)
+        self._scale_due = (force or repaint_only or not self._follow or
+                           self._receiver is None or key != getattr(self, '_scale_key', None)
+                           or now >= getattr(self, '_scale_next', 0))
+        if self._scale_due:
+            self._scale_key, self._scale_next = key, now + 0.16
+        if self._scale_due and need_e and self.eeg_scale_auto and not overlay:
             # 量程基准固定取"最近一窗"，不看横轴缩放到哪里（详见 _auto_eeg_scale）。
             # 单通道放大时只按这一路算：放大就是要看它自己的细节，拿 14 路里最大的
             # 那一路定档，小信号会被压成一条线（这正是上一版的问题）。
             cw = min(recv, max(2, int(self.win_s * fe)))
-            _, seg_base = self._take(self.buf_eeg, recv - cw, cw, fe, recv)
+            seg_base = seg_e if self._follow else self._take(self.buf_eeg, recv - cw, cw, fe, recv)[1]
             if seg_base is None:
                 seg_base = seg_e
             if seg_base is not None:
-                view = seg_e
+                view = None if seg_base is seg_e else seg_e
                 if self._solo is not None and self._solo < self.n_eeg:
                     seg_base = seg_base[self._solo:self._solo + 1]
                     view = None if view is None else view[self._solo:self._solo + 1]
@@ -2754,7 +2854,7 @@ class Monitor14(QtWidgets.QMainWindow):
             # 3000 点（500 Hz 下 6 s），缩到 6 s 以前那段时 seg_f 为 None，
             # 于是 CH1 明明有 30 s 数据也被一起抹掉 —— 现场就是"放大以后数据没了"。
             why = "超出缓冲（仅存最近 %.0f s）" % (self.buf_eeg.shape[1] / fe)
-            for i in range(self.n_total):
+            for i in grid:
                 self._paint_missing(self.plots[i], self.curves[i], self._tips[i], i, why)
             if self._solo is not None:
                 self._paint_missing(self._big, self._big_curve, self._big_tip,
@@ -2763,15 +2863,14 @@ class Monitor14(QtWidgets.QMainWindow):
         # 横轴：左边界由样本序号推出（累计模式会一路涨），14 个子图共用一把尺
         # （合同 S1「时间轴统一」）。只有跟随时才改范围，否则会抢掉用户的缩放。
         if self._follow:
-            self._recalc_x_left()
-            self._reset_x_range()
+            self._x_smooth_tick()
         if self._stack.currentWidget() is self._overlay_page:
             self._paint_overlay(xe, seg_e, xf, seg_f)
             return
         # 网格页的 14 张图。EEG / fNIRS 各画各的：一边的缓冲覆盖不到，只清这一边，
         # 另一边的曲线照画（这就是上面说的"整屏消失"的修法）。
         why_fn = "超出缓冲（仅存最近 %.0f s）" % (self.buf_fn.shape[1] / ff)
-        for i in range(self.n_total):
+        for i in grid:
             if i < self.n_eeg:
                 if seg_e is None:
                     self._paint_missing(self.plots[i], self.curves[i], self._tips[i], i,
@@ -2845,20 +2944,21 @@ class Monitor14(QtWidgets.QMainWindow):
             return self._hist_eeg
         return None
 
-    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int):
+    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int, max_pts=None):
         """取绝对样本区间 [i0, i0+cnt) 的 (x 秒, 二维切片)，支持回看全程历史。
 
         环形缓冲只有最近 B 个样本；更早的按块压进 HistoryArchive。这里先把
         环形能给的区间算出来，缺口从归档补，再按绝对序号拼接成连续一段。
         整段都取不到才返回 (None, None) 让调用方清屏。
-        点数超过 MAX_DRAW 等间隔抽稀，避免缩到全程时 14 图各几万点拖垮节拍。
+        返回完整数据，显示降采样留到各通道绘制时处理。
         """
         if cnt < 2:
             return None, None
         B = buf.shape[1]
         i1 = i0 + cnt
         hist = self._archive_for(buf)
-        arch_n = hist.n_samples if hist is not None else 0
+        # 重叠区优先使用实时环，避免每次滚动拼接历史块并丢失浮点精度。
+        arch_n = min(hist.n_samples, max(0, recv - B)) if hist is not None else 0
 
         parts = []  # [(ids ndarray绝对序号, seg (ch,n))]
         # 1) 归档段：[i0, min(i1, arch_n))
@@ -2871,13 +2971,17 @@ class Monitor14(QtWidgets.QMainWindow):
         if buf is self.buf_hbo or buf is self.buf_hbr:
             first = max(0, ring_from, recv - B)
             last = min(recv, i1)
-            if last - first >= 2:
+            if last > first:
                 ids = np.arange(first, last)
-                parts.append((ids, buf[:, ids % B]))
+                col = first % B
+                end = col + last - first
+                block = (buf[:, col:end] if end <= B else
+                         np.concatenate((buf[:, col:], buf[:, :end-B]), axis=1))
+                parts.append((ids, block))
         else:
             off = recv - B
             c0 = max(0, ring_from - off); c1 = min(B, i1 - off)
-            if c1 - c0 >= 2:
+            if c1 > c0:
                 ids = off + np.arange(c0, c1)
                 parts.append((ids, buf[:, c0:c1]))
 
@@ -2885,11 +2989,13 @@ class Monitor14(QtWidgets.QMainWindow):
             return None, None
         ids = np.concatenate([p[0] for p in parts])
         seg = np.concatenate([p[1] for p in parts], axis=1)
-        x = ids / fs
-        if seg.shape[1] > MAX_DRAW:
-            step = int(np.ceil(seg.shape[1] / MAX_DRAW))
-            x = x[::step]; seg = seg[:, ::step]
-        return x, seg
+        if max_pts and len(ids) > max_pts:
+            keep = np.linspace(0, len(ids)-1, max_pts, dtype=int)
+            ids, seg = ids[keep], seg[:, keep]
+        return ids / fs, seg
+
+    def _draw_width(self, plot):
+        return plot.width() if plot is self._big else self.plots[0].width()
 
     def _paint(self, plot, curve, tip, i: int, x, y):
         """把第 i 路画到指定的图上；14 图小图与单通道大图共用这一份逻辑。
@@ -2908,7 +3014,7 @@ class Monitor14(QtWidgets.QMainWindow):
                 self._hide_ylabels(i)
                 return
             tip.hide()
-            curve.setData(x, y)
+            curve.setData(*peak_envelope(x, y, self._draw_width(plot)))
             # 纵轴一律按"屏幕上这段数据"定：Y 轴已不接受鼠标缩放（setMouseEnabled(y=False)），
             # 所以不存在抢用户视野的问题。旧做法是手动缩放后冻结 Y，结果拖到直流漂移的
             # 另一段时曲线整段画在框外，屏幕上什么都没有 —— 现场当成"数据没了"。
@@ -2921,7 +3027,7 @@ class Monitor14(QtWidgets.QMainWindow):
             self._hide_ylabels(i)
             return
         tip.hide()
-        curve.setData(x, y)
+        curve.setData(*peak_envelope(x, y, self._draw_width(plot)))
         self._fit_y(plot, i, y)
 
     def _paint_missing(self, plot, curve, tip, i: int, why: str):
@@ -2948,6 +3054,8 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def _fit_y(self, plot, i: int, y):
         """按这一路可见数据的鲁棒中心/半幅设 Y 范围（与横轴是否手动缩放无关）。"""
+        if not getattr(self, '_scale_due', True):
+            return
         if i < self.n_eeg:
             if self.eeg_scale_auto and y.size:
                 rs = self._robust_span(y)

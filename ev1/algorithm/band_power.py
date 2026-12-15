@@ -1,6 +1,7 @@
 """频带功率与状态指标计算（δ/θ/α/β 等）。"""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Dict, Tuple
 
@@ -198,9 +199,9 @@ class StateMetrics:
         self.fs_eeg = fs_eeg
         self.fs_fnirs = fs_fnirs
         self.win = win_sec
-        self.eeg_buf: list[float] = []
-        self.hbo_buf: list[float] = []
-        self.ppg_buf: list[float] = []
+        self.eeg_buf = deque()
+        self.hbo_buf = deque()
+        self.ppg_buf = deque()
         self.base: dict[str, list[float]] = {"active": [], "relax": [], "focus": []}
         self.calibrated = False
 
@@ -213,11 +214,12 @@ class StateMetrics:
             self.hbo_buf.append(float(hbo))
         if np.isfinite(ppg):
             self.ppg_buf.append(float(ppg))
-        n_e = int(self.fs_eeg * self.win)
-        self.eeg_buf = self.eeg_buf[-n_e:]
-        n_f = int(self.fs_fnirs * self.win)
-        self.hbo_buf = self.hbo_buf[-n_f:]
-        self.ppg_buf = self.ppg_buf[-n_f:]
+        # 速率会随设备时钟修正，动态限长，避免每个样本复制整窗列表。
+        n_e = max(1, int(self.fs_eeg * self.win))
+        n_f = max(1, int(self.fs_fnirs * self.win))
+        for buf, limit in ((self.eeg_buf, n_e), (self.hbo_buf, n_f), (self.ppg_buf, n_f)):
+            while len(buf) > limit:
+                buf.popleft()
 
     def _norm(self, key: str, v: float) -> float:
         b = np.array(self.base[key]) if self.base[key] else np.array([v])

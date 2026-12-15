@@ -85,9 +85,6 @@ class _ConnectionWorker(QtCore.QThread):
     def run(self):
         src = None
         try:
-            if self.kind == "udp":
-                from receivers import request_eeg_udp_mode
-                request_eeg_udp_mode(self.com, self.baud)
             from source import make_source, parse_argv
             protocol = self.protocol
             if protocol is None and self.kind in ("serial", "udp", "tcp-client"):
@@ -97,6 +94,12 @@ class _ConnectionWorker(QtCore.QThread):
                               port=self.port, host="0.0.0.0", target_ip=self.target_ip,
                               protocol=protocol,
                               proto="serial" if self.kind == "serial" else "udp")
+            if self.kind == "udp":
+                from receivers import request_eeg_udp_mode
+                if protocol == "fw04":
+                    src.quick_udp = request_eeg_udp_mode(self.com, self.baud, prefer_run=True)
+                else:
+                    request_eeg_udp_mode(self.com, self.baud)
             src.start()
             self.result_source = src
             self.ready.emit((src, self.kind, self.com, self.baud,
@@ -128,7 +131,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-14-v04b]")
+                            "  [build 2026-12-15-v04perf]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -450,7 +453,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.syncgen = SyncOutGen(1.0); self.outlet = TripleOutlet(device_id=1)
         self._wins = []
         # 波形定时刷新代理
-        self._t = QtCore.QTimer(); self._t.timeout.connect(self._tick_proxy); self._t.start(40)
+        self._t = QtCore.QTimer(self)
+        self._t.timeout.connect(self._tick_proxy)
+        self._t.setTimerType(QtCore.Qt.PreciseTimer)
+        self._t.start(32)
         self.mon.timer.stop()  # 用本窗统一节拍, 避免双定时器
         self._t_link = QtCore.QTimer(); self._t_link.timeout.connect(self._refresh_link)
         self._t_link.start(500)
@@ -625,11 +631,15 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _disconnect(self, silent: bool = False):
         stop_error = ""
         if self.source is not None:
+            drain = (getattr(self.source, "_decoder", None) is not None
+                     and self.mon._receiver is self.source)
             try:
                 self.source.stop()
             except Exception as e:  # noqa: BLE001
                 stop_error = str(e)
                 self._say(f"[WARN] 关闭链路异常: {e}", False)
+            if drain:
+                self.mon._take_frames()
         self.source = None
         self._link_kind = self._link_com = ""
         self._link_error = stop_error or None
@@ -698,6 +708,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         """接管一个已启动的数据源：清旧缓冲、挂到波形区、按格式加标注。"""
         self.source = src
         self._link_error = None
+        if hasattr(src, "enable_background_decode"):
+            src.enable_background_decode()
         self.mon.attach_receiver(src)
         self._set_paused(False)  # 新会话不能继承上次的暂停状态
         kind = getattr(src, "kind", "")
@@ -997,7 +1009,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.lbl_link.setStyleSheet("color:#c25e00;")
         elif link == "udp-eeg" and st.get("phase") != "接收 EEG":
             if st.get("tests", 0) < 10:
-                tip = ("等待 ESP 的 10 个测试包：确认固件已发 EEG OUTPUT UDP、"
+                tip = ("等待 ESP 的 10 个测试包：确认固件已切到 UDP、"
                        "串口出现 UDP READY，且电脑与 ESP 在同一网络")
             else:
                 tip = "测试包已收齐，正在重发 START 等待 EEG；检查固件 EEG STATUS"
@@ -1045,7 +1057,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             head, _, tail = (self.lbl_link.text() + "\n").partition("\n")
             tail = tail.strip()
             tip_text = (head
-                        + f"\n{instant}（最近 500 帧≈1 秒的 seq 缺口率，反映当下链路）"
+                        + f"\n{instant}（最近 500 帧的 seq 缺口率，反映当下链路）"
                         + f"\n{cum}（开机以来累计，仅供判断整体损耗）")
             if tail:
                 tip_text += f"\n{tail}"
@@ -1060,6 +1072,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                              "（自动在 BAT READ / EEG STATUS 间轮换，手动读电量强制 BAT READ）")
             if conflict:
                 tip_text += f"\n⚠ 电量自洽性: {conflict}"
+            tip_text += (f"\n波形刷新 {self.mon.display_rate():.1f} 次/秒"
+                         f" | 待显示 {st.get('pending_batches', 0)} 批"
+                         f" | 单次最多处理 {self.mon._ui_max_batch} 帧")
             self.lbl_link.setToolTip(tip_text)
             # 告警/等待提示不能因为精简而消失：两字段放第一行，提示另起一行。
             # 正常采集时没有第二行，就只剩干净的两个数。
@@ -1656,10 +1671,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 ok, msg = rx.resume_eeg_uart()
             elif kind in ("udp", "udp-eeg", "tcp-client") and com:
                 from receivers import request_eeg_udp_mode
-                # 无线链路的 EEG 走 UDP，固件要的是 OUTPUT UDP 不是 UART ON；
-                # request_eeg_udp_mode 内部已带充电锁解锁。
-                request_eeg_udp_mode(com, baud)
-                ok, msg = True, f"控制串口 {com} 已重发 EEG OUTPUT UDP"
+                request_eeg_udp_mode(com, baud, prefer_run=getattr(self.source, "quick_udp", False))
+                ok, msg = True, f"控制串口 {com} 已重启 UDP"
             else:
                 raise RuntimeError("当前链路没有可用的控制串口，EEG 恢复命令未发送")
             self._say(f"[{tag if ok else tag + '!'}] " + msg, ok)
