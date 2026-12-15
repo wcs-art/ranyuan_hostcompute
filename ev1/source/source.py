@@ -673,7 +673,9 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
            "protocol": "fw04", "eeg_gain": 24.0, "eeg_vref": 4.5,
            # 合同 A3 前置 INA333 G=1000±5%（硬件固定值）。显示值要折算到电极端,
            # 必须除以它; 漏除就是所有 EEG 数值大 1000 倍。
-           "eeg_preamp_gain": 1000.0}
+           "eeg_preamp_gain": 1000.0,
+           # 默认不启动即连，参数预填后等"连接并采集"按钮；要旧行为需显式 --auto-connect。
+           "auto_connect": False}
     if base:
         for k, v in base.items():
             if k in out and v is not None:
@@ -709,4 +711,6 @@ def parse_argv(argv: list[str], base: Optional[dict] = None) -> dict:
             out["extra_cols"] = True
         elif a == "--headless":
             out["headless"] = True
+        elif a == "--auto-connect":
+            out["auto_connect"] = True
     return out

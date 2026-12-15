@@ -1745,13 +1745,17 @@ MainWindow = ClassicMainWindow
 
 
 def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
-         baud=None):
+         baud=None, auto_connect: bool = True):
     """source 为 None 时不产生任何数据；接上后按名字传参推给界面。
 
     start_error: 启动时链路打不开的原因。此时窗口照常打开、参数预填好，
                  让人在界面里改端口重试，而不是看到弹窗后程序消失。
     protocol: config/run.json 选的帧布局，界面"连接并采集"必须沿用，
               否则启动用 fw100、重连又变回 v1，现场 CRC 全错。
+    auto_connect: True 表示启动时直接开始采集并接管已建好的 source；
+                  False 表示只预填界面参数，等用户点「连接并采集」后再建链路。
+                  main.py 传 False（--auto-connect/离线回放除外）；直接调用时
+                  保留旧的自动连接行为。
     """
     app = QtWidgets.QApplication(sys.argv)
     w = ClassicMainWindow(protocol=protocol, baud=baud)
@@ -1761,7 +1765,7 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
     if start_error:
         w._say(f"[FAIL] 链路启动失败: {start_error}", False)
         w.show_link_error(start_error)
-    elif source is not None:
+    elif source is not None and auto_connect:
         try:
             source.start()          # 幂等: main() 里可能已经开过
         except Exception as e:      # noqa: BLE001 - 让窗口照开, 原因显示在链路栏
@@ -1769,6 +1773,10 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
             w.show_link_error(str(e))
         else:
             w._install_source(source)
+    elif source is not None:
+        # 只预填参数、不启动也不接管 source；点击「连接并采集」后由界面
+        # 自己的 _connect() 重新建链路，避免默认启动即连。
+        w._say("已预填连接参数：点「连接并采集」后才开始采集与显示")
     else:
         w._say("未接入数据源：选好类型与端口后点「连接并采集」")
     w.showMaximized()

@@ -211,7 +211,7 @@ def main() -> None:
     # 窗口打开后波形区保持空白，参数预填好，等用户点"连接并采集"。
     # 旧的"启动即连"行为用 --auto-connect 显式开启；--replay 离线回放
     # 是明确指定文件的验证跑数，按钮重建不了同样的源，保留启动即连。
-    auto_connect = bool(opts["auto_connect"]) or bool(replay_file)
+    auto_connect = bool(opts.get("auto_connect")) or bool(replay_file)
     if src is not None and auto_connect:
         try:
             src.start()
