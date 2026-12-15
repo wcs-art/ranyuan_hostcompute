@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Optional, Union
 
+from datetime import datetime
 import json
 import os
 import socket
@@ -545,6 +546,33 @@ class UdpReceiver(_ByteReceiver):
         threading.Thread(target=_loop, daemon=True, name="udp-rx").start()
 
 
+class _EspPayload(bytes):
+    """让重连边界随首个数据报排队，不抢先清空仍在解码的旧会话。"""
+    def __new__(cls, data, epoch):
+        item = super().__new__(cls, data)
+        item.epoch = epoch
+        return item
+
+
+_RECOVERY = {0: "未报告", 1: "发送失败", 2: "热点客户端离开",
+             3: "UDP 套接字关闭", 4: "STA 断开", 5: "网络配置失败"}
+
+
+def _test_diagnostics(data):
+    # app_wifi.c 的 APP_WIFI_SEND_TEST。保留旧 16/32 B 包，缺失字段不补零。
+    seq, tick, marker = struct.unpack_from("<III", data, 4)
+    fields = dict(test_seq=seq, device_ms=tick, marker=marker)
+    if len(data) >= 32:
+        fail, result, reason, dropped = struct.unpack_from("<IIII", data, 16)
+        fields.update(send_fail=fail, send_result=result, recover_reason=reason,
+                      recover_text=_RECOVERY.get(reason, "未知"), dropped=dropped)
+    if len(data) == 48:
+        overruns, errors, parse = struct.unpack_from("<III", data, 36)
+        fields.update(at_error=data[32], send_phase=data[33], rx_overruns=overruns,
+                      uart_errors=errors, parse_errors=parse)
+    return fields
+
+
 class EspUdpReceiver(_ByteReceiver):
     """当前 ESP8285 固件：从同一本机 UDP 端口发 HELLO/START 并接收 v04 或 100B 批帧。"""
 
@@ -570,6 +598,15 @@ class EspUdpReceiver(_ByteReceiver):
         self.foreign_packets = 0
         self.port_unreachable = 0
         self.reconnects = 0
+        self._epoch = 0
+        self._stall = None
+        self._first_start = 0.0
+        self._last_wall = None
+        self._diag = {}
+        self._events = deque(maxlen=128)
+        self._log_lock = threading.Lock()
+        self._log_error = ""
+        self.diag_path = None
         #: UDP 定点续传：发/收统计均由这里唯一计数，界面只读。
         self.nack_sent = 0
         self.nack_send_fail = 0
@@ -585,6 +622,50 @@ class EspUdpReceiver(_ByteReceiver):
         #: UDP 只传 EEG；电量/下位机丢包仍走 USART1，这里挂一个只读状态串口。
         self.status_probe = (StatusSerialProbe(status_com, status_baud)
                              if status_com else None)
+
+    def _event(self, event, message="", **data):
+        """只落盘控制与故障事件。数据包内容仅保存握手包，不写 EEG 样本。"""
+        when = datetime.now().astimezone()
+        if message:
+            self._events.append(f"[WIFI {when:%H:%M:%S}.{when.microsecond//1000:03}] {message}")
+        if self.diag_path is None:
+            return
+        row = dict(time=when.isoformat(timespec="milliseconds"), event=event,
+                   reconnects=self.reconnects, packets=self.n_packets, message=message, **data)
+        try:
+            line = json.dumps(row, ensure_ascii=False) + "\n"
+            with self._log_lock:
+                self.diag_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.diag_path.open("a", encoding="utf-8") as fp:
+                    fp.write(line)
+        except (OSError, ValueError, TypeError) as exc:
+            self._log_error = str(exc)
+
+    def record_summary(self, summary):
+        self._event("link", summary=summary)
+
+    def drain_events(self):
+        while self._events:
+            yield self._events.popleft()
+
+    def _check_idle(self, now):
+        if not self._streaming:
+            return
+        quiet = now - self._last_eeg
+        if quiet >= 1.0 and self._stall is None:
+            self._stall = self._last_eeg
+            self._event("stall", f"停流 {quiet:.3f}s，未收到 EEG 数据包",
+                        last_packet=self._last_wall, idle_s=round(quiet, 6))
+            # START 在 STREAM 状态不会重置固件队列。仅停流时试一次，不周期发 ACK。
+            self.phase = "等待 START 恢复"
+            if quiet < 3.0:
+                self._event("resume_attempt", command="START")
+                self._send(b"START")
+        if quiet >= 3.0:
+            self.reconnects += 1
+            self._event("reconnect", f"停流 {quiet:.3f}s，重新握手 #{self.reconnects}",
+                        last_packet=self._last_wall, idle_s=round(quiet, 6))
+            self._hello(reset_tests=True)
 
     @property
     def battery_pct(self) -> float:
@@ -661,22 +742,31 @@ class EspUdpReceiver(_ByteReceiver):
         except OSError as exc:
             if self.running:
                 self.error = f"发送 {payload.decode('ascii')} 失败: {exc}"
+                self._event("send_error", self.error)
 
     def _hello(self, reset_tests: bool = False) -> None:
         # 重发 HELLO 时保留已收到的序号，避免少量 UDP 丢包让握手永远达不到 10/10。
         # 仅首次连接和流中断后的新一轮握手清空旧序号。
         if reset_tests:
+            self._epoch += 1
+            self._first_start = 0.0
+            self._diag = {}
+            self.last_dropped = self.last_send_fail = None
             self.test_sequences.clear()
             self._last_test_rx = 0.0
             self._last_start = 0.0
         self._streaming = False
         self.phase = "等待测试包"
+        self._event("hello", reset=reset_tests, epoch=self._epoch)
         self._send(b"HELLO")
         self._last_hello = time.monotonic()
 
     def _start_stream(self) -> None:
         self._send(b"START")
         self._last_start = time.monotonic()
+        if not self._first_start:
+            self._first_start = self._last_start
+            self._event("start")
         self.phase = "等待 EEG"
 
     def start(self) -> None:
@@ -697,6 +787,13 @@ class EspUdpReceiver(_ByteReceiver):
             raise LinkError(f"本机 UDP 接收端口无法打开: {exc}") from exc
         self._sk = sk
         self.local_port = sk.getsockname()[1]
+        root = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+                else Path(__file__).resolve().parents[2])
+        self.diag_path = root / "logs" / f"wifi_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
+        self._event("connect", f"无线诊断日志 {self.diag_path}", peer=self.target,
+                    local_port=self.local_port)
+        if self.status_probe is not None:
+            self.status_probe.on_diagnostic = self._event
         self.running = True
         self.error = None
         self._hello(reset_tests=True)
@@ -712,24 +809,30 @@ class EspUdpReceiver(_ByteReceiver):
             if (len(self.test_sequences) < 10 and
                     now - max(self._last_hello, self._last_test_rx) >= 5.0):
                 self._hello()
-            elif len(self.test_sequences) == 10 and not self._streaming and now - self._last_start >= 1.0:
-                self._start_stream()
-            elif self._streaming and now - self._last_eeg >= 3.0:
-                self.reconnects += 1
-                self._hello(reset_tests=True)
+            elif len(self.test_sequences) == 10 and not self._streaming:
+                if self._first_start and now - self._first_start >= 6.0:
+                    self._event("start_timeout", "START 后 6s 无首包，重新握手")
+                    self._hello(reset_tests=True)
+                elif now - self._last_start >= 1.0:
+                    self._start_stream()
             try:
                 data, addr = sk.recvfrom(self.bufsize)
             except socket.timeout:
+                if self.running:
+                    self._check_idle(time.monotonic())
                 continue
             except OSError as exc:
                 if getattr(exc, "winerror", None) == 10054 or exc.errno == 10054:
                     # Windows 会把对端端口不可达报告给下一次 recvfrom；继续重试 HELLO。
                     self.port_unreachable += 1
+                    self._check_idle(time.monotonic())
                     continue
                 if self.running:
                     self.error = f"UDP 接收中断: {exc}"
+                    self._event("receive_error", self.error)
                 break
             self._handle_datagram(data, addr)
+            self._check_idle(time.monotonic())
         self.running = False
 
     def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
@@ -746,8 +849,11 @@ class EspUdpReceiver(_ByteReceiver):
             if seq not in self.test_sequences:
                 self._last_test_rx = time.monotonic()
             self.test_sequences.add(seq)
-            if len(data) >= 32:
-                self.last_send_fail, _, _, self.last_dropped = struct.unpack_from("<IIII", data, 16)
+            diag = _test_diagnostics(data)
+            self._diag = diag
+            self.last_send_fail = diag.get("send_fail")
+            self.last_dropped = diag.get("dropped")
+            self._event("test_packet", raw_hex=data.hex(), epoch=self._epoch, **diag)
             if len(self.test_sequences) == 10 and not self._last_start:
                 self._start_stream()
             return
@@ -759,11 +865,21 @@ class EspUdpReceiver(_ByteReceiver):
         if data[:2] != b"\xAA\x55" or (not v04 and (len(data) < 100 or len(data) % 100)):
             self.invalid_packets += 1
             return
+        now = time.monotonic()
+        if self._stall is not None:
+            duration = now - self._stall
+            self._event("resume", f"数据包恢复，间隔 {duration:.3f}s",
+                        last_packet=self._last_wall, gap_s=round(duration, 6),
+                        last_handshake=self._diag)
+            self._stall = None
+        elif not self._streaming:
+            self._event("first_packet")
         self._streaming = True
         self.phase = "接收 EEG"
-        self._last_eeg = time.monotonic()
+        self._last_eeg = now
+        self._last_wall = datetime.now().astimezone().isoformat(timespec="milliseconds")
         self.error = None
-        self._push(data)  # 一包可包含 1～10 个完整帧；后续按版本做 CRC 解包。
+        self._push(_EspPayload(data, self._epoch))
 
     def stats(self) -> dict:
         info = super().stats()
@@ -775,6 +891,8 @@ class EspUdpReceiver(_ByteReceiver):
                      "foreign_packets": self.foreign_packets,
                      "port_unreachable": self.port_unreachable,
                      "reconnects": self.reconnects,
+                     "wifi_diag": self._diag, "wifi_log_error": self._log_error,
+                     "stall_s": time.monotonic() - self._stall if self._stall is not None else 0.0,
                      "nack_sent": self.nack_sent,
                      "nack_send_fail": self.nack_send_fail,
                      "rcvbuf": self.rcvbuf,
@@ -795,6 +913,10 @@ class EspUdpReceiver(_ByteReceiver):
         super().stop()
         if self.status_probe is not None:
             self.status_probe.stop()
+        if self.diag_path is not None and self.phase != "已断开":
+            self._event("disconnect", last_packet=self._last_wall,
+                        open_gap_s=round(time.monotonic()-self._stall, 6)
+                        if self._stall is not None else None)
         self.phase = "已断开"
 
 
@@ -1673,6 +1795,8 @@ class StatusSerialProbe(_ByteReceiver):
         self.com = str(com or "").strip()
         self.baud = int(baud)
         self.retry_s = float(retry_s)
+        self.on_diagnostic = None
+        self._diag_tail = b""
         self._ascii_tail = b""
         self.battery_pct = -1.0
         self.battery_raw = ""
@@ -1735,6 +1859,15 @@ class StatusSerialProbe(_ByteReceiver):
             d = ser.read(min(n, self.bufsize))
             if not d:
                 continue
+            if self.on_diagnostic:
+                lines = (self._diag_tail + d).split(b"\n")
+                self._diag_tail = lines.pop()[-2048:]
+                for line in lines:
+                    if line.startswith((b"ESP8285 SEND", b"ESP8285 RX TRACE", b"ESP8285 UDP",
+                                        b"ESP8285 WIFI FAIL", b"WIFI SEND TRACE", b"ERR RUN",
+                                        b"ERR STOP", b"ERR BUSY")):
+                        self.on_diagnostic("firmware", line.decode("ascii", "replace").strip(),
+                                           raw_hex=line.hex())
             tail, bat_raw, pct, status_raw, dropped = _extract_status_fields(
                 d, self._ascii_tail)
             self._ascii_tail = tail

@@ -145,6 +145,9 @@ class UdpReplayBuffer:
         self.nack_giveup_frames = 0
         #: 曾经压住多少帧（诊断"卡顿"用：正常应 <= latency_frames）。
         self.nack_depth_max = 0
+        self._epoch = None
+        self.resync_gaps = 0
+        self.resync_count = 0
 
     @staticmethod
     def _delta(seq: int, expected: int) -> int:
@@ -191,7 +194,7 @@ class UdpReplayBuffer:
             self._missing.clear()
             return
         depth = self._delta(self._newest, self._expected) + 1
-        self.nack_depth_max = max(self.nack_depth_max, depth)
+        self.nack_depth_max = max(self.nack_depth_max, len(self._pending))
         # 兜底只看"多久没有新帧进来"，不看缓冲里哪个位置有洞：
         # 深处的洞正常下一拍就被追上，用它判断会误整段倾倒，稳态反而抽搐。
         stalled = (now - self._last_rx_t) >= self._hold_s
@@ -238,8 +241,24 @@ class UdpReplayBuffer:
 
     def feed(self, frames: list[dict]) -> list[dict]:
         now = time.monotonic()
+        out = []
         for fr in frames:
             seq = int(fr.get("seq", 0)) & _U32_MASK
+            epoch = fr.get("_epoch")
+            if self._expected is not None:
+                jump = self._delta(seq, self._newest)
+                # 以最新收到的序号为准，正常抖动窗口内的等待不算缺口。
+                if epoch != self._epoch or self._window + 1 < jump < _U32_HALF:
+                    self.flush(out)
+                    gap = self._delta(seq, self._expected)
+                    if gap < _U32_HALF:
+                        self.resync_gaps += gap
+                    else:
+                        self.nack_resets += 1
+                    self.resync_count += 1
+                    self._expected = self._newest = None
+                    self._last_nack_t = 0.0
+            self._epoch = epoch
             if self._expected is None:
                 self._expected = seq
                 self._newest = seq
@@ -275,9 +294,8 @@ class UdpReplayBuffer:
             if delta > 0:
                 # 有缺口：立刻发 NACK，并用固定延迟窗口等它插回来。
                 self._note_gap(seq, now)
-        out: list[dict] = []
         if len(self._pending) > NACK_MAX_PENDING:
-            # 兜底：序号大幅乱跳时不能让缓冲无限长，宁可放弃按序也要先恢复流动。
+            # 兜底：限制待排序的帧数。
             self.flush(out)
         else:
             self._release(now, out)
@@ -295,6 +313,8 @@ class UdpReplayBuffer:
             "nack_missing": len(self._missing),
             # 正常应 <= latency；远大于它说明按序缓冲又在扣帧，波形会看出停顿。
             "nack_depth_max": self.nack_depth_max,
+            "replay_resyncs": self.resync_count,
+            "replay_resync_gaps": self.resync_gaps,
         }
 
 
@@ -460,7 +480,9 @@ class RealSource(Source):
         self._t_last = None
         self._first_dev_seq = self._first_dev_tick = None
         self._last_dev_seq = self._last_dev_tick = None
-        # NACK/按序补包只对当前 ESP raw-fw100 链路启用；TCP/串口/回放不碰。
+        self._ordered_epoch = None
+        self._ordered_seq = None
+        # ESP 的 v04 与 fw100 都先按序补包，之后再组光学轮次。
         self._replay = (UdpReplayBuffer(self._rx.request_replay)
                         if udp_replay and self.proto == "udp" and target_ip
                         and hasattr(self._rx, "request_replay") else None)
@@ -539,7 +561,65 @@ class RealSource(Source):
             raise RuntimeError(self._decode_error)
         return frames
 
-    def _decode(self) -> list[dict]:
+    def _ordered_udp(self):
+        """在光学组装前完成排序，禁止补包或重握手把不同轮次拼成一轮。"""
+        ordered = []
+        total = 0
+        while True:
+            chunk = self._rx.pop()
+            if chunk is None:
+                break
+            if self._dump:
+                self._dump.write(chunk)
+            epoch = getattr(chunk, "epoch", 0)
+            # ESP 一个数据报内包含多条完整 AA55 帧。残尾不与下一个包拼接。
+            if self._buf:
+                self._buf.clear()
+                parse_stream(self._buf)  # 清除解码器内部保存的半帧镜像
+            self._buf.extend(chunk)
+            batch = []
+            received = time.time()
+            for df in parse_stream(self._buf):
+                if not df.crc_ok:
+                    self.n_crc_bad += 1
+                elif not getattr(df, "header_ok", True):
+                    self.n_hdr_bad += 1
+                else:
+                    batch.append({"seq": df.seq, "_epoch": epoch, "frame": df, "at": received})
+            ordered.extend(self._replay.feed(batch) if self._replay else batch)
+            total += len(chunk)
+            if self._decoder is not None and total >= 4096:
+                break
+        if self._replay is not None:
+            if self._halt.is_set():
+                self._replay.flush(ordered)
+            else:
+                ordered.extend(self._replay.feed([]))
+        for item in ordered:
+            seq, epoch = item["seq"], item["_epoch"]
+            previous = self._ordered_seq
+            if previous is not None:
+                step = (seq - previous) & _U32_MASK
+                changed = self._ordered_epoch != epoch
+                if changed or step != 1:
+                    self._v04_assembler = device_frame.V04RoundAssembler()
+                    missing = step - 1 if 0 < step < _U32_HALF else None
+                    if changed or step == 0 or step > NACK_REPLAY_WINDOW_FRAMES + 1:
+                        self._first_dev_seq = self._first_dev_tick = None
+                        self._last_dev_seq = self._last_dev_tick = None
+                        event = getattr(self._rx, "_event", None)
+                        if event:
+                            label = f"缺口 {missing} 帧" if missing is not None else "序号回退或重复"
+                            event("sequence_boundary", f"序号 {previous} → {seq}，{label}",
+                                  previous_seq=previous, seq=seq, missing=missing,
+                                  handshake_changed=changed, epoch=epoch)
+            self._ordered_epoch, self._ordered_seq = epoch, seq
+            yield item["frame"], item["at"]
+
+    def _decoded_frames(self):
+        if self.proto == "udp" and self.target_ip:
+            yield from self._ordered_udp()
+            return
         while True:
             chunk = self._rx.pop()
             if chunk is None:
@@ -549,7 +629,6 @@ class RealSource(Source):
             self._buf += chunk
             if self._decoder is not None and len(self._buf) >= 4096:
                 break
-        frames = []
         for df in parse_stream(self._buf):
             if not df.crc_ok:
                 self.n_crc_bad += 1
@@ -557,24 +636,20 @@ class RealSource(Source):
             if not getattr(df, "header_ok", True):
                 self.n_hdr_bad += 1
                 continue
+            yield df, time.time()
+
+    def _decode(self) -> list[dict]:
+        frames = []
+        for df, received in self._decoded_frames():
             df = self._v04_assembler.consume(df)
             self.fnirs_phase_unlocked = bool(
                 int(getattr(df, "proto_ver", 0)) in (3, 4) and
                 int(getattr(df, "flags", 0)) & device_frame.FLAG_FNIRS_EEG_UNLOCKED)
             if self.fnirs_phase_unlocked:
                 self.fnirs_phase_unlocked_frames += 1
-            fr = contract.from_protocol(df, t_host_s=time.time())
-            frames.append(contract.frame_to_ui_dict(fr))
-        # 先按 seq 排序/去重，再把补回的帧交给界面；否则固件穿插的重传帧
-        # 会被 Monitor14 当成"序号复位"，丢包窗口和波形都被打乱。
-        if self._replay is not None:
-            frames = self._replay.feed(frames)
-        # 所有真机链路都用帧内设备时钟统计帧率：fw100 帧自带 1ms 设备单调时钟，
-        # 比挂钟 (n_frames-1)/(t_last-t_first) 更接近真实采样率。挂钟 span 会被
-        # UI 逐帧处理抖动/成批出队拉长，真机 1000SPS 板卡被显示成 993.9Hz。
-        # 只认真正出队且带有效设备时间的帧；补包迟到/重复不能改首末序号。
-        # t_dev_ms<=0 视为老协议未填设备时间，本帧不进设备时钟口径，回退挂钟。
-        for fr in frames:
+            fr = contract.frame_to_ui_dict(contract.from_protocol(df, t_host_s=received))
+            frames.append(fr)
+            # 逐帧更新设备时钟。即使一次解码跨越重连，也不会把旧段时间带入新段。
             if fr.get("fnirs_version"):
                 version = int(fr["fnirs_version"])
                 if (self.proto == "serial" and

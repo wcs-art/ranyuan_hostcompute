@@ -131,7 +131,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-15-v04perf]")
+                            "  [build 2026-12-15-v04diag]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -640,6 +640,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self._say(f"[WARN] 关闭链路异常: {e}", False)
             if drain:
                 self.mon._take_frames()
+            self._drain_wifi_events()
         self.source = None
         self._link_kind = self._link_com = ""
         self._link_error = stop_error or None
@@ -707,6 +708,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _install_source(self, src):
         """接管一个已启动的数据源：清旧缓冲、挂到波形区、按格式加标注。"""
         self.source = src
+        self._loss_log_t = 0.0
         self._link_error = None
         if hasattr(src, "enable_background_decode"):
             src.enable_background_decode()
@@ -753,6 +755,26 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.ed_udp_ip.setText(str(target_ip))
             self.ed_udp_port.setText(str(getattr(getattr(src, "_rx", None), "port", 5000)))
 
+    def _drain_wifi_events(self):
+        rx = getattr(self.source, "_rx", None)
+        if hasattr(rx, "drain_events"):
+            for line in rx.drain_events():
+                self._say(line, "停流" not in line and "FAIL" not in line)
+
+    @staticmethod
+    def _wifi_details(st):
+        d = st.get("wifi_diag") or {}
+        if "recover_reason" not in d:
+            return ""
+        text = (f"固件最近恢复原因 {d['recover_reason']}({d['recover_text']})"
+                f" | 发送失败 {d['send_fail']} | 最近发送结果 {d['send_result']}"
+                f" | 握手时丢弃 {d['dropped']}")
+        if "at_error" in d:
+            text += (f" | AT错误 {d['at_error']} | 发送阶段 {d['send_phase']}"
+                     f" | ESP接收溢出 {d['rx_overruns']} | UART错 {d['uart_errors']}"
+                     f" | 解析错 {d['parse_errors']}")
+        return text
+
     def _log_link_diag(self, st: dict, loss: str) -> None:
         """每 10 秒把链路计数按层拆开写到左侧日志，不占右下角两字段。
 
@@ -775,11 +797,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         udp = str(st.get("link") or "").startswith("udp")
         parts = [
-            loss,
-            # 累计平均会被历史一次性抖动长期污染，现场判断"现在还在不在丢"
-            # 必须看最近 500 帧(≈1 秒)的瞬时值，两个并排放。
-            (self.mon.recent_loss_text()
-             if hasattr(self.mon, "recent_loss_text") else "瞬时丢包 --"),
+            self.mon.cumulative_loss_text() if hasattr(self.mon, "cumulative_loss_text") else loss,
+            self.mon.recent_loss_text() if hasattr(self.mon, "recent_loss_text") else "瞬时丢包 --",
             f"链路包 {num('packets')}",
             f"解出帧 {num('frames')}",
         ]
@@ -807,6 +826,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             if key == "mcu_dropped" or val:
                 parts.append(fmt.format(val))
         if udp:
+            details = self._wifi_details(st)
+            if details:
+                parts.append(details)
+            if num("replay_resyncs"):
+                parts.append(f"重建补包窗口 {num('replay_resyncs')} 次"
+                             f" | 跨窗口序号缺口 {num('replay_resync_gaps')} 帧")
             nack = {k: num(k) for k in ("nack_sent", "nack_send_fail", "nack_recovered",
                                         "nack_late", "nack_timeout",
                                         "nack_giveup_frames")}
@@ -815,7 +840,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 parts.append(f"NACK失败 {nack['nack_send_fail']}")
                 parts.append(f"NACK补回 {nack['nack_recovered']}")
                 parts.append(f"NACK迟到 {nack['nack_late']}")
-                parts.append(f"NACK超时 {nack['nack_timeout']}")
+                parts.append(f"无新帧时释放缓冲 {nack['nack_timeout']}")
                 parts.append(f"NACK放弃帧 {nack['nack_giveup_frames']}")
             # 卡顿归因：正常一拍 = 帧率/25 ≈ 20 帧；扣帧最深 ≈ 延迟帧数(30) + 一拍 ≈ 50。
             # 这两个数明显超标，说明又在"成批到、整段放"，波形就会一卡一卡。
@@ -831,7 +856,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 parts.append(f"重同步 {resync}")
         except Exception:  # noqa: BLE001 - 诊断不许影响采集
             pass
-        self._say("[LINK] " + " | ".join(parts), True)
+        summary = " | ".join(parts)
+        self._say("[LINK] " + summary, True)
+        rx = getattr(self.source, "_rx", None)
+        if hasattr(rx, "record_summary"):
+            rx.record_summary(summary)
 
     def _refresh_link(self):
         """刷新链路行：区分「没有包」「有包但没帧」「有错误」三种情况。"""
@@ -847,6 +876,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.lbl_link.setText(f"链路: 统计不可用 ({e})")
             return
 
+        self._drain_wifi_events()
         pkts = st.get("packets", 0)
         frames = st.get("frames", 0)
         fps = st.get("fps", 0.0)
@@ -970,6 +1000,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
             self.lbl_link.setStyleSheet("color:#b00020;")
+        elif st.get("stall_s"):
+            self.lbl_link.setText(base + f"\n⚠ 数据包中断 {st['stall_s']:.1f}s，{st.get('phase')}")
+            self.lbl_link.setStyleSheet("color:#c25e00;")
         elif (requested_optical and int(st.get("optical_fallbacks") or 0) and
               int(st.get("fnirs_version") or 0) == 1):
             seq = st.get("optical_fallback_seq")
@@ -1046,7 +1079,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 串口那行原来把「链路包/解出帧/Hz/丢包率/电量/下位机丢包」十来项横着排，
         # 现场得一行行找才看得到丢包率，和无线不一致。
         # 2026-12-07 用户反馈"丢包率太高"：右下角已改为显示瞬时值（最近 500 帧），
-        # 累计平均移到悬停。启动期一次抖动不再长期污染主行显示。
+        # 累计值保留在悬停信息中，无线有缺口时额外显示第二行。
         # 上面拼好的完整诊断不丢：移到悬停提示里，另有 [LINK] 日志每 10 秒留痕。
         if link in COMPACT_LINK_LINKS:
             instant = (self.mon.recent_loss_text()
@@ -1058,7 +1091,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             tail = tail.strip()
             tip_text = (head
                         + f"\n{instant}（最近 500 帧的 seq 缺口率，反映当下链路）"
-                        + f"\n{cum}（开机以来累计，仅供判断整体损耗）")
+                        + f"\n{cum}（本次连接累计，含重连间的序号缺口）")
             if tail:
                 tip_text += f"\n{tail}"
             if raw:
@@ -1075,12 +1108,21 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             tip_text += (f"\n波形刷新 {self.mon.display_rate():.1f} 次/秒"
                          f" | 待显示 {st.get('pending_batches', 0)} 批"
                          f" | 单次最多处理 {self.mon._ui_max_batch} 帧")
+            if link == "udp-eeg":
+                details = self._wifi_details(st)
+                if details:
+                    tip_text += "\n" + details
+                if st.get("wifi_log_error"):
+                    tail += f"\n⚠ 无线日志写入失败 {st['wifi_log_error']}"
             self.lbl_link.setToolTip(tip_text)
             # 告警/等待提示不能因为精简而消失：两字段放第一行，提示另起一行。
             # 正常采集时没有第二行，就只剩干净的两个数。
+            # 短期窗口归零后仍能看到本次会话发生过的中断。
+            if link == "udp-eeg" and getattr(self.mon, "_lost", 0):
+                tail = (tail + "\n" + cum).strip()
             self.lbl_link.setText(f"{loss} | {bat_short}"
                                   + (f"\n{tail}" if tail else ""))
-            if frames > 0:
+            if frames > 0 or link == "udp-eeg":
                 self._log_link_diag(st, loss)
 
     def _tick_proxy(self):
