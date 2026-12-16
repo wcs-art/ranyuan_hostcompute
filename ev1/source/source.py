@@ -445,7 +445,7 @@ class RealSource(Source):
                  com: str = DEFAULT_COM, baud: int = DEFAULT_BAUD,
                  raw_dump: Optional[Union[str, Path]] = None,
                  target_ip: Optional[str] = None,
-                 udp_replay: bool = True):
+                 udp_replay: bool = True, eeg_input=None):
         from receivers import make_receiver
 
         self.proto = proto
@@ -465,6 +465,7 @@ class RealSource(Source):
         self.quick_udp = False
         if proto == "serial":
             self._rx.prefer_run = self.protocol == "fw04"
+            self._rx.eeg_input = eeg_input
         self._dump = RawDumper(raw_dump) if raw_dump else None
         self.n_frames = 0
         self.n_crc_bad = 0
@@ -781,7 +782,7 @@ def make_source(kind: str = "real", **kw) -> Source:
     if kind in ("real", "udp", "tcp", "tcp-client", "serial", "uart", "com"):
         opts = {k: v for k, v in kw.items()
                 if k in ("port", "proto", "host", "com", "baud", "raw_dump",
-                         "target_ip", "udp_replay")}
+                         "target_ip", "udp_replay", "eeg_input")}
         if kind != "real":
             opts["proto"] = kind
         return RealSource(**opts)

@@ -31,6 +31,31 @@ DEVICE_ID_MAP_PATH = (
     else Path(__file__).resolve().parents[2] / "config" / "device_ids.json"
 )
 _device_id_lock = threading.Lock()
+EEG_INPUT_PATH = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "RanYuan" / "EV1" / "eeg_input.json"
+DEFAULT_INPUT = (False, True)
+
+
+def load_eeg_input():
+    if not EEG_INPUT_PATH.exists():
+        return DEFAULT_INPUT
+    data = json.loads(EEG_INPUT_PATH.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), bool) for k in ("srb1", "rld")):
+        raise ValueError("SRB1 / RLD 参数格式错误")
+    return data["srb1"], data["rld"]
+
+
+def save_eeg_input(modes):
+    from tempfile import NamedTemporaryFile
+    path = EEG_INPUT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(dict(srb1=modes[0], rld=modes[1]), f)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 #: UDP 单包上限。原值 8192 会在模组攒包时截断(100帧/秒×90B≈9KB), 导致整包 CRC 全错。
@@ -231,6 +256,10 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
         total_bytes += len(chunk)
         if command == "STATUS" and b"ERR UNKNOWN COMMAND" in received:
             return bytes(received)
+        if command.startswith(("EEG REF ", "EEG RLD ")):
+            err = re.search(rb"ERR [^\r\n]*\r?\n", received)
+            if err:
+                raise LinkError(f"{command} 设置失败，{err.group().decode('ascii', 'replace').strip()}")
         if command in ("RUN UART", "RUN UDP", "STOP", "STATUS"):
             err = re.search(rb"ERR (?:RUN|STOP|BUSY|CHARGE LOCK|DEVICE|UNKNOWN)[^\r\n]*\r?\n", received)
             if err:
@@ -408,13 +437,49 @@ def verify_eeg_config(ser, rate, gain, mask, log=None):
     return actual
 
 
-def _quick_run(ser, output, pre=b""):
+_INPUT_STATUS = re.compile(rb"STATE=(\w+) [^\r\n]*lock=(\d+)[^\r\n]*v04=\d+\r?\n")
+
+
+def _input_supported(status, eeg_input):
+    supported = bool(status and b" REF=" in status[0] and b" RLD=" in status[0])
+    if not supported and eeg_input not in (None, DEFAULT_INPUT):
+        raise LinkError("下位机未报告 REF / RLD 支持，请更新固件后再使用此配置")
+    return supported
+
+
+def _set_eeg_input(ser, eeg_input, supported):
+    if eeg_input is None or not supported:
+        return
+    ref, rld = ("ON" if enabled else "OFF" for enabled in eeg_input)
+    for name, value in (("REF", ref), ("RLD", rld)):
+        cmd = f"EEG {name} {value}"
+        ack = re.compile(rb"OK EEG " + name.encode() + rb" [^\r\n]*\r?\n")
+        response = _send_eeg_command(ser, cmd, ack, 3.0)
+        expected_rld = rld if name == "RLD" else "(?:ON|OFF)"
+        expected = f"OK {cmd} next REF={ref} RLD={expected_rld}".encode()
+        if not re.fullmatch(expected, ack.search(response)[0].strip()):
+            raise LinkError(f"{cmd} 回读与所选参数不一致，已取消开流")
+
+
+def _legacy_input_support(ser, eeg_input):
+    if eeg_input is None:
+        return False
+    try:
+        reply = _send_eeg_command(ser, "STATUS", _INPUT_STATUS, 2.0)
+    except CommandTimeoutError:
+        if eeg_input != DEFAULT_INPUT:
+            raise LinkError("下位机没有确认 REF / RLD 支持，请更新固件后再使用此配置")
+        return False
+    return _input_supported(_INPUT_STATUS.search(reply), eeg_input)
+
+
+def _quick_run(ser, output, pre=b"", eeg_input=None):
     """仅旧固件明确不支持 STATUS 时退回旧协议，RUN 失败不得重复开流。"""
     if _boot_log_offset(pre) >= 0:
         _wait_for_command_ready(ser, pre, bytearray())
-    pattern = re.compile(rb"STATE=(\w+) [^\r\n]*lock=(\d+)[^\r\n]*v04=\d+\r?\n")
-    reply = _send_eeg_command(ser, "STATUS", pattern, 2.0)
-    state = pattern.search(reply)
+    reply = _send_eeg_command(ser, "STATUS", _INPUT_STATUS, 2.0)
+    state = _INPUT_STATUS.search(reply)
+    supports_input = _input_supported(state, eeg_input)
     if not state:
         return None
     if state[2] != b"0":
@@ -423,6 +488,7 @@ def _quick_run(ser, output, pre=b""):
         raise LinkError("设备正在自检，请等自检完成后连接")
     if state[1] != b"IDLE":
         _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
+    _set_eeg_input(ser, eeg_input, supports_input)
     uid, slot = _assign_device_id(ser, reuse_id=True)
     _send_eeg_command(ser, f"TIME SYNC {time.time_ns() // 1000000}", b"OK TIME SYNC", 3.0)
     capture = bytearray()
@@ -445,7 +511,7 @@ def stop_run_udp(com, baud):
         _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
 
 
-def request_eeg_udp_mode(com: str, baud: int, prefer_run=False) -> bool:
+def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None) -> bool:
     """临时占用控制串口，确认切到 UDP 后立即释放，供无线接收器使用。"""
     try:
         import serial
@@ -454,11 +520,15 @@ def request_eeg_udp_mode(com: str, baud: int, prefer_run=False) -> bool:
     try:
         with serial.Serial(com, baud, timeout=0.2, write_timeout=2) as ser:
             if prefer_run and _run_profile(contract.load_run_config()):
-                if _quick_run(ser, "UDP") is not None:
+                if _quick_run(ser, "UDP", eeg_input=eeg_input) is not None:
                     return True
             _start_eeg_with_charge_unlock(ser, "EEG OUTPUT UART",
                                           b"OK EEG OUTPUT UART result=0", 8.0)
             _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF", 3.0)
+            supports_input = _legacy_input_support(ser, eeg_input)
+            if supports_input:
+                _stop_optical_until_idle(ser)
+                _set_eeg_input(ser, eeg_input, True)
             _assign_device_id(ser)
             _start_eeg_with_charge_unlock(
                 ser, "EEG OUTPUT UDP", b"OK EEG OUTPUT UDP result=0", 8.0)
@@ -1250,6 +1320,7 @@ class SerialReceiver(_ByteReceiver):
         if optical_mode not in ("", "SEQ", "PAR", "SEQ3", "PAR3"):
             raise LinkError("config/run.json 的 optical_mode 只能留空、SEQ、PAR、SEQ3 或 PAR3")
         self.prefer_run = False
+        self.eeg_input = None
         self._run_profile = _run_profile(run_config)
         self.quick_run = False
         self.optical_mode = optical_mode
@@ -1481,7 +1552,7 @@ class SerialReceiver(_ByteReceiver):
             pre, frame_head = self._probe_stream(ser)
             self.quick_run = False
             if self.prefer_run and self._run_profile:
-                result = _quick_run(ser, "UART", pre)
+                result = _quick_run(ser, "UART", pre, eeg_input=self.eeg_input)
                 if result is not None:
                     self.device_uid, self.device_id, self._pre_bytes = result
                     self.quick_run = True
@@ -1506,6 +1577,7 @@ class SerialReceiver(_ByteReceiver):
             _start_eeg_with_charge_unlock(
                 ser, "EEG OUTPUT UART", b"OK EEG OUTPUT UART result=0",
                 3.0, capture=cmd_bytes)
+            supports_input = _legacy_input_support(ser, self.eeg_input)
             # Discard frames produced before this session's ID assignment.
             pre = b""
             cmd_bytes.clear()
@@ -1514,8 +1586,11 @@ class SerialReceiver(_ByteReceiver):
             sync_cmd = "TIME SYNC %d" % (time.time_ns() // 1_000_000)
             _send_eeg_command(ser, sync_cmd, b"OK TIME SYNC", 3.0,
                               capture=cmd_bytes)
-            if self.eeg_channel_mask is not None:
+            if self.eeg_channel_mask is not None or supports_input:
                 _stop_optical_until_idle(ser, capture=cmd_bytes)
+            if supports_input:
+                _set_eeg_input(ser, self.eeg_input, True)
+            if self.eeg_channel_mask is not None:
                 engineering_reply(ser, f"EEG GAIN {self.eeg_gain}", "OK EEG CONFIG ")
                 engineering_reply(ser, f"EEG CHANNELS {self.eeg_channel_mask}", "OK EEG CONFIG ")
             if self.optical_mode:

@@ -81,6 +81,7 @@ class _ConnectionWorker(QtCore.QThread):
         # 旧实现只给 udp 传 fw100，串口/tcp 传 None → 默认 v1(104B)，
         # 而真机是 fw100(100B)，现场表现就是"有字节、解出帧 0、CRC 全错"。
         self.protocol = protocol
+        self.eeg_input = None
 
     def run(self):
         src = None
@@ -92,12 +93,13 @@ class _ConnectionWorker(QtCore.QThread):
                 protocol = parse_argv([])["protocol"]
             src = make_source(self.kind, com=self.com, baud=self.baud,
                               port=self.port, host="0.0.0.0", target_ip=self.target_ip,
-                              protocol=protocol,
+                              protocol=protocol, eeg_input=self.eeg_input,
                               proto="serial" if self.kind == "serial" else "udp")
             if self.kind == "udp":
                 from receivers import request_eeg_udp_mode
                 if protocol == "fw04":
-                    src.quick_udp = request_eeg_udp_mode(self.com, self.baud, prefer_run=True)
+                    src.quick_udp = request_eeg_udp_mode(self.com, self.baud, prefer_run=True,
+                                                         eeg_input=self.eeg_input)
                 else:
                     request_eeg_udp_mode(self.com, self.baud)
             src.start()
@@ -131,7 +133,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-15-v04retry]")
+                            "  [build 2026-12-16-REF-RLD]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -304,14 +306,14 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.log.addAction(act)
         log_col = QtWidgets.QVBoxLayout()
         log_head = QtWidgets.QHBoxLayout()
-        log_head.addWidget(QtWidgets.QLabel("日志（可选中复制 / 双击放大）"))
+        log_head.addWidget(QtWidgets.QLabel("日志（双击放大）"))
         self.btn_log_detail = QtWidgets.QPushButton("详细日志")
         self.btn_log_detail.clicked.connect(self._open_log_dialog)
         log_head.addWidget(self.btn_log_detail)
         log_head.addStretch(1)
         log_col.addLayout(log_head)
         log_col.addWidget(self.log)
-        bl.addLayout(log_col, stretch=3)
+        bl.addLayout(log_col, stretch=2)
 
         # ---- 链路连接：换线/换口不必重启程序, 也不必改 config/run.json ----
         conn_box = QtWidgets.QVBoxLayout()
@@ -324,7 +326,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.cmb_src.addItem(label, key)
         self.cmb_src.setCurrentIndex(self.cmb_src.findData("serial"))
         self.cmb_com = QtWidgets.QComboBox(); self.cmb_com.setEditable(True)
-        self.cmb_com.setMinimumWidth(90)
+        self.cmb_com.setMinimumWidth(72)
         self.cmb_baud = QtWidgets.QComboBox(); self.cmb_baud.setEditable(True)
         self.cmb_baud.addItems([str(self.baud_default), "921600",
                                 "460800", "230400", "115200"])
@@ -340,11 +342,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_com = QtWidgets.QLabel("控制串口")
         self.lbl_udp_ip = QtWidgets.QLabel("ESP IP")
         self.ed_udp_ip = QtWidgets.QLineEdit()
-        self.ed_udp_ip.setPlaceholderText("WIFI STATUS 的 ip，如 192.168.3.140")
-        self.ed_udp_ip.setMinimumWidth(145)
+        self.ed_udp_ip.setPlaceholderText("192.168.3.140")
+        self.ed_udp_ip.setToolTip("请填 WIFI STATUS 返回的 ESP IP")
+        self.ed_udp_ip.setMinimumWidth(110)
         self.lbl_udp_port = QtWidgets.QLabel("端口")
         self.ed_udp_port = QtWidgets.QLineEdit("5000")
-        self.ed_udp_port.setMaximumWidth(65)
+        self.ed_udp_port.setFixedWidth(54)
         self.ed_udp_port.setToolTip("ESP 的 UDP 端口；本机接收端口自动分配")
         self.btn_scan = QtWidgets.QPushButton("刷新端口")
         self.btn_scan.clicked.connect(self._rescan_ports)
@@ -363,7 +366,34 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                        self.lbl_udp_port, self.ed_udp_port):
             r2.addWidget(widget)
         conn_box.addLayout(r1); conn_box.addLayout(r2)
-        bl.addLayout(conn_box, stretch=2)
+        import receivers
+        self.chk_srb1 = QtWidgets.QCheckBox("开启共参考 SRB1")
+        self.chk_rld = QtWidgets.QCheckBox("开启 RLD")
+        self.btn_save_input = QtWidgets.QPushButton("保存参数")
+        self.lbl_input = QtWidgets.QLabel()
+        self.chk_srb1.setToolTip("勾选使用 SRB1 公共参考，取消使用各通道差分输入。连接时生效。")
+        self.chk_rld.setToolTip("控制 ADS1299 偏置驱动。连接时生效。")
+        self.btn_save_input.setToolTip("记住这两个选项，重启上位机后自动恢复")
+        try:
+            self._saved_input = receivers.load_eeg_input()
+            self.lbl_input.setText("连接时生效")
+        except (ValueError, OSError) as exc:
+            self._saved_input = None
+            self.lbl_input.setText("读取失败，请重存")
+            self.lbl_input.setToolTip(str(exc))
+        ref, rld = self._saved_input or receivers.DEFAULT_INPUT
+        self.chk_srb1.setChecked(ref)
+        self.chk_rld.setChecked(rld)
+        self.chk_srb1.toggled.connect(self._input_changed)
+        self.chk_rld.toggled.connect(self._input_changed)
+        self.btn_save_input.clicked.connect(self._save_input)
+        inputs = QtWidgets.QHBoxLayout()
+        for widget in (self.chk_srb1, self.chk_rld, self.btn_save_input, self.lbl_input):
+            inputs.addWidget(widget)
+        inputs.addStretch(1)
+        conn_box.addLayout(inputs)
+        conn_box.addStrut(472)
+        bl.addLayout(conn_box, stretch=3)
         bl.addWidget(self.btn_conn)
         self._rescan_ports()
         self.cmb_src.currentIndexChanged.connect(self._update_connection_fields)
@@ -390,7 +420,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._apply_record_state(REC_IDLE)
         # 导出后 lbl_store 会塞进长路径/跳过原因；不让它的 sizeHint 把同列按钮拉宽。
         self.lbl_store.setWordWrap(True)
-        self.lbl_store.setMinimumWidth(300)
+        self.lbl_store.setMinimumWidth(230)
         self.lbl_store.setMaximumWidth(380)
         self.lbl_store.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
                                      QtWidgets.QSizePolicy.Preferred)
@@ -414,14 +444,17 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             "两者不同层，不能直接相减当丢包。\n"
             "丢包率 = seq 缺口率，与波形区状态栏同源。")
         self.lbl_link.setWordWrap(True)
-        self.lbl_link.setMinimumWidth(300)
+        self.lbl_link.setMinimumWidth(160)
+        self.lbl_link.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self.lbl_link.setStyleSheet("color:#8a6d00;")
-        bl.addWidget(self.lbl_link)
+        display_col = QtWidgets.QVBoxLayout()
+        display_col.addWidget(self.lbl_link, stretch=1)
         # 三处暂停按钮共用一个入口，勾选 = 正在刷新波形
         self.btn_start = QtWidgets.QPushButton("正在显示 · 暂停显示")
-        self.btn_start.setMinimumSize(130, 78); self.btn_start.setCheckable(True)
+        self.btn_start.setMinimumSize(142, 42); self.btn_start.setCheckable(True)
         self.btn_start.toggled.connect(lambda v: self._set_paused(not v))
-        bl.addWidget(self.btn_start)
+        display_col.addWidget(self.btn_start)
+        bl.addLayout(display_col, stretch=1)
         if hasattr(self.mon, "btn_pause"):
             self.mon.btn_pause.toggled.connect(self._set_paused)
         self._set_paused(False)
@@ -447,7 +480,20 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         top_lay.addWidget(top)
         root = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         root.addWidget(top_w)
-        root.addWidget(bottom)
+        # Preserve the control widths on narrow displays without clipping UDP fields.
+        class ConnectionScroll(QtWidgets.QScrollArea):
+            def resizeEvent(self, event):
+                super().resizeEvent(event)
+                if self.widget() is not None:
+                    self.widget().resize(self.viewport().size())
+
+        bottom_scroll = ConnectionScroll()
+        bottom_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        bottom_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        bottom.setMinimumSize(1240, 184)
+        bottom_scroll.setWidget(bottom)
+        bottom_scroll.setMinimumHeight(bottom.minimumHeight() + 20)
+        root.addWidget(bottom_scroll)
         root.setChildrenCollapsible(False)
         root.setStretchFactor(0, 5)
         root.setStretchFactor(1, 1)
@@ -543,7 +589,38 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             else:
                 self._connect()
 
+    def _input_choices(self):
+        return self.chk_srb1.isChecked(), self.chk_rld.isChecked()
+
+    def _input_changed(self):
+        self.lbl_input.setText("连接时生效" if self._input_choices() == self._saved_input else "未保存")
+
+    def _save_input(self):
+        import receivers
+        modes = self._input_choices()
+        try:
+            receivers.save_eeg_input(modes)
+        except OSError as exc:
+            self.lbl_input.setText("保存失败")
+            self._say(f"采集参数保存失败，{exc}", False)
+            return
+        self._saved_input = modes
+        self.lbl_input.setText("已保存")
+        self.lbl_input.setToolTip(str(receivers.EEG_INPUT_PATH))
+        self._say("已保存共参考和 RLD 选择，下次连接时生效")
+
+    def _input_supported(self):
+        return (self.cmb_src.currentData() in ("udp", "serial")
+                and self.cmb_frame.currentData() == "fw04")
+
+    def _refresh_input(self):
+        enabled = self._input_supported() and self.source is None and self._connection_worker is None
+        for widget in (self.chk_srb1, self.chk_rld, self.btn_save_input):
+            widget.setEnabled(enabled)
+        self.lbl_input.setVisible(self._input_supported())
+
     def _update_connection_fields(self, _index=None):
+        self._refresh_input()
         kind = self.cmb_src.currentData()
         udp = kind == "udp"
         control = kind in ("udp", "serial", "text")
@@ -596,6 +673,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._connection_worker = _ConnectionWorker(
             kind, com, baud, port, target_ip, self,
             protocol=self.cmb_frame.currentData())
+        if self._input_supported():
+            self._connection_worker.eeg_input = self._input_choices()
         self._connection_worker.ready.connect(self._connection_ready)
         self._connection_worker.failed.connect(self._connection_failed)
         self._connection_worker.finished.connect(self._connection_finished)
@@ -604,6 +683,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                        self.ed_udp_ip, self.ed_udp_port):
             widget.setEnabled(False)
         self.lbl_link.setText("链路: 正在切换设备模式并连接…")
+        self._refresh_input()
         self._connection_worker.start()
 
     def _connection_ready(self, result):
@@ -651,6 +731,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self.mon._take_frames()
             self._drain_wifi_events()
         self.source = None
+        self._refresh_input()
         self._link_kind = self._link_com = ""
         self._link_error = stop_error or None
         self._charge_override = None     # 换链路后旧命令状态不能带过去
@@ -717,6 +798,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _install_source(self, src):
         """接管一个已启动的数据源：清旧缓冲、挂到波形区、按格式加标注。"""
         self.source = src
+        self._refresh_input()
         self._loss_log_t = 0.0
         self._link_error = None
         if hasattr(src, "enable_background_decode"):
