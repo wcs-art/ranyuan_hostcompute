@@ -1641,15 +1641,16 @@ class Monitor14(QtWidgets.QMainWindow):
                                            extra=self.extra_cols),
             )
             self._n_saved = 0; self._t0 = time.time(); self._t_sampling0 = None
+            self._rec_last_timestamp_s = None
             self._rec_pad_n = 0
             self._rec_status_error = False
             self.btn_export.setEnabled(False)
             self._set_record_state(REC_RUNNING)
         else:
             # 表头要先留一份: writer.close() 之后不再可靠。补占位行必须列数完全一致。
+            el = time.time()-self._t0
             header = list(getattr(self._writer, "header", [])) if self._writer else None
             if self._writer: self._writer.close(); self._writer = None
-            el = time.time()-self._t0
             # 文件时长 = 点开始到点停止的墙钟时长。设备停发(充电锁/链路断)时
             # 没有帧就没有行, 原本文件会在最后一帧处截断; 这里按实测采样率把
             # 空缺段补成空值行(测量列留空、seq=-1, 绝不写 0 冒充实测)。
@@ -1659,7 +1660,9 @@ class Monitor14(QtWidgets.QMainWindow):
                     from exporters import pad_csv_to_wall
                     pad_n, _ = pad_csv_to_wall(
                         self._csv_path, el, max(1.0, self.fs_eeg),
-                        header=header, device_id=self._device_id)
+                        header=header, device_id=self._device_id,
+                        last_timestamp_s=self._rec_last_timestamp_s,
+                        row_count=self._n_saved)
                 except Exception as e:
                     # 失败必须可见: 文件时长会短于墙钟, 明确报出来而不是静默
                     self._rec_status_error = True
@@ -1999,6 +2002,7 @@ class Monitor14(QtWidgets.QMainWindow):
                 except Exception: pass
             return
         self._writer.write_row(row); self._n_saved += 1
+        self._rec_last_timestamp_s = t
         if self._n_saved % 100 == 0:
             self._refresh_record_status()
     def _derive_fnirs(self, raw, light_valid=None, new_sample: bool = True):

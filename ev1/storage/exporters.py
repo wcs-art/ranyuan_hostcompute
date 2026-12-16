@@ -151,7 +151,9 @@ def _cols_nan(cols: dict, blanks: dict) -> dict:
 
 
 def pad_csv_to_wall(csv_path: Union[str, Path], target_t: float, fs: float,
-                    header: Optional[list] = None, device_id: int = 1) -> tuple:
+                    header: Optional[list] = None, device_id: int = 1, *,
+                    last_timestamp_s: Optional[float] = None,
+                    row_count: Optional[int] = None) -> tuple:
     """把 CSV 尾部补空值行, 使 timestamp_s 跨度覆盖 [开始, 停止] 整段墙钟时间。
 
     背景: 记录按"收到一帧写一行"工作。设备停发(充电锁/链路断)后到用户点停止
@@ -162,15 +164,19 @@ def pad_csv_to_wall(csv_path: Union[str, Path], target_t: float, fs: float,
     返回 ``(补行数, 补后总行数)``。fs 用记录时的实测采样率, 保持导出后的时间轴
     与真实采样段同一口径, 不引入第二种节奏。
     """
-    cols, _ = _read_csv_rows(csv_path)
-    t = cols.get("timestamp_s") or []
-    if not t:
+    # 录制端已经知道末行和行数，结束记录时不用在界面线程重新解析整份 CSV。
+    if last_timestamp_s is None or row_count is None:
+        cols, _ = _read_csv_rows(csv_path)
+        t = cols.get("timestamp_s") or []
+        row_count = len(t)
+        last_timestamp_s = t[-1] if t else None
+    if not row_count or last_timestamp_s is None:
         return 0, 0
-    last_t = float(t[-1])
+    last_t = float(last_timestamp_s)
     fs = float(fs) if fs and float(fs) > 0 else DEFAULT_FS_EEG
     n = max(0, int(round((float(target_t) - last_t) * fs)))
     if n <= 0:
-        return 0, len(t)
+        return 0, row_count
 
     hdr = list(header) if header else list(CSV_HEADER)
     optional = any(c.endswith("_od") or c.startswith("hbo_") or c.startswith("hbr_")
@@ -192,7 +198,7 @@ def pad_csv_to_wall(csv_path: Union[str, Path], target_t: float, fs: float,
                 raise ValueError(
                     f"补占位行列数不一致: 行{len(row)}列, 表头{len(hdr)}列")
             w.writerow(row)
-    return n, len(t) + n
+    return n, row_count + n
 
 
 #: S2 截图(2026-12-02)要求通用格式也保存 ΔOD/ΔHbO/ΔHbR。
