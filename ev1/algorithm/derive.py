@@ -290,6 +290,9 @@ def optical_calibration_status(params: Optional[FnirsOpticalParams] = None) -> d
     return {
         "calibrated": bool(p.optical_calibrated),
         "lux_per_lsb": float(p.lux_per_lsb) if p.optical_calibrated else None,
+        "power_density_unit": ("mW/cm^2" if p.optical_calibrated and
+                                p.k_per_slot is not None else None),
+        "k_source": ("per_channel" if p.k_per_slot is not None else "scalar"),
         "config_status": _OPT["status"],
     }
 
@@ -304,6 +307,9 @@ def export_coefficients(params: Optional[FnirsOpticalParams] = None) -> dict:
     p = _p(params)
     f = _DEFAULT_FILTER
     pc = config_loader.load_per_channel()
+    # 允许调用者传入显式参数快照（离线导出/计算）；否则用配置候选表。
+    pc_dark = p.dark_per_slot if p.dark_per_slot is not None else pc["dark"]
+    pc_k = p.k_per_slot if p.k_per_slot is not None else pc["k"]
     # 甲方复算必须知道用的是哪一套暗值/系数：逐通道表优先，标量只是回退。
     # 不写这一条，甲方拿标量去复算一份用逐通道表算出来的 CSV，必然对不上，
     # 而且会误判成"上位机算错"。
@@ -316,19 +322,23 @@ def export_coefficients(params: Optional[FnirsOpticalParams] = None) -> dict:
         "optical": {
             "calibrated": bool(p.optical_calibrated),
             "lux_per_lsb": float(p.lux_per_lsb) if p.optical_calibrated else None,
+            "power_density_unit": ("mW/cm^2" if p.optical_calibrated and
+                                    p.k_per_slot is not None else None),
             "input_mode": p.input_mode,
             "dark_760": float(p.dark_760),
             "dark_850": float(p.dark_850),
             "dark_source": dark_source,
             "k_source": k_source,
-            # 逐通道表原样交付（20 个值）；未定标时 k 不给，与 lux_per_lsb=None 同一口径。
+            # 实测候选表始终随快照交付，但 k_active 表明是否已甲方确认并参与运行。
             "per_channel": {
                 "status": pc["status"],
                 "columns": list(config_loader.PER_CHANNEL_COLUMNS),
-                "dark": ([list(r) for r in p.dark_per_slot]
-                         if p.dark_per_slot is not None else None),
-                "k": ([list(r) for r in p.k_per_slot]
-                      if p.k_per_slot is not None else None),
+                "dark": ([list(r) for r in pc_dark]
+                         if pc_dark is not None else None),
+                "k": ([list(r) for r in pc_k]
+                      if pc_k is not None else None),
+                "k_active": bool(p.optical_calibrated and p.k_per_slot is not None),
+                "k_unit": "mW/cm^2/ADC_code" if pc_k is not None else None,
                 "measured_at": pc["measured_at"] if has_pc else None,
                 "instrument": pc["instrument"] if has_pc else None,
                 "operator": pc["operator"] if has_pc else None,
@@ -400,11 +410,10 @@ def dark_correct(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -
 
 
 def raw_to_lux(raw: np.ndarray, params: Optional[FnirsOpticalParams] = None) -> np.ndarray:
-    """原始码值 -> 暗修正后的光强：先减暗电流，再乘定标系数。
+    """原始码 -> 暗修正并按系数换算的光学量。
 
-    定标系数同样两条路：per_channel.k（逐通道逐波长拟合）优先，否则用标量
-    lux_per_lsb。未定标（calibrated=false）时 k 表根本不会注入 params，
-    所以这里乘的一定是显示占位系数 —— 这也是 CSV 不写该列的原因。
+    逐通道表优先，按 E=(raw-dark)*k 输出 mW/cm²；旧标量配置仅作兼容。
+    是否允许写入记录由 calibrated 状态控制，未确认时记录链不调用本函数。
     """
     p = _p(params)
     corrected = dark_correct(raw, p)

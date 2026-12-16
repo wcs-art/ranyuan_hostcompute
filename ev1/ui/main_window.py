@@ -273,11 +273,15 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 工程 F4/F8/验证
         g6 = QtWidgets.QGroupBox("工程·同步·验收 (F4/F8/§十四)"); f6 = QtWidgets.QVBoxLayout(g6)
         for label, fn in [("F4 打开工程测试", self.open_test),
+                          ("F5 采集参数设置与回读", self.open_acquisition_config),
                           ("F8 软件触发(软标记)", self.soft_mark),
                           ("F8 SYNC OUT 1Hz脉冲", self.sync_pulse),
                           ("§十四 全部验证", self.run_all)]:
             b = QtWidgets.QPushButton(label)
-            b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
+            if fn == self.soft_mark:
+                b.clicked.connect(self._trigger_soft_mark)
+            else:
+                b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
             f6.addWidget(b)
         vl.addWidget(g6)
         vl.addStretch(1)
@@ -378,6 +382,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 这里只做镜像，避免两处各自 setText 出现"按钮说开始、标签说记录中"。
         self.mon.recordStateChanged.connect(self._apply_record_state)
         self.mon.recordStatusChanged.connect(self.lbl_store.setText)
+        self.mon.deviceEventReceived.connect(self._on_device_event)
+        self._pending_soft_mark = None
+        self._soft_mark_timer = QtCore.QTimer(self)
+        self._soft_mark_timer.setSingleShot(True)
+        self._soft_mark_timer.timeout.connect(self._on_soft_mark_timeout)
         self._apply_record_state(REC_IDLE)
         # 导出后 lbl_store 会塞进长路径/跳过原因；不让它的 sizeHint 把同列按钮拉宽。
         self.lbl_store.setWordWrap(True)
@@ -1484,7 +1493,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def open_map(self):
         """S4 通道映射图：位置取自甲方坐标表，质量列跟着当前采集走。"""
         from panels import FnirsMapPanel
-        w = FnirsMapPanel(quality_fn=lambda: getattr(self.mon, "fnirs_quality", []))
+        w = FnirsMapPanel(quality_fn=self.mon.fnirs_quality_grades)
         w.show(); self._wins.append(w)
         return "映射图已打开（坐标待甲方填写时只显示通道口径，不画假布局）"
     def read_battery(self):
@@ -1513,8 +1522,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         return ret
 
     def show_devices(self):
-        for i in (1, 2): self.devs.connect(i)
-        return "在线: " + ",".join(str(d.device_id) for d in self.devs.online)
+        online = self.devs.online
+        if not online:
+            return "当前没有已接入设备；设备表未使用模拟 Device ID。"
+        return self.devs.table()
     def lsl_loop(self):
         import threading
         from pylsl import resolve_streams, StreamInlet
@@ -1536,14 +1547,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             return f"收到{list(got[0])}（自环发送的是合成斜坡值，非设备数据）"
         finally: flag["stop"] = True
     def check_sync(self):
-        from lsl_sync import check_alignment
-        offs = [d.offset_ms for d in self.devs.online]
-        if not offs:
-            # 旧实现在无在线设备时拿 0.2/0.5/0.9 ms 兜底，界面会显示 "gap≤1ms"，
-            # 看上去像实测对齐 —— 那是编的，不许再出现。
-            raise RuntimeError("无在线设备，未取到设备时间戳，不能判定同步")
-        ok, gap = check_alignment(offs); assert ok, f"gap={gap:.2f}ms>1ms"
-        return f"gap={gap:.2f}ms≤1ms（{len(offs)}台在线设备的实测偏移）"
+        from lsl_sync import check_device_alignment
+        online = self.devs.online
+        ok, gap = check_device_alignment(online)
+        if not ok:
+            raise RuntimeError(f"设备时钟偏移差 {gap:.2f} ms，超过 1 ms")
+        return f"gap={gap:.2f}ms≤1ms（{len(online)}台在线设备的实测偏移）"
     def open_motion(self):
         from panels import MotionPanel
         w = MotionPanel(); w.show(); self._wins.append(w)
@@ -1752,6 +1761,24 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def open_test(self):
         from test_panel import TestPanel
 
+        if self.cmb_src.currentData() in ("serial", "text"):
+            from test_panel import AdsEngineeringDialog
+
+            if self.source is not None or self._connection_worker is not None:
+                raise RuntimeError("请先结束记录并断开采集，再打开 F4 串口工程测试")
+            com = self.cmb_com.currentText().strip()
+            if not com:
+                raise RuntimeError("请先选择设备的控制串口")
+            baud = int(self.cmb_baud.currentText().strip() or self.baud_default)
+
+            def report(message, ok):
+                self._say(("[PASS]" if ok else "[FAIL]") + " F4 ADS1299\n" + message, ok)
+
+            dialog = AdsEngineeringDialog(com, baud, report, self)
+            dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            dialog.open()
+            return "已打开 ADS1299 串口工程测试"
+
         def _send(b):
             # 按钮回调里抛异常会被 Qt 吞掉（现场=点了没反应），所以这里自己兜住并留痕。
             try:
@@ -1763,21 +1790,75 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget(); w.setWindowTitle("工程测试")
         lay = QtWidgets.QVBoxLayout(w); lay.addWidget(TestPanel(send=_send)); w.show()
         self._wins.append(w); return "工程测试已打开（命令走当前链路）"
+    def open_acquisition_config(self):
+        import contract
+        from parameter_panel import AcquisitionConfigDialog
+
+        if self.source is not None or self._connection_worker is not None:
+            raise RuntimeError("请先结束记录并断开采集")
+        if self.cmb_src.currentData() != "serial" or contract.N_EEG != 4:
+            raise RuntimeError("本窗口用于四路 EEG 样机的二进制串口模式")
+        com = self.cmb_com.currentText().strip()
+        if not com:
+            raise RuntimeError("请先选择设备的控制串口")
+        baud = int(self.cmb_baud.currentText().strip() or self.baud_default)
+
+        def report(message, ok):
+            self._say(("[PASS]" if ok else "[FAIL]") + " F5\n" + message, ok)
+
+        dialog = AcquisitionConfigDialog(com, baud, report, self)
+        dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        dialog.open()
+        return "已打开 F5 串口参数窗口"
+
     def soft_mark(self):
-        t, ts = self.events.soft_mark(); self.outlet.push_event(t)
-        # 协议 §6.3：SOFT_MARKER 的载荷是 **1 字节事件类型(1~255)**，不是时间戳。
-        # 时间戳由设备自己打（event_ts_ms 用上电毫秒），上位机发 4 字节会被固件按 len 拒收。
-        try:
-            code = int(t)
-        except (TypeError, ValueError):
-            code = 1
-        code = code if 1 <= code <= 255 else 1
+        from core_events import EV_SOFT
         from commands import soft_marker
+
+        if self.source is None or self.mon._recv <= 0:
+            raise RuntimeError("请先连接设备并收到采集帧")
+        if self._pending_soft_mark and self._pending_soft_mark[0] is self.source:
+            raise RuntimeError("上一条软标记仍在等待设备回传")
+        device_id = int(self.mon._device_id)
+        sent = self.send_command(soft_marker(device_id, EV_SOFT), f"软标记 Device ID={device_id}")
+        self._pending_soft_mark = (self.source, device_id)
+        self._soft_mark_timer.start(2000)
+        return f"{sent}，等待设备回传"
+
+    def _trigger_soft_mark(self):
         try:
-            sent = self.send_command(soft_marker(1, code), f"软标记 type={code}")
-        except Exception as e:  # noqa: BLE001 - 本地事件已入流, 下行失败要说清楚
-            return f"软标记已入 LSL type={t}；下行失败: {e}"
-        return f"软标记已入流 type={t} 下行={sent}"
+            status = self.soft_mark()
+        except Exception as e:
+            status = f"F8 软标记: {e}"
+            self._say(f"[WARN] {status}", False)
+        else:
+            self._say(f"[INFO] F8 {status}", True)
+        self.statusBar().showMessage(status)
+
+    def _on_soft_mark_timeout(self):
+        pending = self._pending_soft_mark
+        self._pending_soft_mark = None
+        if pending and pending[0] is self.source:
+            msg = f"F8 设备 {pending[1]} 在 2 秒内未回传软标记"
+            self._say(f"[FAIL] {msg}", False)
+            self.statusBar().showMessage(msg)
+
+    def _on_device_event(self, device_id, event_type, event_ts):
+        from core_events import EV_SOFT, ev_label
+
+        pending = self._pending_soft_mark
+        if (event_type == EV_SOFT and pending and
+                pending[0] is self.source and pending[1] == device_id):
+            self._pending_soft_mark = None
+            self._soft_mark_timer.stop()
+            tag = "PASS"
+        else:
+            tag = "EVENT"
+        self._say(f"[{tag}] 设备 {device_id} 回传 {ev_label(event_type)} "
+                  f"event_type={event_type} event_ts={event_ts}", True)
+        if event_type == EV_SOFT:
+            self.outlet.push_event(event_type)
+
     def sync_pulse(self):
         now = time.time()
         fired = self.syncgen.poll(now) or self.syncgen.poll(now + 1.1)

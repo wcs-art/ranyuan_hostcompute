@@ -304,7 +304,8 @@ class FnirsMapPanel(QtWidgets.QWidget):
 
     #: 质量 → 颜色。与波形区状态栏同一套语义，现场不用记两套色。
     _Q_COLOR = {"正常": "#2e7d32", "饱和": "#e08a00", "暗噪声": "#1565c0",
-                "异常": "#c62828", "未标定": "#757575", "--": "#9e9e9e"}
+                "异常": "#c62828", "未标定": "#757575", "--": "#9e9e9e",
+                "好": "#2e7d32", "中": "#b35b00", "差": "#c62828"}
     #: 10 条通道固定识别色：线色和图上 CH 标签同色，表格质量列仍用质量色。
     _CH_COLORS = ("#ffd54f", "#4fc3f7", "#81c784", "#ff8a65", "#ba68c8",
                   "#4db6ac", "#f06292", "#aed581", "#7986cb", "#ffb74d")
@@ -524,7 +525,7 @@ class FnirsMapPanel(QtWidgets.QWidget):
                 f"共 {len(src)} 光源 + {len(det)} 探测器 = {len(pairs)} 通道，"
                 f"CH1~CH{len(pairs)} = 数据 fNIRS1~fNIRS{len(pairs)}（一一对应），"
                 f"源-探距离 {min(dist):.1f}~{max(dist):.1f} mm。"
-                f"线色/CH 标签按通道固定色，质量在表格列（绿正常/橙饱和/蓝暗噪声/红异常）。")
+                f"线色/CH 标签按通道固定色，质量在表格列（绿好、橙中、红差）。")
         self._fill_table(pairs, dist)
 
     def _fill_table(self, pairs, dist=None):

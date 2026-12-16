@@ -259,24 +259,23 @@ def cmd_dark(ser, journal: Journal, rounds: int) -> int:
         return 3
 
     end = time.monotonic() + max(60.0, rounds * 0.5)
-    done = False
     while time.monotonic() < end:
         time.sleep(1.0)
         text, _ok = send_text(ser, journal, "FNIRS CAL DARK STATUS", timeout_s=3.0)
         f = _status_fields(text)
-        if any(k in f for k in ("done", "complete", "finished")):
-            done = True
-            break
-        if "target" in f and "collected" in f:
-            try:
-                if int(f["collected"]) >= int(f["target"]):
-                    done = True
-                    break
-            except ValueError:
-                pass
-    if not done:
-        journal.line("    [超时] 没读到完成标志；下面仍尝试取结果，取不到会由固件报错")
-    return cmd_result(ser, journal)
+        if f.get("interrupted") == "1":
+            journal.line("    [失败] 固件报告暗场采集中断")
+            return 3
+        completion_flags = ("complete", "done", "finished")
+        if any(f.get(key) == "1" for key in completion_flags):
+            return cmd_result(ser, journal)
+        # 旧回包可能只提供已采轮数。显式 complete=0 时继续等固件确认。
+        if "collected" in f and not any(key in f for key in completion_flags):
+            target = int(f.get("requested", f.get("target", str(rounds))))
+            if target > 0 and int(f["collected"]) >= target:
+                return cmd_result(ser, journal)
+    journal.line("    [超时] 暗场采集未确认完成")
+    return 3
 
 
 def cmd_status(ser, journal: Journal) -> int:

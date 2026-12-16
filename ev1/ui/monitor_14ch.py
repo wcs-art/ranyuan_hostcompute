@@ -303,7 +303,7 @@ def export_record_files(csv_path, out_dir, only, fs_eeg):
     而是写进汇总文本并让 ok=False：现场必须看到"哪个格式没导出来"。
     """
     from pathlib import Path
-    from exporters import (export_edf, export_bdf, export_snirf,
+    from exporters import (_read_csv_rows, export_edf, export_bdf, export_snirf,
                            export_xdf_from_csv, processed_columns_summary)
 
     csv_path = Path(csv_path)
@@ -315,7 +315,8 @@ def export_record_files(csv_path, out_dir, only, fs_eeg):
 
     # S2 截图(2026-12-02)：通用格式也要带 ΔOD/ΔHbO/ΔHbR。
     # 界面上明确显示实际带了几路，没带就写 0，不让用户误以为已经导全。
-    cnt = processed_columns_summary(csv_path)
+    csv_data = _read_csv_rows(csv_path)
+    cnt = processed_columns_summary(csv_path, csv_data=csv_data)
     note = (f"+{sum(cnt.values())}结果列(dOD{cnt['dOD']}/HbO{cnt['HbO']}/HbR{cnt['HbR']})"
             if sum(cnt.values()) else "+0结果列(CSV无有效OD/Hb列)")
     parts = [f"{csv_path.name}(CSV已有)"]
@@ -333,7 +334,12 @@ def export_record_files(csv_path, out_dir, only, fs_eeg):
         if fmt not in want:
             continue
         try:
-            fn(csv_path, base + ext, fs_eeg=fs_eeg)
+            if fmt == "SNIRF":
+                from config_loader import allow_unverified_probe_export
+                fn(csv_path, base + ext, fs_eeg=fs_eeg, csv_data=csv_data,
+                   allow_unverified_probe=allow_unverified_probe_export())
+            else:
+                fn(csv_path, base + ext, fs_eeg=fs_eeg, csv_data=csv_data)
             parts.append(f"{fmt}[OK{note}]")
         except Exception as e:
             ok = False
@@ -345,6 +351,7 @@ class Monitor14(QtWidgets.QMainWindow):
     #: 记录三态同步给外层主窗口（主窗口也有一个记录按钮，不能各说各话）
     recordStateChanged = QtCore.pyqtSignal(str)
     recordStatusChanged = QtCore.pyqtSignal(str)
+    deviceEventReceived = QtCore.pyqtSignal(int, int, object)
 
     def __init__(self, eeg_names=None, sim=False):
         super().__init__()
@@ -846,6 +853,10 @@ class Monitor14(QtWidgets.QMainWindow):
         # 1000 SPS 下等于每秒白搬更多浮点数，UI 线程被占住会拖慢队列排空；
         # 这里改成只留 50 帧的 deque，语义不变但每帧只做 O(1) 追加。
         self.raw_tail = deque(maxlen=50)
+        self._raw_tail_times = deque(maxlen=self.raw_tail.maxlen)
+        self._fnirs_quality_reference = np.full((N_FNIRS, len(contract.FNIRS_WLS)), np.nan)
+        self._eeg_lead_off = [False] * self.n_eeg
+        self._eeg_saturation_until = [0.0] * self.n_eeg
         # 全程历史归档：环形缓冲写满的旧块压进来，回看任意时间段时取用。
         # 容量与环形缓冲一致（self.buf_eeg.shape[1]），一块 = 30s。
         self._hist_eeg = HistoryArchive(self.buf_eeg.shape[1])
@@ -1705,8 +1716,8 @@ class Monitor14(QtWidgets.QMainWindow):
             form.addRow(label, le)
             fields[key] = le
 
-        add("lux_per_lsb", "lux_per_lsb (lux/LSB)", opt.get("lux_per_lsb"),
-            "原始码值→光强定标系数；留空=未定标，CSV 光强列不写")
+        add("lux_per_lsb", "旧统一系数 (lux/LSB)", opt.get("lux_per_lsb"),
+            "兼容旧标量配置；不能代替 mW/cm² 定标。新定标用十槽×双波位 k 表及拟合工具。留空时可用已导入的逐通道表。")
         add("dark_760", "暗电流 Dark760 (ADC)", opt["dark_760"],
             "文档 §3.1：遮光测得的 760nm 暗电流；当前默认是调试值 0")
         add("dark_850", "暗电流 Dark850 (ADC)", opt["dark_850"],
@@ -1821,7 +1832,7 @@ class Monitor14(QtWidgets.QMainWindow):
         btn_formula.clicked.connect(_fill_dpf_from_formula)
 
         cks = {
-            "optical": QtWidgets.QCheckBox("lux_per_lsb 已经甲方定标确认"),
+            "optical": QtWidgets.QCheckBox("当前光功率密度定标系数已由甲方确认"),
             "mbll": QtWidgets.QCheckBox("DPF / 消光系数取值已经甲方确认"),
         }
         cks["optical"].setChecked(opt.get("status") == "confirmed_by_partner")
@@ -1854,6 +1865,7 @@ class Monitor14(QtWidgets.QMainWindow):
             mb["dpf_calibrated_at"] = datetime.now().isoformat(timespec="seconds")
             config_loader.save_fnirs_calibration(cfg)
         p = derive.reload_params()
+        self._fnirs_quality_reference.fill(np.nan)
         self.lux_per_lsb = float(p.lux_per_lsb)
         self.optical_calibrated = bool(p.optical_calibrated)
         self.statusBar().showMessage(
@@ -1965,6 +1977,11 @@ class Monitor14(QtWidgets.QMainWindow):
                 return v
             return [x if ok else None for ok, x in zip(m, v)]
 
+        fnirs_intensity = None
+        if getattr(self, "optical_calibrated", False):
+            from derive import raw_to_lux
+            fnirs_intensity = [float(v) for v in raw_to_lux(np.asarray(raw20, dtype=float))]
+
         fr = contract.Frame(
             # 合同 F2 要求"支持上位机区分 ≥8 台设备同时在线" —— 必须写帧头里的真实编号,
             # 不能写死 1: 两台设备同时录制会混成一份无法分辨的记录。
@@ -1973,11 +1990,9 @@ class Monitor14(QtWidgets.QMainWindow):
             t_host_s=t, t_abs_ms=int(ts_abs_ms or 0),
             eeg_uv=[float(v) for v in (eeg_uv or [])],
             fnirs_raw=contract.unnest_raw(raw20),
-            # 光强列只在"能换算成物理量"时才写：固件原始码(fnirs_version>0)、
-            # 或 lux_per_lsb 未定标时，一律留空 —— 拿占位系数乘出来的数不是实测光强。
-            fnirs_intensity=(None if (self.fnirs_version or
-                                      not getattr(self, "optical_calibrated", False)) else
-                             [round(v*self.lux_per_lsb, 4) for v in raw20]),
+            # 已确认定标时统一走算法层：先减逐通道 dark，再乘逐通道 k；
+            # 未确认或占位帧(raw20=NaN)保持空值，不把原始码冒充功率密度。
+            fnirs_intensity=fnirs_intensity,
             od=list(getattr(self, "_last_od", None) or []) or None,   # 已建基线即写真值
             hbo=_by_ch(hbo),
             hbr=_by_ch(hbr),
@@ -2068,7 +2083,8 @@ class Monitor14(QtWidgets.QMainWindow):
                 self.n_motion += int(np.count_nonzero(mot))
             valid = None
             q = getattr(self, "fnirs_quality", None)
-            if q is not None and len(q) == contract.N_FNIRS:
+            # 固件链路的 ADC 质量提示用于显示；MBLL 继续用本帧光学有效位。
+            if not self.fnirs_version and q is not None and len(q) == contract.N_FNIRS:
                 from quality import mask_from_flags
                 # "未标定"/"--" 是没有判定, 不是判定为坏道。固件帧此前被
                 # fnirs_quality=["未标定"]*10 全量 mask 掉, 导致永远不进 MBLL。
@@ -2153,6 +2169,11 @@ class Monitor14(QtWidgets.QMainWindow):
         v04_mode = bool(v04) or int(fnirs_version) == 4
         if firmware_fnirs and self.fnirs_version != fnirs_version:
             self.fnirs_version = fnirs_version
+            self.raw_tail.clear()
+            self._raw_tail_times.clear()
+            self._fnirs_quality_reference.fill(np.nan)
+            self.fnirs_quality = ["--"] * N_FNIRS
+            self._fnirs_levels = []
             # 默认 S1：ΔHbO2/ΔHbR，浓度由上位机 MBLL 解出，单位 µM。
             # 下拉框文字由图谱按钮决定：波长视图下恢复最初的
             # "原始码·波长1/原始码·波长2"两项，浓度视图下才是 Hb 两项。
@@ -2278,6 +2299,12 @@ class Monitor14(QtWidgets.QMainWindow):
             for i in range(N_FNIRS):
                 self._ch_ok[self.n_eeg + i] = True
         if device_id is not None:
+            if int(device_id) != self._device_id:
+                self._eeg_lead_off[:] = [False] * self.n_eeg
+                self._eeg_saturation_until[:] = [0.0] * self.n_eeg
+                self._fnirs_quality_reference.fill(np.nan)
+                self.raw_tail.clear()
+                self._raw_tail_times.clear()
             self._device_id = int(device_id)
         lost_delta = 0
         if self._seq_last >= 0:
@@ -2359,9 +2386,17 @@ class Monitor14(QtWidgets.QMainWindow):
         self._n_fn += gap
         self.buf_hbo[:, fn_col] = hbo
         self.buf_hbr[:, fn_col] = hbr
-        if raw is not None:
-            # 只保留质控需要的最近 50 帧，避免每帧搬移 20×3000 的整块数组。
-            self.raw_tail.append(list(raw))
+        if raw is not None and (fnirs_new or not firmware_fnirs):
+            if firmware_fnirs:
+                # 分组帧缺席的槽不参与判定；槽掩码内的真实零值照常保留。
+                available = ~self._slot_placeholder
+                if available.any():
+                    quality_values = values.copy()
+                    quality_values[~available] = np.nan
+                    self.raw_tail.append(quality_values.ravel())
+                    self._raw_tail_times.append(time.monotonic())
+            else:
+                self.raw_tail.append(list(raw))
         if acc_xyz is not None or gyro_xyz is not None:
             if not hasattr(self, "buf_imu"):
                 self.buf_imu = np.full((6, int(100.0*30)), np.nan)
@@ -2388,6 +2423,10 @@ class Monitor14(QtWidgets.QMainWindow):
                       raw=raw, battery=battery,
                       ts_abs_ms=ts_abs_ms, event_type=event_type, event_ts=event_ts,
                       t_sample=t_sample)
+        if event_type:
+            if firmware_fnirs:
+                self._apply_eeg_quality_event(event_type)
+            self.deviceEventReceived.emit(self._device_id, int(event_type), int(event_ts))
         # S9: 按挂钟约 1 Hz 刷新，不再用"每25帧≈1Hz"——1000 SPS 下那是 40 Hz。
         metrics_due = (time.monotonic() - self._metrics_last_t) >= 1.0
         if metrics_due:
@@ -2432,21 +2471,28 @@ class Monitor14(QtWidgets.QMainWindow):
             except Exception:
                 pass
         if metrics_due:
-            from quality import eeg_contact, fnirs_flags, fnirs_levels
+            from quality import eeg_signal_grades, fnirs_flags, fnirs_levels
             try:
                 # 只拿真实采到的样本算接触质量：缓冲区开头的 0 是没数据时的填充，
                 # 把它们算进 RMS 会把"还没采到"误判成"接触差"（假阴性）。
-                n_real = int(min(max(0, self._recv), 500))
+                fs = max(1, round(self.fs_eeg))
+                n_real = min(self._n_eeg, fs, self.buf_eeg.shape[1])
                 if n_real <= 0:
-                    self.eeg_quality = ["--"] * self.n_eeg
+                    self.eeg_quality = ["中"] * self.n_eeg
                 else:
-                    q = eeg_contact(self.buf_eeg[:, -n_real:])
-                    # 本帧没带这一路 EEG（文本链路只传 1 路）就写 "--"，
-                    # 不能拿补 0 的通道去判质量。
-                    self.eeg_quality = [q[i] if self._ch_ok[i] else "--"
+                    from device_frame import EEG_GAIN_UV_PER_LSB
+                    resolution = EEG_GAIN_UV_PER_LSB if firmware_fnirs else None
+                    q = eeg_signal_grades(self.buf_eeg[:, -n_real:],
+                                          min_samples=max(3, fs // 2),
+                                          uv_per_lsb=resolution)
+                    self.eeg_quality = [q[i] if self._ch_ok[i] else "中"
                                         for i in range(self.n_eeg)]
+                now = time.monotonic()
+                for i in range(self.n_eeg):
+                    if self._eeg_lead_off[i] or self._eeg_saturation_until[i] > now:
+                        self.eeg_quality[i] = "差"
                 if firmware_fnirs:
-                    self.fnirs_quality = ["未标定"] * N_FNIRS
+                    self.fnirs_quality = self._firmware_fnirs_quality()
                     self._fnirs_levels = []
                 elif not self.raw_tail:
                     self.fnirs_quality = ["--"] * N_FNIRS      # 没有原始光强就不判
@@ -2531,7 +2577,43 @@ class Monitor14(QtWidgets.QMainWindow):
             self.lbl.setText(self.lbl.text() + " | 时间轴 本机推算(无设备时间戳)")
         self._refresh_quality()
 
+    def _apply_eeg_quality_event(self, event_type):
+        from core_events import EEG_LEAD_OFF, EEG_LEAD_RESTORED, EEG_SATURATION, eeg_quality_event
+
+        event = eeg_quality_event(event_type)
+        if event is None:
+            return
+        kind, channel = event
+        if channel > self.n_eeg:
+            return
+        i = channel - 1
+        if kind in (EEG_LEAD_OFF, EEG_LEAD_RESTORED):
+            self._eeg_lead_off[i] = kind == EEG_LEAD_OFF
+        elif kind == EEG_SATURATION:
+            self._eeg_saturation_until[i] = time.monotonic() + 1.5
+
+    def _firmware_fnirs_quality(self):
+        """逐槽检查近期双波长 ADC 样本，质量提示与光功率定标独立。"""
+        from derive import dark_correct, default_params
+        from quality import fnirs_grade_against_reference
+
+        flags = ["中"] * N_FNIRS
+        cutoff = time.monotonic() - 2.0
+        recent = [row for row, ts in zip(self.raw_tail, self._raw_tail_times)
+                  if ts >= cutoff]
+        if not recent:
+            return flags
+        values = dark_correct(np.asarray(recent, dtype=float)).reshape(
+            -1, N_FNIRS, len(contract.FNIRS_WLS))
+        intensity = default_params().input_mode != "dod_direct"
+        for i, pair in enumerate(values.transpose(1, 0, 2)):
+            valid = pair[np.isfinite(pair).all(axis=1)]
+            if intensity:
+                flags[i] = fnirs_grade_against_reference(valid, self._fnirs_quality_reference[i])
+        return flags
+
     _Q_COLOR = {"好": "#2e7d32", "接触差": "#e08a00", "坏道": "#c62828",
+                "中": "#b35b00", "差": "#c62828",
                 "正常": "#2e7d32", "饱和": "#e08a00", "暗噪声": "#1565c0", "异常": "#c62828"}
 
     def _refresh_quality(self):
@@ -2548,17 +2630,10 @@ class Monitor14(QtWidgets.QMainWindow):
 
         eeg = " ".join(seg(self.eeg_names[i] if i < len(self.eeg_names) else f"EEG{i+1}", s)
                        for i, s in enumerate(self.eeg_quality))
-        # fNIRS 通道多, 只把非"正常"的点名, 正常的给个计数
-        if set(self.fnirs_quality) <= {"--", "未标定"}:
-            # 全是"--/未标定"就是还没有判据结果，不能说成"正常 0/10"
-            fs = seg("未判定", self.fnirs_quality[0] if self.fnirs_quality else "--")
-        else:
-            bad = [(i + 1, s) for i, s in enumerate(self.fnirs_quality) if s != "正常"]
-            if bad:
-                fs = " ".join(seg(f"CH{n}", s) for n, s in bad)
-                fs = f"正常 {len(self.fnirs_quality) - len(bad)}/{len(self.fnirs_quality)} | {fs}"
-            else:
-                fs = f'<span style="color:{c["正常"]}">全部正常 {len(self.fnirs_quality)}/{len(self.fnirs_quality)}</span>'
+        fs = " ".join(seg(f"CH{i + 1}", s) for i, s in enumerate(self.fnirs_quality_grades()))
+        self.lbl_quality.setToolTip(
+            "EEG：固件报脱落或饱和时显示差。fNIRS：与本次采集开始的光强比较，"
+            "开始时请保持正常佩戴或台架光路无遮挡。样本不足时显示中。")
         line = f"<b>EEG</b> {eeg} &nbsp;|&nbsp; <b>fNIRS</b> {fs}"
         if self._quality_error:
             self.lbl_quality.setText(line + f"<br><span style='color:#c62828'>{self._quality_error}</span>")
@@ -2578,6 +2653,15 @@ class Monitor14(QtWidgets.QMainWindow):
                          f"光强未标定, CSV intensity 留空): {med}</span>")
         self.lbl_quality.setText(line)
 
+    def fnirs_quality_grades(self):
+        """主界面和映射图共用三个显示等级。"""
+        from quality import fnirs_grade_from_flags
+
+        if self.fnirs_version:
+            return [s if s in ("好", "中", "差") else "中" for s in self.fnirs_quality]
+        return [fnirs_grade_from_flags([s])[0] if s != "--" else "中"
+                for s in self.fnirs_quality]
+
     def reset_buffers(self):
         """换数据源前清空波形与分析状态，避免上一条链路的旧数据混进新曲线。"""
         self._eeg_ring.fill(0)
@@ -2588,6 +2672,10 @@ class Monitor14(QtWidgets.QMainWindow):
         self.buf_hbo[:] = 0.0
         self.buf_hbr[:] = 0.0
         self.raw_tail.clear()
+        self._raw_tail_times.clear()
+        self._fnirs_quality_reference.fill(np.nan)
+        self._eeg_lead_off[:] = [False] * self.n_eeg
+        self._eeg_saturation_until[:] = [0.0] * self.n_eeg
         self._hist_eeg.clear()
         self._hist_hbo.clear()
         self._hist_hbr.clear()

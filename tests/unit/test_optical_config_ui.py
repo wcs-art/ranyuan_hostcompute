@@ -102,6 +102,8 @@ def test_blank_lux_stays_uncalibrated(app, isolated_cfg):
     _, fields, cks = w._optical_config_dialog()
     _fields(fields, cks)
     fields["lux_per_lsb"].setText("")
+    # 没有完整逐通道 dark/k 表时，不勾选甲方确认。
+    cks["optical"].setChecked(False)
     cfg = w._save_optical_config(fields, cks)
     assert cfg["optical"]["lux_per_lsb"] is None
     assert cfg["optical"]["calibrated"] is False

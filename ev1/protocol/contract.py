@@ -159,7 +159,7 @@ class Frame:
     t_abs_ms: int = 0                     # 设备侧绝对时间(Unix ms, 对时后有效; 0=未对时)
     eeg_uv: list[float] = field(default_factory=list)          # 4 路, 已折算 uV
     fnirs_raw: list[list[int]] = field(default_factory=list)   # [10][2], 原始码值
-    fnirs_intensity: Optional[list[float]] = None              # 20 路暗修正 ADC 光强(文档 §3.1), None=无效/占位; 光功率密度需另一定标系数
+    fnirs_intensity: Optional[list[float]] = None              # 未标定时空；确认定标后为暗修正光功率密度(mW/cm²)
     od: Optional[list[float]] = None                           # 20 路光密度, None=未算
     hbo: Optional[list[float]] = None                          # 10 通道 dHbO
     hbr: Optional[list[float]] = None                          # 10 通道 dHbR

@@ -354,8 +354,13 @@ def save_coefficients(values: dict) -> dict:
     raw_lux = values.get("lux_per_lsb")
     if raw_lux is None or (isinstance(raw_lux, str) and not raw_lux.strip()):
         opt["lux_per_lsb"] = None
-        opt["calibrated"] = False
-        opt["status"] = "pending_partner_confirmation"
+        per_channel = _validate_per_channel(opt)
+        confirmed = bool(values.get("optical_confirmed"))
+        if confirmed and (per_channel["k"] is None or per_channel["dark"] is None):
+            raise ValueError("缺少完整的逐通道 dark/k 表；不能确认光功率密度定标")
+        opt["calibrated"] = confirmed and per_channel["k"] is not None and per_channel["dark"] is not None
+        opt["status"] = ("confirmed_by_partner" if opt["calibrated"]
+                         else "pending_partner_confirmation")
     else:
         opt["lux_per_lsb"] = _positive(raw_lux, "lux_per_lsb")
         confirmed = bool(values.get("optical_confirmed"))

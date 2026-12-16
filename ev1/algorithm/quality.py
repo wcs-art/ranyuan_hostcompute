@@ -44,6 +44,33 @@ def eeg_contact(eeg_uv: np.ndarray, impedance_kohm: Optional[np.ndarray] = None,
         out.append("好" if rms > 1.0 else "接触差")
     return out
 
+def eeg_signal_grades(eeg_uv: np.ndarray, min_samples: int,
+                      uv_per_lsb: Optional[float] = None) -> list[str]:
+    """实时 EEG 波形分级。去除直流后检查平线、削顶和突发跳变。"""
+    grades = []
+    for row in np.atleast_2d(eeg_uv):
+        present = np.isfinite(row)
+        samples = row[present]
+        if samples.size < min_samples:
+            grades.append("中")
+            continue
+        resolution = uv_per_lsb or 0.0
+        if np.ptp(samples) <= resolution:
+            grades.append("差")
+            continue
+        clipped = (np.mean(np.abs(samples) >= ADC_FULL_SCALE_CODE * resolution * RAIL_FRACTION)
+                   if resolution > 0 else 0.0)
+        if clipped >= 0.01:
+            grades.append("差")
+            continue
+        # 分位范围不受直流偏置影响；用它区分孤立尖峰与持续波动。
+        low, high = np.percentile(samples, [5, 95])
+        span = max(high - low, resolution)
+        spike = np.ptp(samples) > 10 * span
+        grades.append("中" if clipped or spike or np.mean(present) < 0.9 else "好")
+    return grades
+
+
 def fnirs_flags(lux: np.ndarray) -> list[str]:
     """每 fNIRS 通道状态: 正常 / 饱和 / 暗噪声 / 异常。
 
@@ -221,6 +248,9 @@ def fnirs_raw_levels(raw) -> list[tuple[float, float, float, float]]:
 GRADE_LOW_REL = 0.002       # 0.2% 相对峰峰，低于视为"几乎不动"
 GRADE_HIGH_REL = 0.50       # 50% 相对峰峰，高于视为"偏大"
 GRADE_BAD_REL = 2.00        # 200% 相对峰峰，高于视为"离谱"-> 差
+# 相对本次采集开始的亮场读数，用于识别遮挡和光路衰减。
+FNIRS_WARN_LIGHT_FRACTION = 0.70
+FNIRS_BAD_LIGHT_FRACTION = 0.30
 SAT_CODE_DEFAULT = 65535.0  # 16bit 满量程占位（待甲方给真实 ADC 位宽）
 
 #: 细状态 -> 三档。已定标走 lux 口径时用这张表折算。
@@ -268,3 +298,21 @@ def fnirs_grade_raw(raw, sat_code: float = SAT_CODE_DEFAULT) -> list[str]:
         else:
             out.append("好")
     return out
+
+
+def fnirs_grade_against_reference(samples: np.ndarray, reference: np.ndarray) -> str:
+    """双波长 ADC 窗，取较差一档。首次可用的中值作为该会话的参考。"""
+    if len(samples) < 8:
+        return "中"
+    grades = fnirs_grade_raw(samples.T, sat_code=0)
+    if "差" in grades:
+        return "差"
+    med = np.median(samples, axis=0)
+    if not np.isfinite(reference).all():
+        reference[:] = med
+    light = float(np.min(med / reference))
+    if light <= FNIRS_BAD_LIGHT_FRACTION:
+        return "差"
+    if light <= FNIRS_WARN_LIGHT_FRACTION or "中" in grades:
+        return "中"
+    return "好"

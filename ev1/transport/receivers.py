@@ -364,11 +364,48 @@ _STOP_IDLE = b"OK STOP IDLE"
 
 
 def _run_profile(cfg):
-    return (cfg.get("optical_mode") == "SEQ" and
+    return (cfg.get("eeg_channel_mask") is None and
+            cfg.get("optical_mode") == "SEQ" and
             int(cfg.get("eeg_rate_hz") or 1000) == 1000 and
             int(cfg.get("eeg_channels") or 4) == 4 and
             float(cfg.get("eeg_gain") or 24) == 24 and
             cfg.get("optical_led_codes") == [[25, 25]] * 4)
+
+
+def engineering_reply(ser, command: str, expected: str, log=None) -> str:
+    pattern = re.compile(
+        rb"(?:" + re.escape(expected.encode("ascii")) + rb"|ERR )[^\r\n]*\r?\n")
+    if log is not None:
+        log.append(">>> " + command)
+    raw = _send_eeg_command(ser, command, pattern, 3.0)
+    line = pattern.search(raw).group().decode("ascii", "replace").strip()
+    if log is not None:
+        log.append(line)
+    if line.startswith("ERR"):
+        raise LinkError(f"{command}: {line}")
+    return line
+
+
+def read_eeg_config(ser, log=None) -> dict:
+    line = engineering_reply(ser, "EEG CONFIG", "EEG CONFIG selected_rate=", log)
+    fields = dict(re.findall(r"(\w+)=([0-9A-Fa-f]+)", line))
+    try:
+        return {key: int(fields[key], 16 if key.endswith("_mask") else 10)
+                for key in ("selected_rate", "selected_gain", "selected_mask",
+                            "active_rate", "active_gain", "active_mask", "applied")}
+    except (KeyError, ValueError) as exc:
+        raise LinkError(f"设备参数回包缺字段或无法解析: {line}") from exc
+
+
+def verify_eeg_config(ser, rate, gain, mask, log=None):
+    actual = read_eeg_config(ser, log)
+    for prefix in ("selected", "active"):
+        got = tuple(actual[f"{prefix}_{name}"] for name in ("rate", "gain", "mask"))
+        if got != (rate, gain, mask):
+            raise LinkError(f"设备 {prefix} 回读 {got}，期望 {(rate, gain, mask)}")
+    if not actual["applied"]:
+        raise LinkError("ADS1299 参数尚未应用到正常采集")
+    return actual
 
 
 def _quick_run(ser, output, pre=b""):
@@ -1217,6 +1254,13 @@ class SerialReceiver(_ByteReceiver):
         self.quick_run = False
         self.optical_mode = optical_mode
         self.eeg_rate_hz = int(run_config.get("eeg_rate_hz") or 1000)
+        self.eeg_channel_mask = run_config.get("eeg_channel_mask")
+        self.eeg_gain = int(run_config.get("eeg_gain") or 24)
+        if self.eeg_channel_mask is not None and (
+                type(self.eeg_channel_mask) is not int or self.eeg_channel_mask not in range(1, 16)
+                or self.eeg_gain not in (1, 2, 4, 6, 8, 12, 24)
+                or optical_mode not in ("SEQ", "PAR") or contract.N_EEG != 4):
+            raise LinkError("F5 配置只支持四路 EEG、SEQ/PAR 四板模式，增益与通道掩码必须有效")
         if self.eeg_rate_hz not in (250, 500, 1000):
             raise LinkError("eeg_rate_hz 只能为 250、500 或 1000")
         led_codes = run_config.get("optical_led_codes") or []
@@ -1470,6 +1514,10 @@ class SerialReceiver(_ByteReceiver):
             sync_cmd = "TIME SYNC %d" % (time.time_ns() // 1_000_000)
             _send_eeg_command(ser, sync_cmd, b"OK TIME SYNC", 3.0,
                               capture=cmd_bytes)
+            if self.eeg_channel_mask is not None:
+                _stop_optical_until_idle(ser, capture=cmd_bytes)
+                engineering_reply(ser, f"EEG GAIN {self.eeg_gain}", "OK EEG CONFIG ")
+                engineering_reply(ser, f"EEG CHANNELS {self.eeg_channel_mask}", "OK EEG CONFIG ")
             if self.optical_mode:
                 # The optical starter requires an active EEG stream. A charge lock
                 # stops acquisition, so clear it before asking firmware to start
@@ -1484,15 +1532,21 @@ class SerialReceiver(_ByteReceiver):
                                   re.compile(
                                       rf"OK EEG RATE selected={self.eeg_rate_hz} active={self.eeg_rate_hz}[^\r\n]*\r?\n".encode("ascii")),
                                   3.0, capture=cmd_bytes)
+                if self.eeg_channel_mask is not None:
+                    verify_eeg_config(ser, self.eeg_rate_hz, self.eeg_gain, self.eeg_channel_mask)
+                    import device_frame
+                    device_frame.configure(gain=self.eeg_gain)
                 # 只配置采集时序；LED 电流码需由本次测试配置明确给出。
                 for command in (f"FNIRS MODE {self.optical_mode}",
                                 *(f"FNIRS LED {source} {pair[0]} {pair[1]}"
                                   for source, pair in enumerate(self.optical_led_codes, 1)),
                                 "FNIRS OPTICAL START"):
-                    expected = (re.compile(
-                        rb"OK FNIRS LED source=\d+ wave1=\d+ wave2=\d+ preset=1[^\r\n]*\r?\n")
-                        if command.startswith("FNIRS LED ") else
-                        f"OK {command}".encode("ascii"))
+                    if command.startswith("FNIRS LED "):
+                        _, _, source, wave1, wave2 = command.split()
+                        expected = re.compile(
+                            rf"OK FNIRS LED source={source} wave1={wave1} wave2={wave2} preset=1[^\r\n]*\r?\n".encode("ascii"))
+                    else:
+                        expected = f"OK {command}".encode("ascii")
                     _send_eeg_command(ser, command,
                                       expected, 3.0,
                                       capture=cmd_bytes)
