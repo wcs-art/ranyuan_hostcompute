@@ -1,0 +1,17 @@
+# Tested with Python 3.9 on Windows. Direct application and packaging dependencies.
+PyQt5==5.15.11
+pyqtgraph==0.13.7
+numpy==2.0.2
+scipy==1.13.1
+pandas==2.3.3
+matplotlib==3.9.4
+pyserial==3.5
+psutil==7.2.2
+sounddevice==0.5.1
+openpyxl==3.1.5
+PyYAML==6.0.3
+h5py==3.14.0
+pyEDFlib==0.1.42
+pyxdf==1.17.2
+pylsl==1.18.2
+pyinstaller==6.22.0

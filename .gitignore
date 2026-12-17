@@ -17,13 +17,20 @@ sleep_record_*.csv
 # PyInstaller outputs
 /build/
 /dist/
+/build_*/
+/dist_*/
 
 *.spec.bak
 
 # Local backup folders
 /Host_computer_6_nested_backup_*/
 
+# Local Syncthing metadata and file history
+/.stfolder/
+/.stversions/
+
 # Python cache
+.pytest_cache/
 __pycache__/
 **/__pycache__/
 *.py[cod]
@@ -74,6 +81,7 @@ req_check.txt
 
 # 内部文档（架构说明、协议、调试手册、台账、合同提取等一律不入库）
 /ARCHITECTURE.md
+/HANDOFF_EEG_FNIRS_10CH_20261210.md
 /docs/
 /design/
 /packaging/README_packaging.md
