@@ -1967,6 +1967,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             if pending is not None and pending is not self.source:
                 pending.stop()
         self._disconnect(silent=True)
+        if self.mon._writer is not None:
+            self.mon._toggle_record(False)
         super().closeEvent(event)
 
 

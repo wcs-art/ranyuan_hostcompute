@@ -6,6 +6,7 @@ from PyQt5 import QtWidgets, QtCore, QtGui
 import pyqtgraph as pg
 # 启动时载入 SciPy，避免第一批样本触发耗时导入而占住 Qt 事件循环。
 from band_power import StateMetrics
+from eeg_wave import EEGWaveMixin
 
 import contract   # _rec_row 依赖它; 缺失时 NameError 会被 _tick 的 except 吞掉,
                   # 表现为"点开始记录后一行都写不出来, 界面却毫无提示"。
@@ -347,7 +348,7 @@ def export_record_files(csv_path, out_dir, only, fs_eeg):
     return " ".join(parts), ok
 
 
-class Monitor14(QtWidgets.QMainWindow):
+class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
     #: 记录三态同步给外层主窗口（主窗口也有一个记录按钮，不能各说各话）
     recordStateChanged = QtCore.pyqtSignal(str)
     recordStatusChanged = QtCore.pyqtSignal(str)
@@ -543,6 +544,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self.btn_overlay_reset.clicked.connect(self._reset_overlay_scale)
         view_row.addWidget(self.btn_overlay_zoom)
         view_row.addWidget(self.btn_overlay_reset)
+        self._init_eeg_controls(view_row)
         view_row.addStretch(1)
         lay.addLayout(view_row)
         self.btn_overlay_zoom.hide()
@@ -879,6 +881,7 @@ class Monitor14(QtWidgets.QMainWindow):
         self._gap_truncated = 0       # 超过 _GAP_FILL_MAX 未补的缺口点数（失败必须可见）
         self._GAP_FILL_MAX = _GAP_FILL_MAX
         self._writer = None; self._csv_path = None; self._n_saved = 0
+        self._init_comparison(colors)
         self._t0 = time.time()
         self._rec_state = REC_IDLE
         self._rec_pad_n = 0
@@ -976,6 +979,8 @@ class Monitor14(QtWidgets.QMainWindow):
         self.ch_enable[k] = v
         self.plots[k].setVisible(v)
         self._overlay_curves[k].setVisible(v)
+        if k < self.n_eeg and not v:
+            self._overlay_raw[k].hide()
         if self._stack.currentWidget() is self._overlay_page:
             self._tick(force=True)
 
@@ -1107,7 +1112,13 @@ class Monitor14(QtWidgets.QMainWindow):
         ):
             first = max(0, int(math.floor(lo * fs)))
             count = max(2, int(math.ceil((hi - lo) * fs)) + 2)
-            _, segment = self._take(buf, first, count, fs, max(self._recv, self._n_eeg))
+            recv = max(self._recv, self._n_eeg)
+            if buf is self.buf_eeg:
+                _, segment, compare = self._eeg_segment(first, count, fs, recv)
+                if compare is not None:
+                    segment = np.hstack((segment, compare))
+            else:
+                _, segment = self._take(buf, first, count, fs, recv)
             if segment is None:
                 continue
             rows = [segment[i - start] for i in range(start, end)
@@ -1118,8 +1129,13 @@ class Monitor14(QtWidgets.QMainWindow):
                     setattr(self, attr, fitted)
         self._apply_overlay_scale()
 
-    def _paint_overlay(self, xe, seg_e, xf, seg_f, why=None):
+    def _paint_overlay(self, xe, seg_e, xf, seg_f, why=None, compare=None):
         visible = 0
+        for i, item in enumerate(self._overlay_raw):
+            show = compare is not None and self.ch_enable[i] and self._ch_ok[i]
+            if show:
+                item.setData(*peak_envelope(xe, compare[i], self._overlay.width()))
+            item.setVisible(show)
         for i, curve in enumerate(self._overlay_curves):
             if not (self.ch_enable[i] and self._ch_ok[i]):
                 curve.setData([], [])
@@ -1630,6 +1646,7 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def _toggle_record(self, on: bool):
         import datetime
+        import os
         from pathlib import Path
         if on:
             # 录制中锁定可选列开关，防止表头按旧值写、行按新值写导致错位。
@@ -1641,8 +1658,11 @@ class Monitor14(QtWidgets.QMainWindow):
             rec_dir = (Path(sys.executable).resolve().parent / "records"
                        if getattr(sys, "frozen", False)
                        else Path(__file__).resolve().parent.parent / "records")
+            rec_dir = Path(os.environ.get("EV1_RECORDS_DIR") or rec_dir)
             rec_dir.mkdir(parents=True, exist_ok=True)
             self._csv_path = rec_dir / f"sleep_record_{ts}.csv"
+            if self._csv_path.exists():
+                self._csv_path = rec_dir / f"sleep_record_{ts}_{time.time_ns()}.csv"
             from exporters import CsvWriter
             import contract
             # 表头按契约三组列: 必需(含20路原始码值+20路光强) + 可选(OD/HbO/HbR) [+ 扩展]
@@ -1662,6 +1682,7 @@ class Monitor14(QtWidgets.QMainWindow):
             el = time.time()-self._t0
             header = list(getattr(self._writer, "header", [])) if self._writer else None
             if self._writer: self._writer.close(); self._writer = None
+            self._flush_filtered_file(close=True)
             # 文件时长 = 点开始到点停止的墙钟时长。设备停发(充电锁/链路断)时
             # 没有帧就没有行, 原本文件会在最后一帧处截断; 这里按实测采样率把
             # 空缺段补成空值行(测量列留空、seq=-1, 绝不写 0 冒充实测)。
@@ -2017,6 +2038,12 @@ class Monitor14(QtWidgets.QMainWindow):
                 except Exception: pass
             return
         self._writer.write_row(row); self._n_saved += 1
+        if self._n_saved == 1:
+            self._start_filtered_file()
+        if self._filtered_file is not None:
+            self._filtered_file.pending.append((self._n_eeg - 1, row[:4]))
+            if len(self._filtered_file.pending) >= 128:
+                self._flush_filtered_file()
         self._rec_last_timestamp_s = t
         if self._n_saved % 100 == 0:
             self._refresh_record_status()
@@ -2294,10 +2321,11 @@ class Monitor14(QtWidgets.QMainWindow):
         # 其余 3 路是补 0 的占位, 不能当数据画出来。
         n_ok = self.n_eeg if eeg_n is None else max(0, min(int(eeg_n), self.n_eeg))
         for i in range(n_ok):
-            self._ch_ok[i] = True
+            self._ch_ok[i] = self.filter_active[i]
         if raw is not None and not firmware_fnirs:
             for i in range(N_FNIRS):
                 self._ch_ok[self.n_eeg + i] = True
+        filter_break = device_id is not None and int(device_id) != self._device_id
         if device_id is not None:
             if int(device_id) != self._device_id:
                 self._eeg_lead_off[:] = [False] * self.n_eeg
@@ -2310,6 +2338,7 @@ class Monitor14(QtWidgets.QMainWindow):
         if self._seq_last >= 0:
             # seq 是 uint32，按 32 位回绕差值判丢包，不直接比较大小
             delta = (int(seq) - int(self._seq_last)) & 0xFFFFFFFF
+            filter_break |= delta != 1
             if delta == 0:
                 self._dups += 1                                   # 重复帧，不计丢包
             elif delta < 0x80000000:
@@ -2333,6 +2362,12 @@ class Monitor14(QtWidgets.QMainWindow):
         self._n_fn += 1
         if battery >= 0: self.battery_pct = float(battery)
         gap = min(int(lost_delta), self._GAP_FILL_MAX)
+        if t_dev_ms is not None and self._filter_last_time is not None:
+            elapsed = (int(t_dev_ms) - self._filter_last_time) & 0xFFFFFFFF
+            filter_break |= elapsed > 3000 / self.filter_fs
+        self._filter_last_time = int(t_dev_ms) if t_dev_ms is not None else None
+        if filter_break:
+            self._filter_breaks.append(self._n_eeg + gap)
         self._gap_filled += gap
         self._gap_truncated += int(lost_delta) - gap
         size = self.buf_eeg.shape[1]
@@ -2664,6 +2699,11 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def reset_buffers(self):
         """换数据源前清空波形与分析状态，避免上一条链路的旧数据混进新曲线。"""
+        self._flush_filtered_file()
+        self._filter_breaks.clear()
+        self._filter_last_time = None
+        self._configure_filter(self.filter_cfg)
+        self._clear_comparison()
         self._eeg_ring.fill(0)
         self.buf_eeg = self._eeg_ring[:, :self._eeg_ring.shape[1] // 2]
         self._scale_key = None
@@ -2741,6 +2781,8 @@ class Monitor14(QtWidgets.QMainWindow):
 
     def attach_receiver(self, receiver):
         """接实机：receiver 需提供 poll_frames()，调用后界面改为读设备数据。"""
+        if self._filtered_file is not None:
+            self._toggle_record(False)
         self.reset_buffers()
         self._receiver = receiver
         self.sim = False
@@ -2748,6 +2790,7 @@ class Monitor14(QtWidgets.QMainWindow):
         # 直接喂指标算法会把 brain_relax 算成常数并触发 exp 溢出。这里整段不参与，
         # 指标保持默认值，比显示一个错的数好。
         self.unit_unknown = getattr(receiver, "kind", "") in ("text", "text-file")
+        self._setup_filter_source(receiver)
         # 轴单位跟着链路走: 文本链路没折算过, 标 μV 就是假信息
         self.eeg_unit = "原始值·单位待定" if self.unit_unknown else "μV"
         self._apply_axis_labels()
@@ -2795,6 +2838,7 @@ class Monitor14(QtWidgets.QMainWindow):
             batch = self._receiver.poll_frames()
             for fr in batch:
                 self.push_frame(*fr) if isinstance(fr, tuple) else self.push_frame(**fr)
+            self._flush_filtered_file()
             if len(batch) > self._ui_max_batch:
                 self._ui_max_batch = len(batch)
         except Exception as e:
@@ -2839,6 +2883,7 @@ class Monitor14(QtWidgets.QMainWindow):
                 return
             self._last_draw = draw
         if self._recv == 0 or stale:
+            self._clear_comparison()
             for c in self.curves:
                 c.setData([], [])
             for tip in self._tips:
@@ -2899,7 +2944,7 @@ class Monitor14(QtWidgets.QMainWindow):
         visible = (self._solo,) if self._solo is not None else grid
         need_e = overlay or any(i < self.n_eeg for i in visible)
         need_f = overlay or any(i >= self.n_eeg for i in visible)
-        xe, seg_e = self._take(self.buf_eeg, i0_e, c_e, fe, recv) if need_e else (None, None)
+        xe, seg_e, compare = self._eeg_segment(i0_e, c_e, fe, recv) if need_e else (None, None, None)
         xf, seg_f = self._take(self.buf_fn, i0_f, c_f, ff, recv) if need_f else (None, None)
         now = time.monotonic()
         key = (self._page, self._solo, overlay, self.win_s, self._follow,
@@ -2914,16 +2959,19 @@ class Monitor14(QtWidgets.QMainWindow):
             # 单通道放大时只按这一路算：放大就是要看它自己的细节，拿 14 路里最大的
             # 那一路定档，小信号会被压成一条线（这正是上一版的问题）。
             cw = min(recv, max(2, int(self.win_s * fe)))
-            seg_base = seg_e if self._follow else self._take(self.buf_eeg, recv - cw, cw, fe, recv)[1]
+            seg_base = seg_e if self._follow else self._eeg_segment(recv - cw, cw, fe, recv)[1]
             if seg_base is None:
                 seg_base = seg_e
             if seg_base is not None:
                 view = None if seg_base is seg_e else seg_e
+                if compare is not None:
+                    view = np.hstack((seg_e, compare))
                 if self._solo is not None and self._solo < self.n_eeg:
                     seg_base = seg_base[self._solo:self._solo + 1]
                     view = None if view is None else view[self._solo:self._solo + 1]
                 self._auto_eeg_scale(seg_base, view)
         if seg_e is None and seg_f is None:
+            self._clear_comparison()
             if self._stack.currentWidget() is self._overlay_page:
                 self._paint_overlay(None, None, None, None, '超出缓冲范围')
                 return
@@ -2942,7 +2990,7 @@ class Monitor14(QtWidgets.QMainWindow):
         if self._follow:
             self._x_smooth_tick()
         if self._stack.currentWidget() is self._overlay_page:
-            self._paint_overlay(xe, seg_e, xf, seg_f)
+            self._paint_overlay(xe, seg_e, xf, seg_f, compare=compare)
             return
         # 网格页的 14 张图。EEG / fNIRS 各画各的：一边的缓冲覆盖不到，只清这一边，
         # 另一边的曲线照画（这就是上面说的"整屏消失"的修法）。
@@ -2954,7 +3002,8 @@ class Monitor14(QtWidgets.QMainWindow):
                                         "超出缓冲（仅存最近 %.0f s）"
                                         % (self.buf_eeg.shape[1] / fe))
                 else:
-                    self._paint(self.plots[i], self.curves[i], self._tips[i], i, xe, seg_e[i])
+                    self._paint(self.plots[i], self.curves[i], self._tips[i], i, xe, seg_e[i],
+                                None if compare is None else compare[i])
             elif seg_f is None:
                 self._paint_missing(self.plots[i], self.curves[i], self._tips[i], i, why_fn)
             else:
@@ -2969,7 +3018,8 @@ class Monitor14(QtWidgets.QMainWindow):
                                         "超出缓冲（仅存最近 %.0f s）"
                                         % (self.buf_eeg.shape[1] / fe))
                 else:
-                    self._paint(self._big, self._big_curve, self._big_tip, i, xe, seg_e[i])
+                    self._paint(self._big, self._big_curve, self._big_tip, i, xe, seg_e[i],
+                                None if compare is None else compare[i])
             elif seg_f is None:
                 self._paint_missing(self._big, self._big_curve, self._big_tip, i, why_fn)
             else:
@@ -3021,7 +3071,7 @@ class Monitor14(QtWidgets.QMainWindow):
             return self._hist_eeg
         return None
 
-    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int, max_pts=None):
+    def _take(self, buf, i0: int, cnt: int, fs: float, recv: int, max_pts=None, single=False):
         """取绝对样本区间 [i0, i0+cnt) 的 (x 秒, 二维切片)，支持回看全程历史。
 
         环形缓冲只有最近 B 个样本；更早的按块压进 HistoryArchive。这里先把
@@ -3029,7 +3079,7 @@ class Monitor14(QtWidgets.QMainWindow):
         整段都取不到才返回 (None, None) 让调用方清屏。
         返回完整数据，显示降采样留到各通道绘制时处理。
         """
-        if cnt < 2:
+        if cnt < (1 if single else 2):
             return None, None
         B = buf.shape[1]
         i1 = i0 + cnt
@@ -3074,7 +3124,7 @@ class Monitor14(QtWidgets.QMainWindow):
     def _draw_width(self, plot):
         return plot.width() if plot is self._big else self.plots[0].width()
 
-    def _paint(self, plot, curve, tip, i: int, x, y):
+    def _paint(self, plot, curve, tip, i: int, x, y, compare=None):
         """把第 i 路画到指定的图上；14 图小图与单通道大图共用这一份逻辑。
 
         两条规则不变：
@@ -3083,10 +3133,18 @@ class Monitor14(QtWidgets.QMainWindow):
            画出来就是一条贴 0 的假平线，现场会误判成"信号一直是 0"。
         2) 自动量程走分位数，单个毛刺不参与，否则一个坏帧就把整屏压平。
         """
+        if plot in self._raw_compare:
+            item = self._raw_compare[plot]
+            show = compare is not None and self.ch_enable[i] and self._ch_ok[i]
+            if show:
+                item.setData(*peak_envelope(x, compare, self._draw_width(plot)))
+            item.setVisible(show)
         if i < self.n_eeg:
             if not (self.ch_enable[i] and self._ch_ok[i]):
                 curve.setData([], [])
-                tip.setText("无数据（本链路未发送该通道）"); tip.show()
+                tip.setText("采集参数中未启用此通道" if not self.filter_active[i]
+                            else "无数据（本链路未发送该通道）")
+                tip.show()
                 plot.setYRange(-1.0, 1.0, padding=0)
                 self._hide_ylabels(i)
                 return
@@ -3095,7 +3153,7 @@ class Monitor14(QtWidgets.QMainWindow):
             # 纵轴一律按"屏幕上这段数据"定：Y 轴已不接受鼠标缩放（setMouseEnabled(y=False)），
             # 所以不存在抢用户视野的问题。旧做法是手动缩放后冻结 Y，结果拖到直流漂移的
             # 另一段时曲线整段画在框外，屏幕上什么都没有 —— 现场当成"数据没了"。
-            self._fit_y(plot, i, y)
+            self._fit_y(plot, i, y if compare is None else np.concatenate((y, compare)))
             return
         if not (self.ch_enable[i] and self._ch_ok[i]):
             curve.setData([], [])
@@ -3114,6 +3172,8 @@ class Monitor14(QtWidgets.QMainWindow):
         图上就有"两个六位数字 + 一片空白"，现场读到的是一组对不上的数
         （放大以后纵轴数值不对，就是这么来的）。
         """
+        if plot in self._raw_compare:
+            self._raw_compare[plot].hide()
         curve.setData([], [])
         if not (self.ch_enable[i] and self._ch_ok[i]):
             tip.setText("无数据（本链路未发送该通道）")
@@ -3136,7 +3196,8 @@ class Monitor14(QtWidgets.QMainWindow):
         if i < self.n_eeg:
             if self.eeg_scale_auto and y.size:
                 rs = self._robust_span(y)
-                mid = rs[0] if rs is not None else float(np.median(y))
+                finite = y[np.isfinite(y)] if rs is None else None
+                mid = rs[0] if rs is not None else (float(np.median(finite)) if finite.size else 0.0)
                 if np.isfinite(mid):
                     # padding=0: pyqtgraph 默认再给 2% 边距，叠上自己的余量就更扁了
                     plot.setYRange(mid - self.eeg_scale, mid + self.eeg_scale, padding=0)

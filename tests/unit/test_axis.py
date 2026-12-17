@@ -398,6 +398,7 @@ def test_y_ticks_are_not_si_shrunk(mon):
 
 def test_plotted_value_equals_received_value(mon):
     """画到曲线上的数必须就是收到的数，不许做任何缩放。"""
+    mon._filter_view.setCurrentText("原始波形")
     vals = [-120362.52, -120373.43, -120243.03]
     _push(mon, vals)
     y = [round(float(v), 2) for v in list(mon.curves[0].getData()[1])[-3:]]
@@ -486,6 +487,7 @@ def test_grid_shows_y_range_as_labels_and_big_shows_raw(mon):
 
     网格里另有左上/左下两个 QLabel 写上下限作冗余读数，窄窗口轴被裁时仍能读到数。
     """
+    mon._filter_view.setCurrentText("原始波形")
     _push(mon, [-104300.0 + (i % 7) for i in range(600)])
     axg = mon.plots[0].getAxis("left")
     assert axg.style["showValues"] is True
@@ -505,6 +507,7 @@ def test_grid_shows_y_range_as_labels_and_big_shows_raw(mon):
 
 def test_zoom_does_not_change_the_numbers(mon, app):
     """缩横轴只是换一段数据看，纵轴刻度必须还是原始量级，不能变成 -104.3。"""
+    mon._filter_view.setCurrentText("原始波形")
     mon.fs_eeg = mon.fs_fnirs = 100.0
     _push(mon, [-104300.0 + (i % 9) for i in range(3000)])
     mon.resize(1200, 700); mon.show()
@@ -783,6 +786,7 @@ def test_relabel_at_large_range_does_not_shrink_ticks(mon, app):
     from PyQt5 import QtGui
 
     mon.fs_eeg = mon.fs_fnirs = 500.0
+    mon._filter_view.setCurrentText("原始波形")
     _push(mon, [-161437.0 + (i % 7) * 5 for i in range(1000)])
     mon.show()
     for _ in range(4):
