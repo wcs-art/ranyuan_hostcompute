@@ -6,6 +6,7 @@ from PyQt5 import QtCore, QtWidgets
 import pyqtgraph as pg
 
 import contract
+import device_frame
 from eeg_filter import FilterSettings, EEGFilter, LiveWave
 from eeg_filter_panel import FilterDialog
 from eeg_filtered_csv import LiveCSV
@@ -17,6 +18,10 @@ class EEGWaveMixin:
         self.save_filtered = False
         self._filtered_file = None
         self._filter_breaks = []
+        self._voltage_view = QtWidgets.QComboBox()
+        self._voltage_view.addItems(["电极端折算电压", "ADS 输入端电压"])
+        self._voltage_view.setAccessibleName("EEG 显示电压")
+        self._voltage_view.currentIndexChanged.connect(self._voltage_changed)
         self._filter_view = QtWidgets.QComboBox()
         self._filter_view.addItems(["原始波形", "滤波波形", "原始 / 滤波对比"])
         self._filter_view.setCurrentIndex(1)
@@ -25,6 +30,7 @@ class EEGWaveMixin:
         self.btn_filter.clicked.connect(self._edit_filter)
         self.filter_status = QtWidgets.QLabel()
         self.filter_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        layout.addWidget(self._voltage_view)
         layout.addWidget(self.btn_filter)
         layout.addWidget(self._filter_view)
         layout.addWidget(self.filter_status, 10)
@@ -47,6 +53,21 @@ class EEGWaveMixin:
 
     def _setup_filter_source(self, receiver):
         cfg = contract.load_run_config()
+        # 在接入时记录解码器实际使用的前置增益，回看时不再读取可变化的配置文件。
+        self._preamp = device_frame.current_gain()[2]
+        unknown = getattr(self, "unit_unknown", False)
+        self._voltage_view.setEnabled(not unknown)
+        with QtCore.QSignalBlocker(self._voltage_view):
+            if unknown and self._voltage_view.currentIndex() >= 0:
+                self._last_voltage_view = self._voltage_view.currentIndex()
+                self._voltage_view.setPlaceholderText("文本原始值")
+                self._voltage_view.setCurrentIndex(-1)
+            elif not unknown and self._voltage_view.currentIndex() < 0:
+                self._voltage_view.setCurrentIndex(self._last_voltage_view)
+        self._voltage_view.setToolTip(
+            "文本链路的单位未确认，仅显示原始值。" if unknown else
+            f"ADS 输入端 = 电极端 × {self._preamp:g}。仅改变波形显示，记录和导出始终使用电极端折算值。")
+        self._voltage_factor = self._display_factor()
         rx = getattr(receiver, "_rx", receiver)
         real = getattr(receiver, "kind", "") == "real"
         # 按配置采样率设计系数，不能用 USB/UDP 到达间隔反复改变截止频率。
@@ -106,9 +127,36 @@ class EEGWaveMixin:
         self.filter_status.setText(info)
         self.filter_status.setToolTip(" · ".join(options) + "\n实时滤波有相位延迟，时间戳与原始采样一致。")
 
+    def _display_factor(self):
+        return self._preamp if not self.unit_unknown and self._voltage_view.currentIndex() == 1 else 1.0
+
+    def _voltage_changed(self):
+        factor = self._display_factor()
+        # 叠加页共用固定的左轴。等比转换已有视窗，保留缩放位置和 fNIRS 右轴。
+        ratio = factor / self._voltage_factor
+        self._voltage_factor = factor
+        self._overlay_eeg_range = tuple(v * ratio for v in self._overlay_eeg_range)
+        self._overlay.setYRange(*self._overlay_eeg_range, padding=0)
+        self._apply_axis_labels()
+        self._view_changed()
+
+    def _log_eeg_display(self):
+        if getattr(self._receiver, "kind", None) != "real":
+            return
+        mask = sum(1 << i for i, enabled in enumerate(self.filter_active) if enabled)
+        inputs = getattr(getattr(self._receiver, "_rx", None), "eeg_input", None)
+        ref = "" if inputs is None else f" REF={int(inputs[0])} RLD={int(inputs[1])}"
+        scale = "逐通道自动" if self.eeg_scale_auto else f"±{self.eeg_scale:g} μV"
+        self.eegDisplayChanged.emit(
+            f"[EEG] 采集配置 MASK={mask:02X}{ref} fs={self.filter_fs:g}Hz "
+            f"前置增益={self._preamp:g} 显示={self._voltage_view.currentText()} "
+            f"{self._filter_view.currentText()} 分图量程={scale}")
+
     def _view_changed(self):
         self._filter_label()
+        self._log_eeg_display()
         self._clear_comparison()
+        self._eeg_scales.fill(0)
         self._scale_key = self._last_draw = None
         self._tick(repaint_only=True)
 
@@ -124,11 +172,19 @@ class EEGWaveMixin:
     def _eeg_segment(self, first, count, fs, recv):
         x, raw = self._take(self.buf_eeg, first, count, fs, recv)
         mode = self._filter_mode()
-        if raw is None or not mode:
-            return x, raw, None
-        start = int(round(x[0] * fs))
-        filtered = self._read_filtered(start, start + len(x))
-        return x, filtered, raw if mode == 2 else None
+        if raw is None:
+            return x, None, None
+        # raw 和 filtered 可能直接引用采集环和滤波缓存，禁止原地修改。
+        data = raw
+        if mode:
+            start = int(round(x[0] * fs))
+            data = self._read_filtered(start, start + len(x))
+        compare = raw if mode == 2 else None
+        if self._voltage_factor != 1.0:
+            data = data * self._voltage_factor
+            if compare is not None:
+                compare = compare * self._voltage_factor
+        return x, data, compare
 
     def _filtered_error(self, exc):
         self._rec_status_error = True

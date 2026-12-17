@@ -39,8 +39,10 @@ AUTO_GLITCH_X = 4.0
 #: 自动量程在峰值上再留的余量。1.05 = 曲线几乎贴着上下边框,
 #: 这是"看得出浮动"的关键: 留太多就是一条压扁的线(现场原话: 太紧凑)。
 AUTO_PAD = 1.05
+EEG_SCALE_CHOICES = (100.0, 200.0, 500.0)
 #: 量程下限, 防止纯噪声被放大成满屏（那不是"浮动", 是没有信号）
-AUTO_MIN_SCALE = 10.0
+AUTO_MIN_SCALE = 0.01  # 电极端 μV
+ADS_MIN_SCALE = 0.1    # ADS 输入端 μV，与交接版一致
 MAX_DRAW = 20000
 
 
@@ -353,6 +355,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
     recordStateChanged = QtCore.pyqtSignal(str)
     recordStatusChanged = QtCore.pyqtSignal(str)
     deviceEventReceived = QtCore.pyqtSignal(int, int, object)
+    eegDisplayChanged = QtCore.pyqtSignal(str)
 
     def __init__(self, eeg_names=None, sim=False):
         super().__init__()
@@ -405,11 +408,13 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self.n_rawpair_invalid = 0     # 用户指定直算时, 双波长非正/NaN 被拒的帧数(可见失败)
         self.n_all_zero_raw = 0        # 直算口径下整帧双波长字段全 0 的帧数(现场无信号可见化)
         self.extra_cols = False  # 是否写 S8 姿态/S9 指标扩展列(默认不写)
-        self.eeg_scale = 100.0
+        self.eeg_scale = 100.0  # 固定档的公共半量程
+        self._eeg_scales = np.zeros(self.n_eeg)
         # 文档 §1/§3.6: ΔHbO2/ΔHbR 显示单位是 µM。MBLL 内部先解出 mM，
         # 在 _derive_fnirs 唯一出口 ×1000；纵轴默认 ±500 µM。
         self.fnirs_scale = 500.0
         # 轴单位: 二进制链路是折算后的 μV / µM; 文本链路的单位还没确认, 只能标"原始值"
+        self.unit_unknown = False
         self.eeg_unit = "μV"
         self.fnirs_unit = "µM"
         self.fnirs_version = 0  # 1=暗场，2=十槽旧帧，3=三板，4=十槽分组帧
@@ -475,9 +480,10 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         # 默认自动量程：真机增益未知时固定量程会把波形画到框外
         self.eeg_scale_auto = True
         self.cmb_scale = QtWidgets.QComboBox()
-        self.cmb_scale.addItems(["幅度: EEG 自动(按实测峰值)", "幅度: EEG±100μV",
-                                 "幅度: EEG±200μV", "幅度: EEG±500μV"])
+        self.cmb_scale.addItem("幅度: EEG 自动(按实测峰值)")
+        self.cmb_scale.addItems([f"幅度: EEG±{v:g}μV" for v in EEG_SCALE_CHOICES])
         self.cmb_scale.setCurrentIndex(0)
+        self.cmb_scale.setToolTip("自动档按每个 EEG 通道独立缩放。比较绝对幅度请看刻度，或切换固定档。")
         self.cmb_scale.currentIndexChanged.connect(self._set_eeg_scale)
         # fNIRS 幅度档位（2026-12-05 用户明确要求加，与 EEG 的 cmb_scale 并列）。
         # 0=自动：沿用原逻辑（固件帧按鲁棒分位贴合，文本帧固定 ±500）；
@@ -774,7 +780,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._overlay.showGrid(x=True, y=True)
         self._overlay.setMouseEnabled(x=True, y=False)
         self._overlay.setLabel('bottom', '时间', units='s')
-        self._overlay.setLabel('left', 'EEG', units=self.eeg_unit)
+        self._overlay.setLabel('left', self._eeg_axis_name(), units=self.eeg_unit)
         self._overlay.setLabel('right', 'fNIRS ΔHbO2', units=self.fnirs_unit)
         self._style_axes(self._overlay)
         right_axis = self._overlay.getAxis('right')
@@ -1106,7 +1112,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             return
         lo, hi = self._view_bounds(self._overlay)
         for buf, fs, start, end, minimum, attr in (
-            (self.buf_eeg, self.fs_eeg, 0, self.n_eeg, 20.0, '_overlay_eeg_range'),
+            (self.buf_eeg, self.fs_eeg, 0, self.n_eeg, 2 * self._min_eeg_scale(), '_overlay_eeg_range'),
             (self.buf_fn, self.fs_fnirs, self.n_eeg, self.n_total, 0.02,
              '_overlay_fnirs_range'),
         ):
@@ -1162,7 +1168,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
     def _solo_header(self, i: int) -> str:
         """放大页标题必须写单位和指标：波长视图要能看出当前是波长1还是波长2。"""
         if i < self.n_eeg:
-            unit = self.eeg_unit
+            unit = self.eeg_unit if self.unit_unknown else f"{self._voltage_view.currentText()} ({self.eeg_unit})"
         elif self.wave_view:
             unit = f"ADC码·波长{1 if self.show_hbo else 2}"
         else:
@@ -1181,7 +1187,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             # 文本链路 unit_unknown 时 eeg_unit 写"原始值·单位待定"，短标签放不下
             # 那么长的括号，仍只写 EEG，完整单位去放大页看。
             unit = None if (short and getattr(self, 'unit_unknown', False)) else self.eeg_unit
-            plot.setLabel('left', 'EEG', units=unit)
+            plot.setLabel('left', self._eeg_axis_name(), units=unit)
         else:
             # S1: 默认按 ΔHbO2/ΔHbR 标注, 量纲 µM, 由上位机 MBLL 解算。
             # 最初的两路显示：图内也写当前是波长1还是波长2，单位 ADC码。
@@ -1282,7 +1288,10 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         """幅度标尺: 0=自动, 1~3=固定 ±100/±200/±500μV。"""
         self.eeg_scale_auto = (i == 0)
         if not self.eeg_scale_auto:
-            self.eeg_scale = (100.0, 200.0, 500.0)[max(0, min(i - 1, 2))]
+            self.eeg_scale = EEG_SCALE_CHOICES[i - 1]
+        self._eeg_scales.fill(0)
+        self._log_eeg_display()
+        self._tick(repaint_only=True)
 
     def _set_fnirs_scale(self, i: int):
         """fNIRS 幅度标尺: 0=自动, 1~5=固定 ±50/±100/±500/±1000/±2000。
@@ -1481,6 +1490,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             a, b = self._view_bounds(p)
             if abs(a - v0) > 1e-6 or abs(b - v1) > 1e-6:
                 p.setXRange(v0, v1, padding=0)
+    def _eeg_axis_name(self):
+        return "EEG" if self.unit_unknown or not self._voltage_view.currentIndex() else "EEG · ADS"
+
     def _apply_axis_labels(self):
         """单位随链路变：二进制是折算后的 μV，文本是未换算的原始值。
 
@@ -1491,7 +1503,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         if self._solo is not None:
             self._set_left_label(self._big, self._solo)
             self._lbl_solo.setText(self._solo_header(self._solo))
-        self._overlay.setLabel('left', 'EEG', units=self.eeg_unit)
+        self._overlay.setLabel('left', self._eeg_axis_name(), units=self.eeg_unit)
         # S1: 无论链路是 fw100 还是文本, fNIRS 都按 ΔHbO2/ΔHbR 显示, 由上位机解算。
         if self.wave_view:
             self._overlay.setLabel(
@@ -1526,54 +1538,28 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         except Exception:  # noqa: BLE001
             return None
 
-    def _scale_of(self, seg) -> float:
-        """这一段数据需要的半幅量程（贴峰、抗毛刺、有下限）。取不到返回 0。
+    def _min_eeg_scale(self):
+        if self.unit_unknown:
+            return 10.0  # 文本链路保留原量程
+        return ADS_MIN_SCALE if self._voltage_view.currentIndex() else AUTO_MIN_SCALE
 
-        三处必须注意：
-        1) 用 (max-min)/2 而不是 max(|x|)：真实信号带直流偏置时（如原始码值在
-           -8700 附近），按绝对值定量程会得到 20000 却把波形压在框边。
-        2) 跳过最大值等于最小值的通道：单列文本模式下只有 CH1 有数据，其余通道
-           全是 0 补位，混进来会把峰峰值从 3000 拉到 12000，量程直接锁死在最高档。
-        3) 量程要抗毛刺（走 _robust_span 的分位数），否则一个坏帧就把整屏压平。
-        """
-        try:
-            spans = []
-            for row in np.atleast_2d(seg):
-                rs = self._robust_span(row)
-                if rs is not None:
-                    spans.append(rs[1] * 2.0)     # 半幅 -> 峰峰
-            peak = max(spans) / 2.0 if spans else 0.0
-        except Exception:  # noqa: BLE001
-            return 0.0
-        if not np.isfinite(peak) or peak <= 0:
-            return 0.0
-        # 量程直接贴合峰值，不再按 1/2/5 取整：
-        # 取整会让 126 的峰峰落到 100 档（只占 63%）甚至 200 档（31%），
-        # 现场的原话就是"太紧凑，看不出波形浮动"。VOFA 的 Auto 也是贴极值。
-        return max(peak * AUTO_PAD, AUTO_MIN_SCALE)
+    def _scale_of(self, row) -> float:
+        """单通道半量程，忽略直流偏置和孤立毛刺。"""
+        span = self._robust_span(row)
+        return max(span[1] * AUTO_PAD if span else 0.0, self._min_eeg_scale())
 
-    def _auto_eeg_scale(self, base_seg, view_seg=None):
-        """定纵轴半幅量程。base_seg = 基准段（最近一窗），view_seg = 当前视图段。
+    def _auto_eeg_scale(self, channels, base_seg, view_seg=None):
+        """各路独立保留回差。横向放大时以最近一窗为基准，回看更大的波形时允许扩展。"""
+        for i in channels:
+            if i >= self.n_eeg:
+                continue
+            want = self._scale_of(base_seg[i])
+            if view_seg is not None:
+                want = max(want, self._scale_of(view_seg[i]))
+            prev = self._eeg_scales[i]
+            if want > prev * AUTO_HYST or want < prev / AUTO_HYST:
+                self._eeg_scales[i] = want
 
-        为什么要分成两段：纵轴是测量读数，横轴缩放只该改"看哪段时间"。
-        旧写法只拿可见段定量程 —— 从 5 s 放大到 0.2 s，可见段的峰峰值小 25 倍，
-        纵轴读数就跟着从 -122081~-118623 变成 -121654~-119770，同一条曲线在两种
-        缩放下列出两组数，现场会认为测量值本身在变（实测量程 3459 -> 1884）。
-
-        现在基准恒定取"最近一窗"，缩放不影响；只有当视图里的数据确实比基准大一截
-        （缩出去看更早的、幅度更大的历史）才抬高量程，避免削顶。只抬不压，
-        缩回来时基准接管，读数自动回到原值。
-        """
-        want = self._scale_of(base_seg)
-        if view_seg is not None:
-            need = self._scale_of(view_seg)
-            if need > want:
-                want = need
-        if want <= 0:
-            return
-        # 回差收到 ±15%：贴合得紧，但不会每一帧都跟着噪声跳档
-        if want > self.eeg_scale * AUTO_HYST or want < self.eeg_scale / AUTO_HYST:
-            self.eeg_scale = want
     def _open_verify(self):
         from verify_center import VerifyCenter
         dlg = VerifyCenter(self); dlg.exec_()
@@ -2601,8 +2587,10 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             fps_s = f"{self.fs_measured:.1f}Hz" if self.fs_measured else "--Hz"
             # 文本链路没做过折算, 标 μV 就是假信息
             unit = "原始值" if getattr(self, "unit_unknown", False) else "μV"
-            head = (f"帧率 {fps_s} | 累计帧 {self._recv} | {loss_s}"
-                    f" | 量程±{self.eeg_scale:.0f}{unit}")
+            scale = "逐通道自动量程" if self.eeg_scale_auto else f"量程±{self.eeg_scale:g}{unit}"
+            if self._stack.currentWidget() is self._overlay_page:
+                scale = "叠加共用纵轴"
+            head = f"帧率 {fps_s} | 累计帧 {self._recv} | {loss_s} | {scale}"
             if self._gap_truncated:
                 # 失败必须可见：超上限没补的缺口要报出来，不能悄悄丢。
                 head += f" | 缺口未补 {self._gap_truncated}点"
@@ -2758,7 +2746,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._sim_seq = 0
         self.fs_measured = 0.0
         self._fs_snapped = False      # 换源后重新按实测帧率校准
-        self.eeg_scale = 100.0
+        self._eeg_scales.fill(0)
         self._ch_ok = [False]*self.n_total     # 换源后重新判定哪些通道有数据
         self._t_rx = None
         self.eeg_quality = ["--"] * self.n_eeg
@@ -2791,6 +2779,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         # 指标保持默认值，比显示一个错的数好。
         self.unit_unknown = getattr(receiver, "kind", "") in ("text", "text-file")
         self._setup_filter_source(receiver)
+        self._log_eeg_display()
         # 轴单位跟着链路走: 文本链路没折算过, 标 μV 就是假信息
         self.eeg_unit = "原始值·单位待定" if self.unit_unknown else "μV"
         self._apply_axis_labels()
@@ -2954,22 +2943,15 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                            or now >= getattr(self, '_scale_next', 0))
         if self._scale_due:
             self._scale_key, self._scale_next = key, now + 0.16
-        if self._scale_due and need_e and self.eeg_scale_auto and not overlay:
-            # 量程基准固定取"最近一窗"，不看横轴缩放到哪里（详见 _auto_eeg_scale）。
-            # 单通道放大时只按这一路算：放大就是要看它自己的细节，拿 14 路里最大的
-            # 那一路定档，小信号会被压成一条线（这正是上一版的问题）。
-            cw = min(recv, max(2, int(self.win_s * fe)))
-            seg_base = seg_e if self._follow else self._eeg_segment(recv - cw, cw, fe, recv)[1]
-            if seg_base is None:
-                seg_base = seg_e
-            if seg_base is not None:
-                view = None if seg_base is seg_e else seg_e
-                if compare is not None:
-                    view = np.hstack((seg_e, compare))
-                if self._solo is not None and self._solo < self.n_eeg:
-                    seg_base = seg_base[self._solo:self._solo + 1]
-                    view = None if view is None else view[self._solo:self._solo + 1]
-                self._auto_eeg_scale(seg_base, view)
+        if self._scale_due and seg_e is not None and self.eeg_scale_auto and not overlay:
+            view = seg_e if compare is None else np.hstack((seg_e, compare))
+            base = view
+            if not self._follow:
+                cw = min(recv, max(2, int(self.win_s * fe)))
+                _, recent, recent_raw = self._eeg_segment(recv - cw, cw, fe, recv)
+                if recent is not None:
+                    base = recent if recent_raw is None else np.hstack((recent, recent_raw))
+            self._auto_eeg_scale(visible, base, None if base is view else view)
         if seg_e is None and seg_f is None:
             self._clear_comparison()
             if self._stack.currentWidget() is self._overlay_page:
@@ -3198,11 +3180,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 rs = self._robust_span(y)
                 finite = y[np.isfinite(y)] if rs is None else None
                 mid = rs[0] if rs is not None else (float(np.median(finite)) if finite.size else 0.0)
-                if np.isfinite(mid):
-                    # padding=0: pyqtgraph 默认再给 2% 边距，叠上自己的余量就更扁了
-                    plot.setYRange(mid - self.eeg_scale, mid + self.eeg_scale, padding=0)
-                else:
-                    plot.setYRange(-self.eeg_scale, self.eeg_scale, padding=0)
+                half = self._eeg_scales[i] or self._min_eeg_scale()
+                plot.setYRange(mid - half, mid + half, padding=0)
             else:
                 # 手动档: 保持 ±量程 的绝对语义, 不跟随信号漂移
                 plot.setYRange(-self.eeg_scale, self.eeg_scale, padding=0)
@@ -3240,7 +3219,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             if not (hi > lo):
                 return
             big = max(abs(lo), abs(hi))
-            fmt = "{:.0f}" if big >= 10 else "{:.3f}"
+            fmt = "{:.0f}" if big >= 10 and (i >= self.n_eeg or hi - lo >= 1) else "{:.3f}"
             key = (fmt.format(lo), fmt.format(hi))
             if self._ytick_cache.get(id(plot)) != key:
                 self._ytick_cache[id(plot)] = key

@@ -137,7 +137,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-17-v04-CFG]")
+                            "  [build 2026-12-17-v04-CFG-EEG2]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -416,6 +416,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 这里只做镜像，避免两处各自 setText 出现"按钮说开始、标签说记录中"。
         self.mon.recordStateChanged.connect(self._apply_record_state)
         self.mon.recordStatusChanged.connect(self.lbl_store.setText)
+        self.mon.eegDisplayChanged.connect(self._say)
         self.mon.deviceEventReceived.connect(self._on_device_event)
         self._pending_soft_mark = None
         self._soft_mark_timer = QtCore.QTimer(self)
@@ -1984,7 +1985,7 @@ MainWindow = ClassicMainWindow
 
 
 def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
-         baud=None, auto_connect: bool = True):
+         baud=None, auto_connect: bool = True, eeg_log=None):
     """source 为 None 时不产生任何数据；接上后按名字传参推给界面。
 
     start_error: 启动时链路打不开的原因。此时窗口照常打开、参数预填好，
@@ -1999,6 +2000,8 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
     app = QtWidgets.QApplication(sys.argv)
     w = ClassicMainWindow(protocol=protocol, baud=baud)
     w.mon.extra_cols = bool(extra_cols)
+    if eeg_log is not None:
+        w.mon.eegDisplayChanged.connect(eeg_log)
     if source is not None:
         w._sync_ui_to_source(source)     # 先把参数填进下拉框, 失败时也能一键重试
     if start_error:

@@ -227,7 +227,7 @@ def test_single_glitch_does_not_flatten_the_waveform(mon):
     vals[2500] = -127968.1
     _push(mon, vals)
     assert _yspan(mon) < 2000.0, f"量程被毛刺撑开: {_yspan(mon)}"
-    assert mon.eeg_scale <= 300.0, f"量程档位还停在 {mon.eeg_scale}"
+    assert _yspan(mon) / 2 <= 300.0
 
 
 def test_wide_real_signal_still_uses_the_height(mon):
@@ -363,12 +363,14 @@ def test_solo_range_uses_only_that_channel(mon):
         mon.push_frame(seq=i + 1, eeg_uv=[big[i], small[i], 0.0, 0.0],
                        hbo=[0.0] * 10, hbr=[0.0] * 10, raw=None, eeg_n=2)
     mon._tick()
-    s_all = mon.eeg_scale
-    mon._solo_plot(1)                                    # 放大小信号那一路
-    assert mon.eeg_scale < s_all / 20.0, \
-        f"放大 CH2 后量程仍是 {mon.eeg_scale}（14 路全局档 {s_all}），小信号会被压平"
+    ch1, ch2 = _yspan(mon), _yspan(mon, 1)
+    assert 0 < ch2 < ch1 / 20.0
+    mon._solo_plot(1)
+    lo, hi = mon._big.getViewBox().viewRange()[1]
+    assert hi - lo == pytest.approx(ch2)
     mon._restore_grid()
-    assert mon.eeg_scale > s_all / 3.0, "还原后量程要回到按全部通道算"
+    assert _yspan(mon) == pytest.approx(ch1)
+    assert _yspan(mon, 1) == pytest.approx(ch2)
 
 
 def test_auto_scale_fills_the_height(mon):
@@ -642,10 +644,10 @@ def test_y_reading_matches_the_view_after_zoom(mon):
     mon._on_manual_zoom(0)
     mon._tick(force=True)
     lo, hi = mon.plots[0].getViewBox().viewRange()[1]
-    assert mon._ylbl_hi[0].text() == f"{hi:.0f}", \
-        f"上限读数 {mon._ylbl_hi[0].text()} != 视野 {hi:.0f}"
-    assert mon._ylbl_lo[0].text() == f"{lo:.0f}", \
-        f"下限读数 {mon._ylbl_lo[0].text()} != 视野 {lo:.0f}"
+    # 滤波后可能小于 1 μV，显示到小数点后三位，上下限必须可区分。
+    assert mon._ylbl_hi[0].text() == f"{hi:.3f}"
+    assert mon._ylbl_lo[0].text() == f"{lo:.3f}"
+    assert mon._ylbl_hi[0].text() != mon._ylbl_lo[0].text()
 
 
 def test_fnirs_ring_keeps_recent_samples(mon):

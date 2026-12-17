@@ -229,7 +229,7 @@ def main() -> None:
     from main_window import main as new_main
     new_main(source=src, extra_cols=opts["extra_cols"], start_error=start_err,
              protocol=opts.get("protocol"), baud=opts["baud"],
-             auto_connect=auto_connect)
+             auto_connect=auto_connect, eeg_log=log)
 
 
 if __name__ == "__main__":

@@ -121,6 +121,7 @@ def test_record_and_zero_phase(mon, tmp_path, monkeypatch):
     mon._toggle_record(True)
     for i in range(400):
         push(mon, i, 27.)
+    mon._voltage_view.setCurrentIndex(1)  # 录制中切换只影响显示
     for i in range(410, 810):
         push(mon, i, -28.)
     push(mon, 900, 21.)
@@ -145,3 +146,56 @@ def test_record_and_zero_phase(mon, tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         export_offline(raw, raw, FilterSettings(), 1000, [True]*4)
     assert raw.read_bytes() == snapshot
+
+def test_voltage_switch_uses_session_gain_and_preserves_buffers(mon, monkeypatch):
+    import device_frame
+    monkeypatch.setattr(device_frame, "current_gain", lambda: (24., 4.5, 500.))
+    log = []
+    mon.eegDisplayChanged.connect(log.append)
+    rx = SimpleNamespace(eeg_channel_mask=3, eeg_rate_hz=1000, eeg_input=(True, True))
+    mon.attach_receiver(SimpleNamespace(kind="real", _rx=rx))
+    assert "MASK=03 REF=1 RLD=1" in log[-1]
+    for i in range(400):
+        push(mon, i, 1 + np.sin(i / 10))
+    mon.paused = True
+    mon._filter_view.setCurrentIndex(2)
+    raw = mon.buf_eeg[:, :400].copy()
+    filtered = mon._read_filtered(0, 400).copy()
+    curve = mon.curves[1].getData()[1].copy()
+    compare = mon._raw_compare[mon.plots[1]].getData()[1].copy()
+    mon._voltage_view.setCurrentText("ADS 输入端电压")
+    assert "ADS 输入端电压" in log[-1]
+    np.testing.assert_allclose(mon.curves[1].getData()[1], curve * 500)
+    np.testing.assert_allclose(mon._raw_compare[mon.plots[1]].getData()[1], compare * 500)
+    np.testing.assert_equal(mon.buf_eeg[:, :400], raw)
+    np.testing.assert_equal(mon._read_filtered(0, 400), filtered)
+    mon._solo_plot(1)
+    assert "ADS" in mon._lbl_solo.text()
+    np.testing.assert_allclose(mon._big_curve.getData()[1], curve * 500)
+    mon._restore_grid()
+    mon.view_tabs.setCurrentIndex(1)
+    fn_range = mon._overlay_fnirs_range
+    mon._filter_view.setCurrentIndex(0)
+    np.testing.assert_allclose(mon._overlay_curves[1].getData()[1], compare * 500)
+    mon._voltage_view.setCurrentIndex(0)
+    np.testing.assert_allclose(mon._overlay_curves[1].getData()[1], compare)
+    assert mon._overlay_fnirs_range == fn_range
+    assert mon._overlay_eeg_range == pytest.approx((-100., 100.))
+
+
+def test_small_signal_auto_scale_and_text_isolation(mon):
+    mon._filter_view.setCurrentIndex(0)
+    for i in range(400):
+        mon.push_frame(i, [100 * (-1)**i, 15 + .003 * (-1)**i, 0., 0.],
+                       [0.]*10, [0.]*10, t_dev_ms=i)
+    mon._tick(repaint_only=True)
+    lo, hi = mon.plots[1].getViewBox().viewRange()[1]
+    assert hi - lo == pytest.approx(.02)
+    assert mon._ylbl_hi[1].text() != mon._ylbl_lo[1].text()
+    mon._voltage_view.setCurrentIndex(1)
+    mon.attach_receiver(SimpleNamespace(kind="text"))
+    assert not mon._voltage_view.isEnabled()
+    for i in range(40):
+        push(mon, i, 42.)
+    mon._tick(repaint_only=True)
+    np.testing.assert_equal(mon.curves[0].getData()[1], 42.)
