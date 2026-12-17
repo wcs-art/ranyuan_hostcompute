@@ -1,6 +1,7 @@
 """链路接收：WiFi（UDP/TCP 服务端/客户端）+ 串口，只出字节不解析帧。"""
 from __future__ import annotations
 from typing import Optional, Union
+from types import SimpleNamespace
 
 from datetime import datetime
 import json
@@ -260,7 +261,7 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
             err = re.search(rb"ERR [^\r\n]*\r?\n", received)
             if err:
                 raise LinkError(f"{command} 设置失败，{err.group().decode('ascii', 'replace').strip()}")
-        if command in ("RUN UART", "RUN UDP", "STOP", "STATUS"):
+        if command.startswith("RUN ") or command in ("STOP", "STATUS"):
             err = re.search(rb"ERR (?:RUN|STOP|BUSY|CHARGE LOCK|DEVICE|UNKNOWN)[^\r\n]*\r?\n", received)
             if err:
                 raise LinkError(f"{command}: {err.group().decode('ascii', 'replace').strip()}")
@@ -395,9 +396,9 @@ _STOP_IDLE = b"OK STOP IDLE"
 def _run_profile(cfg):
     return (cfg.get("eeg_channel_mask") in (None, 0x0F) and
             cfg.get("optical_mode") == "SEQ" and
-            int(cfg.get("eeg_rate_hz") or 1000) == 1000 and
-            int(cfg.get("eeg_channels") or 4) == 4 and
-            float(cfg.get("eeg_gain", 24)) == 24 and
+            cfg.get("eeg_rate_hz", 1000) == 1000 and
+            cfg.get("eeg_channels", 4) == 4 and
+            cfg.get("eeg_gain", 24) == 24 and
             cfg.get("optical_led_codes") == [[25, 25]] * 4)
 
 
@@ -473,7 +474,7 @@ def _legacy_input_support(ser, eeg_input):
     return _input_supported(_INPUT_STATUS.search(reply), eeg_input)
 
 
-def _prepare_run(ser, pre, eeg_input):
+def _prepare_run(ser, pre, eeg_input, *, require_cfg=False):
     """共用待机检查。禁止关闭正在执行的工程测试或绕开充电锁。"""
     if _boot_log_offset(pre) >= 0:
         _wait_for_command_ready(ser, pre, bytearray())
@@ -482,6 +483,11 @@ def _prepare_run(ser, pre, eeg_input):
     supports_input = _input_supported(state, eeg_input)
     if not state:
         return None
+    supports_cfg = b" cfg=1 " in state[0]
+    if require_cfg and not supports_cfg:
+        raise LinkError("当前固件不支持 RUN UDP CFG，请更新下位机或改用串口。未覆盖 F5 通道配置")
+    if supports_cfg and not supports_input:
+        raise LinkError("CFG 固件未报告 REF/RLD，已取消开流")
     if state[2] != b"0":
         raise ChargeLockError("充电锁生效，请确认停充后再连接 (CHARGE OFF)")
     if state[1] == b"TEST" or re.search(rb" test=[A-Z]+", state[0]):
@@ -493,7 +499,7 @@ def _prepare_run(ser, pre, eeg_input):
     _set_eeg_input(ser, eeg_input, supports_input)
     uid, slot = _assign_device_id(ser, reuse_id=True)
     _send_eeg_command(ser, f"TIME SYNC {time.time_ns() // 1000000}", b"OK TIME SYNC", 3.0)
-    return uid, slot
+    return uid, slot, supports_cfg
 
 
 def _stop_failed_run(ser, exc):
@@ -507,7 +513,7 @@ def _quick_run(ser, output, pre=b"", eeg_input=None):
     identity = _prepare_run(ser, pre, eeg_input)
     if identity is None:
         return None
-    uid, slot = identity
+    uid, slot, _ = identity
     capture = bytearray()
     udp = output == "UDP"
     try:
@@ -521,10 +527,14 @@ def _quick_run(ser, output, pre=b"", eeg_input=None):
 
 
 def _custom_uart_run(ser, pre, rx):
-    """F5 自定义四板采集。保留已选增益、掩码、时序和每组 LED，不调用固定参数 RUN。"""
+    return _custom_run(ser, pre, rx, "UART")
+
+
+def _custom_run(ser, pre, rx, output):
+    """F5 四板联合采集。旧固件仅串口允许分步启动。"""
     if rx.eeg_rate_hz != 1000 or len(rx.optical_led_codes) != 4:
         raise LinkError("四板 v04 联合采集要求 1000 SPS 和四组 LED 电流码，请在 F5 核对")
-    identity = _prepare_run(ser, pre, rx.eeg_input)
+    identity = _prepare_run(ser, pre, rx.eeg_input or DEFAULT_INPUT, require_cfg=output == "UDP")
     if identity is None:
         raise LinkError("自定义四板采集需要支持 STATUS / STOP 的固件")
     mask = rx.eeg_channel_mask if rx.eeg_channel_mask is not None else 15
@@ -537,6 +547,20 @@ def _custom_uart_run(ser, pre, rx):
         for i, (a, b) in enumerate(rx.optical_led_codes, 1):
             cmd = f"FNIRS LED {i} {a} {b}"
             engineering_reply(ser, cmd, f"OK FNIRS LED source={i} wave1={a} wave2={b} preset=1")
+        if identity[2]:
+            cmd = f"RUN {output} CFG"
+            ack = re.compile(rb"OK RUN [^\r\n]+\r?\n")
+            reply = _send_eeg_command(ser, cmd, ack, 30.0 if output == "UDP" else 8.0,
+                                      capture=capture)
+            actual = ack.search(reply)[0].decode("ascii", "replace").strip()
+            ref, rld = ("ON" if x else "OFF" for x in (rx.eeg_input or DEFAULT_INPUT))
+            expected = (f"OK {cmd} EEG=1000 GAIN={rx.eeg_gain} MASK={mask:02X} "
+                        f"REF={ref} RLD={rld} FNIRS={rx.optical_mode} FRAME=04 SYNC=OK")
+            if output == "UDP":
+                expected += " WAIT HELLO/START"
+            if actual != expected:
+                raise LinkError(f"F5 参数与设备回读不符，期望 {expected}，收到 {actual}")
+            return identity[0], identity[1], bytes(capture)
         engineering_reply(ser, "ENG EEG RESUME", "OK ENG EEG RESUME")
         engineering_reply(ser, "FNIRS OPTICAL START", "OK FNIRS OPTICAL START")
         deadline = time.monotonic() + 3.0
@@ -557,23 +581,46 @@ def _custom_uart_run(ser, pre, rx):
     return identity[0], identity[1], bytes(capture)
 
 
+def _udp_profile(cfg, eeg_input):
+    if _run_profile(cfg):
+        return None
+    rate = cfg.get("eeg_rate_hz", 1000)
+    gain = cfg.get("eeg_gain", 24)
+    mask = cfg.get("eeg_channel_mask")
+    if mask is None:
+        mask = 15
+    mode, leds = cfg.get("optical_mode"), cfg.get("optical_led_codes")
+    if (rate != 1000 or mode not in ("SEQ", "PAR") or cfg.get("eeg_channels", 4) != 4
+            or contract.N_EEG != 4 or type(mask) is not int or not 1 <= mask <= 15
+            or type(gain) is not int or gain not in (1, 2, 4, 6, 8, 12, 24)
+            or not isinstance(leds, list) or len(leds) != 4
+            or any(not isinstance(pair, list) or len(pair) != 2 or
+                   any(type(x) is not int or not 0 <= x <= 63 for x in pair) for pair in leds)):
+        raise LinkError("请核对 F5，UDP v04 需要 1000 SPS、有效增益和掩码、四板 SEQ/PAR 与四组 LED 码")
+    return SimpleNamespace(eeg_rate_hz=rate, eeg_gain=gain, eeg_channel_mask=mask,
+                           optical_mode=mode, optical_led_codes=leds, eeg_input=eeg_input)
+
+
 def stop_run_udp(com, baud):
     # 网络 STOP 只停发包。状态串口释放后再确认光学和 EEG 都进入待机。
     with _open_serial_handle(com, baud) as ser:
         _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
 
 
-def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None) -> bool:
+def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None, profile=None) -> bool:
     """临时占用控制串口，确认切到 UDP 后立即释放，供无线接收器使用。"""
     try:
         import serial
     except ImportError as exc:
         raise LinkError("切换 UDP 模式需要 pyserial，请安装 pyserial") from exc
-    if prefer_run and not _run_profile(contract.load_run_config()):
-        raise LinkError("UDP v04 暂不支持此 F5 配置。请使用串口，或在 F5 选择四路全开、"
-                        "1000 SPS、增益 24、四板 SEQ、四组 LED 25/25 后重连")
+    custom = None
+    if prefer_run:
+        custom = _udp_profile(contract.load_run_config() if profile is None else profile, eeg_input)
     try:
         with serial.Serial(com, baud, timeout=0.2, write_timeout=2) as ser:
+            if custom is not None:
+                _custom_run(ser, b"", custom, "UDP")
+                return True
             if prefer_run:
                 if _quick_run(ser, "UDP", eeg_input=eeg_input) is None:
                     raise LinkError("固件不支持 RUN UDP，已取消 v04 开流，未切换为固定帧")

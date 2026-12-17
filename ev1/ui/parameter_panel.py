@@ -12,6 +12,7 @@ from PyQt5 import QtCore, QtWidgets
 
 import contract
 from receivers import (LinkError, _open_serial_handle, _stop_optical_until_idle,
+                       _send_eeg_command, _INPUT_STATUS,
                        engineering_reply, read_eeg_config, verify_eeg_config)
 
 
@@ -51,6 +52,15 @@ def _run_f5(com, baud, requested=None):
             mode = contract.load_run_config().get("optical_mode")
             if mode not in ("SEQ", "PAR"):
                 raise LinkError("LED 回读和配置保存支持当前四板 SEQ/PAR 模式")
+            log.append(">>> STATUS")
+            raw = _send_eeg_command(ser, "STATUS", _INPUT_STATUS, 2.0)
+            status = _INPUT_STATUS.search(raw)
+            if status:
+                log.append(status[0].decode("ascii", "replace").strip())
+                if status[2] != b"0":
+                    raise LinkError("充电锁生效，请关闭充电，确认 STATUS 显示 lock=0 后再应用 F5")
+                if status[1] == b"TEST" or re.search(rb" test=[A-Z]+", status[0]):
+                    raise LinkError("自检正在运行，未修改参数")
             engineering_reply(ser, "STOP", "OK STOP IDLE", log)
             engineering_reply(ser, "EEG UART OFF", "OK EEG UART OFF", log)
             _stop_optical_until_idle(ser)
@@ -129,6 +139,7 @@ class AcquisitionConfigDialog(QtWidgets.QDialog):
                 controls.append(spin)
             self.leds.append(controls)
             form.addRow(f"S{i} LED 电流码", row)
+        form.addRow(QtWidgets.QLabel("四板 v04 联合采集需 1000 SPS。自定义 UDP 需支持 RUN UDP CFG 的固件。"))
         form.addRow(QtWidgets.QLabel("LED 验证会短时点亮光源，请在台架上操作。"))
         actions = QtWidgets.QHBoxLayout()
         self.read_btn = QtWidgets.QPushButton("回读设备 EEG 参数")
@@ -171,7 +182,7 @@ class AcquisitionConfigDialog(QtWidgets.QDialog):
         ok, error, actual, lines = self._future.result()
         self._future = None
         failure = [f"失败：{error}"] if error else []
-        if error and self._applying:
+        if error and self._applying and ">>> STOP" in lines:
             failure.append("未保存本次设置。设备可能已执行前面的命令，请回读确认。")
         status = "\n".join(lines + failure)
         if actual:

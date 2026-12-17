@@ -463,6 +463,7 @@ class RealSource(Source):
         self._tail = []
         self._decode_error = None
         self.quick_udp = False
+        self.udp_profile = contract.load_run_config() if proto == "udp" else None
         self.joint_mode = None
         self._v04_fixed_count = 0
         self._v04_counts = {}
@@ -494,9 +495,9 @@ class RealSource(Source):
 
     def start(self) -> None:
         if self.quick_udp:
-            # RUN UDP fixes the hardware gain even after a previous F5 session.
-            device_frame.configure(gain=24)
-            self.joint_mode = "SEQ"
+            # Use the same snapshot as the RUN acknowledgement, even after an F5 edit.
+            device_frame.configure(gain=int(self.udp_profile.get("eeg_gain", 24)))
+            self.joint_mode = self.udp_profile["optical_mode"]
         self._rx.start()
         if self.proto == "serial" and (getattr(self._rx, "quick_run", False)
                                        or getattr(self._rx, "custom_run", False)):
@@ -575,7 +576,11 @@ class RealSource(Source):
             if self.quick_udp:
                 from receivers import stop_run_udp
                 self.quick_udp = False
-                stop_run_udp(self.com, self.baud)
+                try:
+                    stop_run_udp(self.com, self.baud)
+                except Exception as exc:
+                    raise RuntimeError(f"未确认设备停采，请接回控制串口并发送 STOP，"
+                                       f"确认 OK STOP IDLE。{exc}") from exc
 
     def poll_frames(self) -> list[dict]:
         if self._decoder is None:

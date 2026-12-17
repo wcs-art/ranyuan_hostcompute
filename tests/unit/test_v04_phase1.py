@@ -36,9 +36,9 @@ def test_udp_reconnect(cfg, monkeypatch, mask):
     assert "EEG OUTPUT UDP" not in port.commands
 
 
-@pytest.mark.parametrize("change", [dict(eeg_gain=12), dict(eeg_channel_mask=5),
-                                    dict(eeg_rate_hz=500), dict(optical_mode="PAR"),
-                                    dict(optical_led_codes=[[23, 25]] * 4)])
+@pytest.mark.parametrize("change", [dict(eeg_gain=3), dict(eeg_channel_mask=0),
+                                    dict(eeg_rate_hz=500), dict(optical_mode="PAR3"),
+                                    dict(optical_led_codes=[[64, 25]] * 4)])
 def test_custom_udp_refused_before_open(cfg, monkeypatch, change):
     cfg.update(change)
     monkeypatch.setattr(serial, "Serial", lambda *a, **kw: pytest.fail("opened serial"))
