@@ -115,6 +115,9 @@ class V04FrameTest(unittest.TestCase):
         self.assertEqual([p["fnirs_new"] for p in packets],
                          [False, False, False, False, True])
         self.assertEqual(source.stats()["fnirs_new_frames"], 1)
+        self.assertTrue(packets[-1]["v04"])
+        self.assertEqual(packets[-1]["group_id"], 4)
+        self.assertEqual(packets[-1]["slot_mask"], tuple(range(10)))
         self.assertEqual(packets[-1]["raw"],
                          [v for slot in range(10)
                           for v in (float(1000 + slot), float(2000 + slot))])

@@ -184,7 +184,8 @@ class UdpEegSourceTest(unittest.TestCase):
         from main_window import ClassicMainWindow
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-        window = ClassicMainWindow()
+        # 本用例注入固定 100B 帧，显式选择旧协议。默认布局已改为 fw04。
+        window = ClassicMainWindow(protocol="fw100")
         try:
             window._t.stop()
             window._t_link.stop()

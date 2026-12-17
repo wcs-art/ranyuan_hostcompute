@@ -103,6 +103,8 @@ class _ConnectionWorker(QtCore.QThread):
                 else:
                     request_eeg_udp_mode(self.com, self.baud)
             src.start()
+            if getattr(src, "joint_mode", None):
+                src.confirm_joint_stream()
             self.result_source = src
             self.ready.emit((src, self.kind, self.com, self.baud,
                              self.target_ip, self.port))
@@ -110,8 +112,9 @@ class _ConnectionWorker(QtCore.QThread):
             if src is not None:
                 try:
                     src.stop()
-                except Exception:
-                    pass
+                except Exception as cleanup_error:
+                    self.failed.emit(f"{exc}；停止采集也未确认，{cleanup_error}")
+                    return
             self.failed.emit(str(exc))
 
 
@@ -133,7 +136,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-16-REF-RLD]")
+                            "  [build 2026-12-16-v04-phase1]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -689,6 +692,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _connection_ready(self, result):
         src, kind, com, baud, target_ip, port = result
         self._install_source(src)
+        if getattr(src, "joint_mode", None):
+            self._say(f"[MODE] 已收到 v04 变长帧，{src.joint_mode} 各光学组持续更新")
         # 自动充电要按链路选通路：串口复用当前句柄，无线临时占控制串口。
         self._link_kind, self._link_com, self._link_baud = kind, com, baud
         self._update_charge_button()
@@ -1808,7 +1813,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 ok, msg = rx.resume_eeg_uart()
             elif kind in ("udp", "udp-eeg", "tcp-client") and com:
                 from receivers import request_eeg_udp_mode
-                request_eeg_udp_mode(com, baud, prefer_run=getattr(self.source, "quick_udp", False))
+                quick = getattr(self.source, "quick_udp", False)
+                request_eeg_udp_mode(com, baud, prefer_run=quick,
+                                     eeg_input=self._input_choices() if quick else None)
                 ok, msg = True, f"控制串口 {com} 已重启 UDP"
             else:
                 raise RuntimeError("当前链路没有可用的控制串口，EEG 恢复命令未发送")

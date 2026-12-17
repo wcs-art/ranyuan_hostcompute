@@ -463,6 +463,10 @@ class RealSource(Source):
         self._tail = []
         self._decode_error = None
         self.quick_udp = False
+        self.joint_mode = None
+        self._v04_fixed_count = 0
+        self._v04_counts = {}
+        self._v04_warning = ""
         if proto == "serial":
             self._rx.prefer_run = self.protocol == "fw04"
             self._rx.eeg_input = eeg_input
@@ -489,7 +493,38 @@ class RealSource(Source):
                         and hasattr(self._rx, "request_replay") else None)
 
     def start(self) -> None:
+        if self.quick_udp:
+            # RUN UDP fixes the hardware gain even after a previous F5 session.
+            device_frame.configure(gain=24)
+            self.joint_mode = "SEQ"
         self._rx.start()
+        if self.proto == "serial" and (getattr(self._rx, "quick_run", False)
+                                       or getattr(self._rx, "custom_run", False)):
+            self.joint_mode = self._rx.optical_mode
+
+    def confirm_joint_stream(self, timeout=None):
+        """连接线程确认真实数据，保留通过检查的首批帧交给绘图线程。"""
+        if not self.joint_mode:
+            return
+        expected = {1, 2, 3, 4} if self.joint_mode == "SEQ" else {0x11, 2, 3}
+        deadline = time.monotonic() + (timeout if timeout is not None else
+                                       (10.0 if self.proto == "udp" else 3.0))
+        pending = []
+        while time.monotonic() < deadline:
+            pending.extend(self._decode())
+            if self._v04_warning:
+                raise RuntimeError(self._v04_warning)
+            if all(self._v04_counts.get(g, 0) >= 2 for g in expected):
+                self._batches.put_nowait(pending)
+                return
+            if len(pending) >= 1000:
+                break
+            time.sleep(0.005)
+        if not pending:
+            detail = getattr(self._rx, "error", None) or "未收到有效数据，请检查连接和握手"
+            raise RuntimeError(f"v04 联合开流未确认，{detail}")
+        missing = sorted(g for g in expected if self._v04_counts.get(g, 0) < 2)
+        raise RuntimeError(f"v04 {self.joint_mode} 光学组未持续更新，缺少组 {missing}")
 
     def enable_background_decode(self):
         """Qt 专用。API 和离线测试仍可同步调用 poll_frames。"""
@@ -642,6 +677,17 @@ class RealSource(Source):
     def _decode(self) -> list[dict]:
         frames = []
         for df, received in self._decoded_frames():
+            if self.joint_mode:
+                if df.proto_ver != 4:
+                    self._v04_fixed_count += 1
+                    if self._v04_fixed_count >= 16:
+                        self._v04_warning = (f"联合采集要求 v04，连续收到 v{df.proto_ver:02d} "
+                                             "固定帧，请检查固件和光学启动状态")
+                    continue
+                self._v04_fixed_count = 0
+                group = df.fnirs_group_id
+                if group:
+                    self._v04_counts[group] = self._v04_counts.get(group, 0) + 1
             df = self._v04_assembler.consume(df)
             self.fnirs_phase_unlocked = bool(
                 int(getattr(df, "proto_ver", 0)) in (3, 4) and
@@ -703,6 +749,8 @@ class RealSource(Source):
 
     def stats(self) -> dict:
         d = self._rx.stats()
+        if self._v04_warning:
+            d["error"] = self._v04_warning
         d.update({
             "frames": self.n_frames,
             "pending_batches": self._batches.qsize(),

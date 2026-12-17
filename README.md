@@ -50,17 +50,22 @@ fNIRS 与 EEG 共用时间轴；标定浓度数据使用右侧 mM 轴，当前�
 LED 波长、光强和 MBLL 标定，不能解读为 ΔHbO₂、ΔHbR 或血氧浓度。
 
 ## 运行环境
-- Python 3.9.13
+- Python 3.9（本机虚拟环境验证版本为 3.9.4）
 
 ### 源码运行
-```
-.venv\Scripts\python.exe -m pip install psutil
-.venv\Scripts\python.exe main.py
+在 Windows PowerShell 中，先安装 Python 3.9，然后在工程根目录执行：
+
+```powershell
+py -3.9 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
 ```
 
+以后拉取代码后，如依赖清单有变化，重新执行 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` 即可。
+
 ### 打包
-```
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging/HostComputer6.spec
+```powershell
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean packaging/HostComputer6.spec
 ```
 双击 `dist/HostComputer6/HostComputer6.exe` 即可打开测试界面，无需安装 Python。
 分发时复制整个 `dist/HostComputer6/` 文件夹；`config/run.json` 与

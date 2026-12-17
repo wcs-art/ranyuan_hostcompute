@@ -393,11 +393,11 @@ _STOP_IDLE = b"OK STOP IDLE"
 
 
 def _run_profile(cfg):
-    return (cfg.get("eeg_channel_mask") is None and
+    return (cfg.get("eeg_channel_mask") in (None, 0x0F) and
             cfg.get("optical_mode") == "SEQ" and
             int(cfg.get("eeg_rate_hz") or 1000) == 1000 and
             int(cfg.get("eeg_channels") or 4) == 4 and
-            float(cfg.get("eeg_gain") or 24) == 24 and
+            float(cfg.get("eeg_gain", 24)) == 24 and
             cfg.get("optical_led_codes") == [[25, 25]] * 4)
 
 
@@ -473,8 +473,8 @@ def _legacy_input_support(ser, eeg_input):
     return _input_supported(_INPUT_STATUS.search(reply), eeg_input)
 
 
-def _quick_run(ser, output, pre=b"", eeg_input=None):
-    """仅旧固件明确不支持 STATUS 时退回旧协议，RUN 失败不得重复开流。"""
+def _prepare_run(ser, pre, eeg_input):
+    """共用待机检查。禁止关闭正在执行的工程测试或绕开充电锁。"""
     if _boot_log_offset(pre) >= 0:
         _wait_for_command_ready(ser, pre, bytearray())
     reply = _send_eeg_command(ser, "STATUS", _INPUT_STATUS, 2.0)
@@ -484,25 +484,77 @@ def _quick_run(ser, output, pre=b"", eeg_input=None):
         return None
     if state[2] != b"0":
         raise ChargeLockError("充电锁生效，请确认停充后再连接 (CHARGE OFF)")
-    if state[1] == b"TEST":
+    if state[1] == b"TEST" or re.search(rb" test=[A-Z]+", state[0]):
         raise LinkError("设备正在自检，请等自检完成后连接")
-    if state[1] != b"IDLE":
+    if state[1] not in (b"IDLE", b"RUN", b"MANUAL"):
+        raise LinkError("下位机正在切换状态，请等待待机再连接")
+    if state[1] != b"IDLE" or re.search(rb" (?:EEG|FNIRS|UART|UDP)=1\b", state[0]):
         _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
     _set_eeg_input(ser, eeg_input, supports_input)
     uid, slot = _assign_device_id(ser, reuse_id=True)
     _send_eeg_command(ser, f"TIME SYNC {time.time_ns() // 1000000}", b"OK TIME SYNC", 3.0)
+    return uid, slot
+
+
+def _stop_failed_run(ser, exc):
+    try:
+        _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
+    except Exception as stop_error:
+        raise LinkError(f"{exc}；停采也未确认: {stop_error}") from exc
+
+
+def _quick_run(ser, output, pre=b"", eeg_input=None):
+    identity = _prepare_run(ser, pre, eeg_input)
+    if identity is None:
+        return None
+    uid, slot = identity
     capture = bytearray()
     udp = output == "UDP"
     try:
         _send_eeg_command(ser, "RUN " + output, _RUN_UDP if udp else _RUN_UART,
                           30.0 if udp else 8.0, capture=capture)
     except CommandTimeoutError as exc:
-        try:
-            _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
-        except Exception as stop_error:
-            raise LinkError(f"{exc}；停采也未确认: {stop_error}") from exc
+        # ERR RUN 已由固件 control_error 停采。仅回执超时、设备状态未知时补发 STOP。
+        _stop_failed_run(ser, exc)
         raise
     return uid, slot, bytes(capture)
+
+
+def _custom_uart_run(ser, pre, rx):
+    """F5 自定义四板采集。保留已选增益、掩码、时序和每组 LED，不调用固定参数 RUN。"""
+    if rx.eeg_rate_hz != 1000 or len(rx.optical_led_codes) != 4:
+        raise LinkError("四板 v04 联合采集要求 1000 SPS 和四组 LED 电流码，请在 F5 核对")
+    identity = _prepare_run(ser, pre, rx.eeg_input)
+    if identity is None:
+        raise LinkError("自定义四板采集需要支持 STATUS / STOP 的固件")
+    mask = rx.eeg_channel_mask if rx.eeg_channel_mask is not None else 15
+    capture = bytearray()
+    try:
+        engineering_reply(ser, f"EEG GAIN {rx.eeg_gain}", "OK EEG CONFIG ")
+        engineering_reply(ser, f"EEG CHANNELS {mask}", "OK EEG CONFIG ")
+        engineering_reply(ser, "EEG RATE 1000", "OK EEG RATE ")
+        engineering_reply(ser, f"FNIRS MODE {rx.optical_mode}", f"OK FNIRS MODE {rx.optical_mode}")
+        for i, (a, b) in enumerate(rx.optical_led_codes, 1):
+            cmd = f"FNIRS LED {i} {a} {b}"
+            engineering_reply(ser, cmd, f"OK FNIRS LED source={i} wave1={a} wave2={b} preset=1")
+        engineering_reply(ser, "ENG EEG RESUME", "OK ENG EEG RESUME")
+        engineering_reply(ser, "FNIRS OPTICAL START", "OK FNIRS OPTICAL START")
+        deadline = time.monotonic() + 3.0
+        mode = 1 if rx.optical_mode == "SEQ" else 2
+        while True:
+            status = _send_eeg_command(ser, "STATUS", _INPUT_STATUS, 1.0)
+            if (b"EEG=1 rate=1000 FNIRS=1" in status and
+                    f"mode={mode} sync=1".encode() in status and b"v04=1" in status):
+                break
+            if time.monotonic() >= deadline:
+                raise LinkError(f"四板光学未同步，{status[-200:]!r}")
+            time.sleep(0.04)
+        verify_eeg_config(ser, 1000, rx.eeg_gain, mask)
+        _send_eeg_command(ser, "EEG UART ON", b"OK EEG UART ON", 3.0, capture=capture)
+    except Exception as exc:
+        _stop_failed_run(ser, exc)
+        raise
+    return identity[0], identity[1], bytes(capture)
 
 
 def stop_run_udp(com, baud):
@@ -517,11 +569,15 @@ def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None) 
         import serial
     except ImportError as exc:
         raise LinkError("切换 UDP 模式需要 pyserial，请安装 pyserial") from exc
+    if prefer_run and not _run_profile(contract.load_run_config()):
+        raise LinkError("UDP v04 暂不支持此 F5 配置。请使用串口，或在 F5 选择四路全开、"
+                        "1000 SPS、增益 24、四板 SEQ、四组 LED 25/25 后重连")
     try:
         with serial.Serial(com, baud, timeout=0.2, write_timeout=2) as ser:
-            if prefer_run and _run_profile(contract.load_run_config()):
-                if _quick_run(ser, "UDP", eeg_input=eeg_input) is not None:
-                    return True
+            if prefer_run:
+                if _quick_run(ser, "UDP", eeg_input=eeg_input) is None:
+                    raise LinkError("固件不支持 RUN UDP，已取消 v04 开流，未切换为固定帧")
+                return True
             _start_eeg_with_charge_unlock(ser, "EEG OUTPUT UART",
                                           b"OK EEG OUTPUT UART result=0", 8.0)
             _send_eeg_command(ser, "EEG UART OFF", b"OK EEG UART OFF", 3.0)
@@ -1323,6 +1379,7 @@ class SerialReceiver(_ByteReceiver):
         self.eeg_input = None
         self._run_profile = _run_profile(run_config)
         self.quick_run = False
+        self.custom_run = False
         self.optical_mode = optical_mode
         self.eeg_rate_hz = int(run_config.get("eeg_rate_hz") or 1000)
         self.eeg_channel_mask = run_config.get("eeg_channel_mask")
@@ -1550,14 +1607,23 @@ class SerialReceiver(_ByteReceiver):
         ser = _open_serial_handle(self.com, self.baud)
         try:
             pre, frame_head = self._probe_stream(ser)
-            self.quick_run = False
-            if self.prefer_run and self._run_profile:
-                result = _quick_run(ser, "UART", pre, eeg_input=self.eeg_input)
-                if result is not None:
-                    self.device_uid, self.device_id, self._pre_bytes = result
+            self.quick_run = self.custom_run = False
+            if self.prefer_run and self.optical_mode in ("SEQ", "PAR"):
+                if self._run_profile:
+                    result = _quick_run(ser, "UART", pre, eeg_input=self.eeg_input)
+                    if result is None:
+                        raise LinkError("固件不支持 RUN UART，请更新固件或显式选择旧帧模式")
                     self.quick_run = True
-                    self.mode_note = f"RUN UART 已同步，设备 {self.device_id}，1000 Hz 四板 SEQ v04"
-                    return ser
+                else:
+                    result = _custom_uart_run(ser, pre, self)
+                    self.custom_run = True
+                self.device_uid, self.device_id, self._pre_bytes = result
+                import device_frame
+                device_frame.configure(gain=self.eeg_gain)
+                method = "RUN UART" if self.quick_run else "F5 UART"
+                self.mode_note = (f"{method} 已同步，设备 {self.device_id}，1000 Hz 四板 "
+                                  f"{self.optical_mode} v04，增益 {self.eeg_gain}，掩码 {self.eeg_channel_mask or 15}")
+                return ser
             self._pre_bytes = pre
             probe_size = len(pre)
             streaming = pre.count(frame_head) >= 2
@@ -1913,12 +1979,13 @@ class SerialReceiver(_ByteReceiver):
         stop_error = ""
         if self.running and self._ser is not None:
             try:
+                full_stop = self.quick_run or self.custom_run
                 ok, msg, _ = self._text_transaction(
-                    "STOP" if self.quick_run else "EEG UART OFF",
-                    _STOP_IDLE if self.quick_run else b"OK EEG UART OFF", 3.0)
+                    "STOP" if full_stop else "EEG UART OFF",
+                    _STOP_IDLE if full_stop else b"OK EEG UART OFF", 3.0)
                 if not ok:
                     stop_error = msg
-                elif self.optical_mode and not self.quick_run:
+                elif self.optical_mode and not full_stop:
                     deadline = time.monotonic() + 3.0
                     while time.monotonic() < deadline:
                         ok, msg, reply = self._text_transaction(
