@@ -92,6 +92,11 @@ def fake_serial(monkeypatch, tmp_path):
     第一个句柄读 3 次后抛"设备已移除"(模拟板子复位), 之后重开的句柄都正常 ——
     这才是真实情形: 重连成功后就该恢复收数, 而不是一直故障。
     """
+    # Legacy handshake fixture has no F5 gain/mask replies. Keep the stub
+    # independent of the operator's saved gain, mask and selected EEG rate.
+    monkeypatch.setattr(receivers_module.contract, "load_run_config", lambda: {
+        "optical_mode": "SEQ", "eeg_rate_hz": 500, "optical_led_codes": [[25, 25]] * 4,
+    })
     made: list[_FakeSerial] = []
     monkeypatch.setattr(receivers_module, "DEVICE_ID_MAP_PATH",
                         tmp_path / "device_ids.json")

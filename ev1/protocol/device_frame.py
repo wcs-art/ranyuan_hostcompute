@@ -263,6 +263,7 @@ class DataFrame:
     fw100: bool = False
     fnirs_group_id: int = 0
     opt_dt_us: int = 0
+    raw_slots: Optional[tuple[int, ...]] = None
 
     @property
     def fnirs_is_new(self) -> bool:
@@ -414,7 +415,7 @@ def _parse_v04_frame(raw: bytes) -> DataFrame:
         eeg_raw=eeg_raw, fnirs_raw=fnirs, event_type=ev_t,
         event_ts=ev_ts, crc_ok=crc_ok, header_ok=header_ok,
         proto_ver=ver, flags=flags, fw100=True,
-        fnirs_group_id=group_id, opt_dt_us=opt_dt_us,
+        fnirs_group_id=group_id, opt_dt_us=opt_dt_us, raw_slots=slots,
     )
 
 
@@ -429,6 +430,8 @@ class V04RoundAssembler:
         if frame.proto_ver != 4:
             self._mask = 0
             return frame
+        # The consumer now sees a complete round or an empty placeholder.
+        frame.raw_slots = None
         group_id = frame.fnirs_group_id
         if group_id in (0x01, 0x11, 0xFF):
             self._mask = 0

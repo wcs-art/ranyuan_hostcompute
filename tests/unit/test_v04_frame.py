@@ -43,16 +43,17 @@ def _crc(data):
     return crc.to_bytes(2, "little")
 
 
-def v04_frame(seq, group=0, *, event=0):
+def v04_frame(seq, group=0, *, event=0, ts=None, pairs=None):
     slots = GROUP_SLOTS[group]
     body = (bytes((7, 4, 3 if group else 2)) +
-            struct.pack("<IIQ", seq, 1000 + seq, 0x0102030405060708) +
+            struct.pack("<IIQ", seq, 1000 + seq if ts is None else ts, 0x0102030405060708) +
             bytes((12, 6 * len(slots), group)) +
             b"".join(_s24(v) for v in (-1, 22, 33, 44)))
     if group:
         body += struct.pack("<H", 321)
-        for slot in slots:
-            body += _s24(1000 + slot) + _s24(2000 + slot)
+        for i, slot in enumerate(slots):
+            a, b = pairs[i] if pairs is not None else (1000 + slot, 2000 + slot)
+            body += _s24(a) + _s24(b)
     body += struct.pack("<BI", event, 9000 + seq)
     return b"\xAA\x55" + body + _crc(body)
 

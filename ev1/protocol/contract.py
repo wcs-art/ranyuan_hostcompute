@@ -299,7 +299,11 @@ def from_protocol(df: Any, t_host_s: Optional[float] = None) -> Frame:
                      (int(getattr(df, "proto_ver", 0))
                       if getattr(df, "fw100", False) else 0))
     compact = [list(ch) for ch in (getattr(df, "fnirs_raw", []) or [])]
-    if serial_v04:
+    if serial_v04 and getattr(df, "raw_slots", None) is not None:
+        # Individual v04 frame before round assembly. Zero is valid data.
+        slots = df.raw_slots
+        fnirs_raw = [pair if i in slots else None for i, pair in enumerate(compact)]
+    elif serial_v04:
         fnirs_raw = compact
         slots = (tuple(range(N_FNIRS))
                  if int(getattr(df, "flags", 0)) & 1 else ())

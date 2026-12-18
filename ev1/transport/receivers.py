@@ -532,8 +532,8 @@ def _custom_uart_run(ser, pre, rx):
 
 def _custom_run(ser, pre, rx, output):
     """F5 四板联合采集。旧固件仅串口允许分步启动。"""
-    if rx.eeg_rate_hz != 1000 or len(rx.optical_led_codes) != 4:
-        raise LinkError("四板 v04 联合采集要求 1000 SPS 和四组 LED 电流码，请在 F5 核对")
+    if rx.eeg_rate_hz not in (250, 500, 1000) or len(rx.optical_led_codes) != 4:
+        raise LinkError("四板 v04 联合采集要求 250/500/1000 SPS 和四组 LED 电流码，请在 F5 核对")
     identity = _prepare_run(ser, pre, rx.eeg_input or DEFAULT_INPUT, require_cfg=output == "UDP")
     if identity is None:
         raise LinkError("自定义四板采集需要支持 STATUS / STOP 的固件")
@@ -542,7 +542,7 @@ def _custom_run(ser, pre, rx, output):
     try:
         engineering_reply(ser, f"EEG GAIN {rx.eeg_gain}", "OK EEG CONFIG ")
         engineering_reply(ser, f"EEG CHANNELS {mask}", "OK EEG CONFIG ")
-        engineering_reply(ser, "EEG RATE 1000", "OK EEG RATE ")
+        engineering_reply(ser, f"EEG RATE {rx.eeg_rate_hz}", "OK EEG RATE ")
         engineering_reply(ser, f"FNIRS MODE {rx.optical_mode}", f"OK FNIRS MODE {rx.optical_mode}")
         for i, (a, b) in enumerate(rx.optical_led_codes, 1):
             cmd = f"FNIRS LED {i} {a} {b}"
@@ -554,7 +554,7 @@ def _custom_run(ser, pre, rx, output):
                                       capture=capture)
             actual = ack.search(reply)[0].decode("ascii", "replace").strip()
             ref, rld = ("ON" if x else "OFF" for x in (rx.eeg_input or DEFAULT_INPUT))
-            expected = (f"OK {cmd} EEG=1000 GAIN={rx.eeg_gain} MASK={mask:02X} "
+            expected = (f"OK {cmd} EEG={rx.eeg_rate_hz} GAIN={rx.eeg_gain} MASK={mask:02X} "
                         f"REF={ref} RLD={rld} FNIRS={rx.optical_mode} FRAME=04 SYNC=OK")
             if output == "UDP":
                 expected += " WAIT HELLO/START"
@@ -567,13 +567,13 @@ def _custom_run(ser, pre, rx, output):
         mode = 1 if rx.optical_mode == "SEQ" else 2
         while True:
             status = _send_eeg_command(ser, "STATUS", _INPUT_STATUS, 1.0)
-            if (b"EEG=1 rate=1000 FNIRS=1" in status and
+            if (f"EEG=1 rate={rx.eeg_rate_hz} FNIRS=1".encode() in status and
                     f"mode={mode} sync=1".encode() in status and b"v04=1" in status):
                 break
             if time.monotonic() >= deadline:
                 raise LinkError(f"四板光学未同步，{status[-200:]!r}")
             time.sleep(0.04)
-        verify_eeg_config(ser, 1000, rx.eeg_gain, mask)
+        verify_eeg_config(ser, rx.eeg_rate_hz, rx.eeg_gain, mask)
         _send_eeg_command(ser, "EEG UART ON", b"OK EEG UART ON", 3.0, capture=capture)
     except Exception as exc:
         _stop_failed_run(ser, exc)
@@ -590,13 +590,13 @@ def _udp_profile(cfg, eeg_input):
     if mask is None:
         mask = 15
     mode, leds = cfg.get("optical_mode"), cfg.get("optical_led_codes")
-    if (rate != 1000 or mode not in ("SEQ", "PAR") or cfg.get("eeg_channels", 4) != 4
+    if (type(rate) is not int or rate not in (250, 500, 1000) or mode not in ("SEQ", "PAR") or cfg.get("eeg_channels", 4) != 4
             or contract.N_EEG != 4 or type(mask) is not int or not 1 <= mask <= 15
             or type(gain) is not int or gain not in (1, 2, 4, 6, 8, 12, 24)
             or not isinstance(leds, list) or len(leds) != 4
             or any(not isinstance(pair, list) or len(pair) != 2 or
                    any(type(x) is not int or not 0 <= x <= 63 for x in pair) for pair in leds)):
-        raise LinkError("请核对 F5，UDP v04 需要 1000 SPS、有效增益和掩码、四板 SEQ/PAR 与四组 LED 码")
+        raise LinkError("请核对 F5，UDP v04 需要 250/500/1000 SPS、有效增益和掩码、四板 SEQ/PAR 与四组 LED 码")
     return SimpleNamespace(eeg_rate_hz=rate, eeg_gain=gain, eeg_channel_mask=mask,
                            optical_mode=mode, optical_led_codes=leds, eeg_input=eeg_input)
 
@@ -916,6 +916,13 @@ class EspUdpReceiver(_ByteReceiver):
     @property
     def query_error(self) -> str:
         return self.status_probe.query_error if self.status_probe else ""
+
+    def write(self, data: bytes) -> int:
+        """复用 HELLO 的本地端口。设备只接受当前对端的控制报文。"""
+        sk = self._sk
+        if sk is None or not self.running:
+            raise LinkError("UDP 未连接，命令未发送")
+        return sk.sendto(data, self.target)
 
     def request_replay(self, start_seq: int, end_seq: int) -> bool:
         """发 `NACK,start,end` 请求固件按帧序号补传，返回是否真的发出。
@@ -1500,8 +1507,19 @@ class SerialReceiver(_ByteReceiver):
             if ser is None or not self.running:
                 raise LinkError(f"串口 {self.com} 未打开或已断开，命令未发送")
             try:
-                n = ser.write(data)
-                ser.flush()
+                if (len(data) == 8 and data[:2] == b"\xaa\x56" and data[3] == 3
+                        and self.baud >= 3_000_000):
+                    # 与 ASCII 通路一样，留出单字节 USART 中断重装时间。
+                    n = 0
+                    for byte in data:
+                        if ser.write(bytes((byte,))) != 1:
+                            break
+                        n += 1
+                        ser.flush()
+                        time.sleep(0.001)
+                else:
+                    n = ser.write(data)
+                    ser.flush()
             except Exception as exc:  # noqa: BLE001 - 串口异常类型不固定
                 raise LinkError(f"串口 {self.com} 写命令失败: {exc}") from exc
         if n != len(data):
@@ -1668,7 +1686,7 @@ class SerialReceiver(_ByteReceiver):
                 import device_frame
                 device_frame.configure(gain=self.eeg_gain)
                 method = "RUN UART" if self.quick_run else "F5 UART"
-                self.mode_note = (f"{method} 已同步，设备 {self.device_id}，1000 Hz 四板 "
+                self.mode_note = (f"{method} 已同步，设备 {self.device_id}，{self.eeg_rate_hz} Hz 四板 "
                                   f"{self.optical_mode} v04，增益 {self.eeg_gain}，掩码 {self.eeg_channel_mask or 15}")
                 return ser
             self._pre_bytes = pre

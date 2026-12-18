@@ -507,7 +507,12 @@ class RealSource(Source):
         """连接线程确认真实数据，保留通过检查的首批帧交给绘图线程。"""
         if not self.joint_mode:
             return
+        rate = ((self.udp_profile or {}).get("eeg_rate_hz", 1000) if self.proto == "udp"
+                else getattr(self._rx, "eeg_rate_hz", 1000))
         expected = {1, 2, 3, 4} if self.joint_mode == "SEQ" else {0x11, 2, 3}
+        if rate == 250:
+            # 250 帧/s 无法逐帧携带 300/400 组/s，按完整十槽轮次确认。
+            expected = {0xFF}
         deadline = time.monotonic() + (timeout if timeout is not None else
                                        (10.0 if self.proto == "udp" else 3.0))
         pending = []

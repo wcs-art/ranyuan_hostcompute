@@ -147,6 +147,8 @@ class Ev1Session:
         rx = getattr(src, "_rx", None)
         if hasattr(rx, "write_frame"):          # 串口：复用采集线程的句柄
             return "serial", rx
+        if getattr(src, "proto", None) == "udp" and hasattr(rx, "write"):
+            return "udp", rx
         target_ip = getattr(src, "target_ip", None)
         port = getattr(rx, "port", None) or getattr(src, "port", None)
         if target_ip and port:

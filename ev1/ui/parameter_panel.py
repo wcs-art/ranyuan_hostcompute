@@ -139,7 +139,7 @@ class AcquisitionConfigDialog(QtWidgets.QDialog):
                 controls.append(spin)
             self.leds.append(controls)
             form.addRow(f"S{i} LED 电流码", row)
-        form.addRow(QtWidgets.QLabel("四板 v04 联合采集需 1000 SPS。自定义 UDP 需支持 RUN UDP CFG 的固件。"))
+        form.addRow(QtWidgets.QLabel("四板 v04 支持 250 / 500 / 1000 SPS，默认 1000。低速档需新版 CFG 固件。"))
         form.addRow(QtWidgets.QLabel("LED 验证会短时点亮光源，请在台架上操作。"))
         actions = QtWidgets.QHBoxLayout()
         self.read_btn = QtWidgets.QPushButton("回读设备 EEG 参数")

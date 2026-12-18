@@ -37,7 +37,7 @@ def test_udp_reconnect(cfg, monkeypatch, mask):
 
 
 @pytest.mark.parametrize("change", [dict(eeg_gain=3), dict(eeg_channel_mask=0),
-                                    dict(eeg_rate_hz=500), dict(optical_mode="PAR3"),
+                                    dict(eeg_rate_hz=750), dict(optical_mode="PAR3"),
                                     dict(optical_led_codes=[[64, 25]] * 4)])
 def test_custom_udp_refused_before_open(cfg, monkeypatch, change):
     cfg.update(change)
@@ -86,13 +86,20 @@ def test_custom_uart_readback(cfg, active):
 @pytest.mark.parametrize("proto,mode,groups", [("serial", "SEQ", [1, 2, 3, 4]),
                                                 ("serial", "PAR", [17, 2, 3]),
                                                 ("udp", "SEQ", [1, 2, 3, 4]),
-                                                ("udp", "SEQ", [0])])
+                                                ("udp", "SEQ", [0]),
+                                                ("udp", "SEQ", [0, 255, 0]),
+                                                ("serial", "PAR", [0, 255, 0])])
 def test_confirm_and_preserve_frames(proto, mode, groups):
     old = device_frame.get_layout()
     try:
         device_frame.set_layout("fw04")
         src = RealSource(proto=proto, com="fake", target_ip="127.0.0.1", udp_replay=False)
         src.joint_mode = mode
+        if 255 in groups:
+            if proto == "udp":
+                src.udp_profile = {"eeg_rate_hz": 250}
+            else:
+                src._rx.eeg_rate_hz = 250
         src._rx._push(b"".join(v04_frame(i, g) for i, g in enumerate(groups * 2)))
         if groups == [0]:
             with pytest.raises(RuntimeError, match="缺少组"):

@@ -33,11 +33,11 @@ def _opt(slots):
 
 
 def _frame(group, seq=1, ts=1000):
-    raw = df.pack_v04_frame(1, seq, ts, 0, [1, 2, 3, 4], group,
-                            _opt(df.V04_GROUPS[group]))
-    res = df.decode_v04_datagram(raw)
-    assert not res.errors, res.errors
-    return contract.from_protocol(res.frames[0], t_host_s=1.0)
+    from test_v04_frame import GROUP_SLOTS, v04_frame
+    raw = v04_frame(seq, group, ts=ts, pairs=_opt(GROUP_SLOTS[group]))
+    frame = df._parse_v04_frame(raw)
+    assert frame.crc_ok and frame.header_ok
+    return contract.from_protocol(frame, t_host_s=1.0)
 
 
 def test_header_unchanged_without_trace():
