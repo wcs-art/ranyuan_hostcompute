@@ -6,6 +6,7 @@ import random
 import threading
 import queue
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
@@ -85,36 +86,53 @@ class Source:
 # --------------------------------------------------------------------------
 # UDP 定点续传：帧序号缺口 -> NACK -> 按序补回
 # --------------------------------------------------------------------------
-#: 固件 RAM 缓存最近 64 个 UDP 数据报，每报最多 10 个 100B 帧（见
-#: 《燃元PCB上下位机通信20261123》V00R01:279-281）。NACK 只请求这个窗口内的帧，
-#: 更早的缺口请求了也补不回，只会给 2.4G 链路添堵。
-NACK_REPLAY_WINDOW_FRAMES = 64 * 10
-#: 固定延迟(帧)。按 config 的 EEG 速率折算毫秒（旧注释写死 500 SPS）。
-#: 这里是"恒定延迟"而不是"有缺口才等"：延迟恒定，波形节拍就不会一顿一顿。
-NACK_REPLAY_LATENCY_FRAMES = 30
-#: 时间兜底：链路速率很低或彻底停发时，按时间把已收帧放出去，不能永久扣住。
-NACK_REPLAY_HOLD_S = 0.20
-NACK_RETRY_S = 0.04
-#: 一次 NACK 最多请求多少帧。请求过大(旧版会一次要几百帧)会让固件把带宽全用来
-#: 重传，实时流被挤停——现场表现就是"板子已停发"。
+# 640 帧是重建序号窗口的阈值。固件缓存的是 64 个变长数据报。
+NACK_REPLAY_WINDOW_FRAMES = 640
+NACK_REPLAY_LATENCY_FRAMES = 30   # 无缺口时保持原显示节奏
+NACK_REPLAY_HOLD_S = 0.20         # 整条链路停发后释放尾帧
+NACK_GAP_WAIT_S = 0.20            # 仍有实时数据时，缺口等待时间下限
+NACK_RETRY_S = 0.04               # 整条链路两次请求的最短间隔
 NACK_MAX_REQUEST_FRAMES = 20
+NACK_MAX_ATTEMPTS = 3             # 含首发，失败也占用次数
 NACK_MAX_PENDING = 4096
 _U32_MASK = 0xFFFFFFFF
 _U32_HALF = 0x80000000
+_HISTORY_FRAMES = 64 * 32         # 旧补包可能比重建阈值更远，不能误作设备复位
+
+
+def parse_fnirs_counters(text: str) -> dict[str, int]:
+    """区分板上光学异常和 UDP 缺口。只使用已有回包，缺报项不推断为零。"""
+    keys = {"invalid", "overrun", "i2c_errors", "phase_faults", "group_overwritten"}
+    counters = {}
+    for token in text.split():
+        key, _, value = token.partition("=")
+        if key in keys and value.isascii() and value.isdecimal() and len(value) <= 10:
+            counters[key] = int(value)
+    return counters
+
+
+@dataclass
+class _MissingFrame:
+    deadline: float
+    attempts: int = 0
+
+
+@dataclass
+class _ReplayTrack:
+    """一台设备的一段序号。missing 按发现顺序排列，包括跨 0 的缺口。"""
+    expected: int
+    newest: int
+    last_rx: float
+    pending: dict[int, dict] = field(default_factory=dict)
+    missing: dict[int, _MissingFrame] = field(default_factory=dict)
+    abandoned: dict[int, None] = field(default_factory=dict)
 
 
 class UdpReplayBuffer:
-    """固定延迟抖动缓冲：按 fw100 帧序号排序，缺口发 NACK，补包插回后整段按序出队。
+    """正常流按固定帧深度放行。只有未补齐的缺口会短暂挡住后续帧。
 
-    固件按帧序号回应 `NACK,start,end`（同文档 V00R01:279-281），并把重传包与
-    实时包穿插发送。若直接把乱序补包推给 Monitor14，它会被判成"序号复位"，
-    波形和丢包窗口都会被打乱；所以这里先缓冲，按序后再出队。
-
-    关键设计：**延迟恒定**，不是"发现缺口才等"。
-    旧写法一遇缺口就把后面所有帧扣住、等 250 ms 超时才一次性放出，
-    实测 87% 的取帧节拍拿到 0 帧、单拍一次灌 641 帧，现场就是"一卡一卡"。
-    现在缓冲深度恒定在 ``latency_frames`` 帧（按 config 的 EEG 速率折算毫秒），每一拍都稳定出帧；
-    缺口在这 60 ms 内补到就插回，补不到就直接跳过去往前推，绝不为了等一帧停住波形。
+    每个缺失序号有独立的首次发现期限。新数据、重发和重复包均不续期。
+    feed([]) 由已有解码循环驱动，停流也能重试和超时，无额外线程。
     """
 
     def __init__(self, send_nack,
@@ -122,196 +140,181 @@ class UdpReplayBuffer:
                  hold_s: float = NACK_REPLAY_HOLD_S,
                  retry_s: float = NACK_RETRY_S,
                  window_frames: int = NACK_REPLAY_WINDOW_FRAMES,
-                 max_request: int = NACK_MAX_REQUEST_FRAMES):
+                 max_request: int = NACK_MAX_REQUEST_FRAMES,
+                 rate_hz: int = 1000):
         self._send_nack = send_nack
         self._latency = max(1, int(latency_frames))
         self._hold_s = float(hold_s)
         self._retry_s = float(retry_s)
         self._window = max(1, int(window_frames))
         self._max_request = max(1, int(max_request))
-        self._expected: Optional[int] = None
-        self._newest: Optional[int] = None
-        self._pending: dict[int, dict] = {}
-        self._missing: set[int] = set()
-        #: 最近一次收到新帧的时刻。停发超过 hold_s 就把缓冲里的帧全放出去，
-        #: 不能让"板子刚好在缺口处停发"变成永久扣帧。
-        self._last_rx_t = 0.0
-        self._last_nack_t = 0.0
-        self.nack_recovered = 0
-        self.nack_late = 0
-        self.nack_dups = 0
-        self.nack_resets = 0
-        self.nack_timeout = 0
-        self.nack_giveup_frames = 0
-        #: 曾经压住多少帧（诊断"卡顿"用：正常应 <= latency_frames）。
-        self.nack_depth_max = 0
+        self._rate = max(1, int(rate_hz))
         self._epoch = None
-        self.resync_gaps = 0
-        self.resync_count = 0
+        self._tracks: dict[int, _ReplayTrack] = {}
+        self._last_nack_t = None
+        self.nack_recovered = self.nack_late = self.nack_dups = 0
+        self.nack_resets = self.nack_timeout = self.nack_giveup_frames = 0
+        self.nack_retries = self.nack_depth_max = self.nack_detected = 0
+        self.resync_gaps = self.resync_count = 0
 
     @staticmethod
     def _delta(seq: int, expected: int) -> int:
-        return (int(seq) - int(expected)) & _U32_MASK
+        return (seq - expected) & _U32_MASK
 
-    def _note_gap(self, seq: int, now: float) -> None:
-        """记录 expected..seq-1 的缺口，节流发送 NACK（只请求缓存窗口内）。"""
-        delta = self._delta(seq, self._expected)
-        # expected=10、先看到 seq=11，说明缺的是 10 这一帧：delta 本身就是缺口数。
-        if delta <= 0:
+    def _request(self, now: float) -> None:
+        # 一个 socket 共用节流。优先尚未请求的区间，再轮到相同区间的重试。
+        if self._send_nack is None or (self._last_nack_t is not None and
+                                       now - self._last_nack_t < self._retry_s):
             return
-        # 一次只请求最近的 max_request 帧：请求过大固件会把带宽全拿去重传，
-        # 实时流反而被挤停（现场"板子已停发"）。
-        count = min(delta, self._window, self._max_request)
-        first_missing = last_missing = None
-        # 只把真正没见过的序号记成缺口：同一数据报里靠后的帧已在 pending，
-        # 不能因为“先看到 12、后看到 11”就把 11 错记成丢失。
-        for k in range(delta - count, delta):
-            s = (self._expected + k) & _U32_MASK
-            if s in self._pending or s in self._missing:
-                continue
-            self._missing.add(s)
-            if first_missing is None:
-                first_missing = s
-            last_missing = s
-        if first_missing is None:
+        candidate = None
+        for track in self._tracks.values():
+            for seq, hole in track.missing.items():
+                if now >= hole.deadline or hole.attempts >= NACK_MAX_ATTEMPTS:
+                    continue
+                if candidate is None or hole.attempts < candidate[0]:
+                    candidate = (hole.attempts, track, seq)
+                if hole.attempts == 0:
+                    break
+        if candidate is None:
             return
-        start, end = first_missing, last_missing
-        # 首次缺口立即发，之后按 retry_s 节流；请求范围已由 max_request 夹住。
-        if self._last_nack_t and now - self._last_nack_t < self._retry_s:
-            return
-        if self._send_nack is not None:
-            self._send_nack(start, end)
+        attempts, track, first = candidate
+        last = first
+        for i in range(self._max_request):
+            seq = (first + i) & _U32_MASK
+            hole = track.missing.get(seq)
+            if hole is None or now >= hole.deadline or hole.attempts != attempts:
+                break
+            hole.attempts += 1
+            last = seq
         self._last_nack_t = now
+        if attempts:
+            self.nack_retries += 1
+        self._send_nack(first, last)
 
-    def _release(self, now: float, out: list[dict]) -> None:
-        """按恒定延迟出队：深度到 latency 帧就放，补不到的缺口直接跳过。
-
-        放行的上界是 ``_newest - (latency - 1)``，即"最新收到的帧要再压 latency-1 帧"，
-        这样无论链路是否有缺口，每一拍吐出的帧数都等于这段时间新到的帧数——
-        节拍稳定，不会有"冻住 250 ms 再灌 600 帧"的跳变。
-        """
-        if not self._pending:
-            self._missing.clear()
+    def _release(self, track: _ReplayTrack, now: float, out: list[dict],
+                 *, force: bool = False) -> None:
+        if not track.pending:
             return
-        depth = self._delta(self._newest, self._expected) + 1
-        self.nack_depth_max = max(self.nack_depth_max, len(self._pending))
-        # 兜底只看"多久没有新帧进来"，不看缓冲里哪个位置有洞：
-        # 深处的洞正常下一拍就被追上，用它判断会误整段倾倒，稳态反而抽搐。
-        stalled = (now - self._last_rx_t) >= self._hold_s
-        if depth < self._latency and not stalled:
-            return
-        self.nack_timeout += 1 if stalled else 0
-        # 兜底时把缺口全部放弃，直接推到最新；否则保留满 latency 帧的缓冲。
-        keep = 0 if stalled else (self._latency - 1)
-        limit = (self._newest - keep) & _U32_MASK
-        span = self._delta(limit, self._expected)
-        if span >= _U32_HALF:          # 上界落在 expected 之前，没有可放行的
-            return
-        for _ in range(span + 1):
-            seq = self._expected
-            fr = self._pending.pop(seq, None)
-            if fr is None:
-                # 这一帧在等的时间里没补回来：跳过，时间轴继续往前，不能停住波形。
-                self._missing.discard(seq)
+        stalled = not force and now - track.last_rx >= self._hold_s
+        if stalled:
+            self.nack_timeout += 1
+        keep = 0 if force or stalled else self._latency - 1
+        count = self._delta(track.newest, track.expected) + 1 - keep
+        for _ in range(count):
+            seq = track.expected
+            hole = track.missing.get(seq)
+            if hole is not None:
+                if (not force and not stalled and self._send_nack is not None
+                        and now < hole.deadline):
+                    break
+                del track.missing[seq]
+                track.abandoned[seq] = None
                 self.nack_giveup_frames += 1
             else:
-                if seq in self._missing:
-                    self._missing.discard(seq)
-                    self.nack_recovered += 1
-                out.append(fr)
-            self._expected = (seq + 1) & _U32_MASK
-        if not self._pending:
-            self._missing.clear()
+                out.append(track.pending.pop(seq))
+            track.expected = (seq + 1) & _U32_MASK
+        # 仅保留固件历史范围内的放弃记录，第一次迟到后再到才算重复。
+        while track.abandoned:
+            oldest = next(iter(track.abandoned))
+            if self._delta(track.expected, oldest) <= max(_HISTORY_FRAMES, self._window):
+                break
+            del track.abandoned[oldest]
 
     def flush(self, out: Optional[list[dict]] = None) -> list[dict]:
-        """把已收帧立即全部放行（停止采集/切换链路时用，避免尾帧丢在缓冲里）。"""
+        """停采或重握手时排空已收帧，仍缺失的序号只记一次。"""
         own = out is None
         if own:
             out = []
-        while self._pending:
-            seq = self._expected
-            fr = self._pending.pop(seq, None)
-            if fr is not None:
-                out.append(fr)
-            else:
-                self.nack_giveup_frames += 1
-            self._expected = (seq + 1) & _U32_MASK
-        self._missing.clear()
-        return out
+        for track in self._tracks.values():
+            self._release(track, 0.0, out, force=True)
+        return out if own else []
 
-    def feed(self, frames: list[dict]) -> list[dict]:
+    def feed(self, frames: list[dict], *, request: bool = True) -> list[dict]:
         now = time.monotonic()
         out = []
+        # ESP 在有积压时可每 4 个实时包插入 1 个补包。给低采样率留出
+        # 5 个包周期，按当前数据报估算，每包最多 32 帧。正常出帧不增加延迟。
+        wait = max(NACK_GAP_WAIT_S, 5 * min(len(frames), 32) / self._rate)
         for fr in frames:
-            seq = int(fr.get("seq", 0)) & _U32_MASK
+            seq = int(fr["seq"]) & _U32_MASK
             epoch = fr.get("_epoch")
-            if self._expected is not None:
-                jump = self._delta(seq, self._newest)
-                # 以最新收到的序号为准，正常抖动窗口内的等待不算缺口。
-                if epoch != self._epoch or self._window + 1 < jump < _U32_HALF:
-                    self.flush(out)
-                    gap = self._delta(seq, self._expected)
-                    if gap < _U32_HALF:
-                        self.resync_gaps += gap
-                    else:
-                        self.nack_resets += 1
-                    self.resync_count += 1
-                    self._expected = self._newest = None
-                    self._last_nack_t = 0.0
+            device = fr.get("device_id", 0)
+            track = self._tracks.get(device)
+            if self._tracks and epoch != self._epoch:
+                self.flush(out)
+                if track is not None:
+                    self._record_boundary(seq, track)
+                self._tracks.clear()
+                self._last_nack_t = None
+                track = None
             self._epoch = epoch
-            if self._expected is None:
-                self._expected = seq
-                self._newest = seq
-                self._pending[seq] = fr
-                self._last_rx_t = now
-                continue
-            delta = self._delta(seq, self._expected)
-            if delta >= _U32_HALF:
-                back = self._delta(self._expected, seq)
-                if back <= self._window:
-                    # 窗口内迟到：已经放行过的时间轴不能回退，只计数。
-                    if seq in self._missing:
+            if track is not None:
+                jump = self._delta(seq, track.newest)
+                back = self._delta(track.expected, seq)
+                if 0 < back <= max(self._window, _HISTORY_FRAMES):
+                    if seq in track.abandoned:
+                        del track.abandoned[seq]
                         self.nack_late += 1
                     else:
                         self.nack_dups += 1
                     continue
-                # 真复位：旧缓存全部作废，不能把新设备序号当补包吞掉。
-                self.nack_resets += 1
-                self._pending.clear()
-                self._missing.clear()
-                self._expected = seq
-                self._newest = seq
-                self._pending[seq] = fr
-                self._last_rx_t = now
-                continue
-            if seq in self._pending:
+                if 0 < back < _U32_HALF or self._window + 1 < jump < _U32_HALF:
+                    self._release(track, now, out, force=True)
+                    self._record_boundary(seq, track)
+                    track = None
+            if track is None:
+                track = self._tracks[device] = _ReplayTrack(seq, seq, now)
+            elif seq in track.pending:
                 self.nack_dups += 1
                 continue
-            self._pending[seq] = fr
-            self._last_rx_t = now
-            if self._delta(seq, self._newest) < _U32_HALF:
-                self._newest = seq
-            if delta > 0:
-                # 有缺口：立刻发 NACK，并用固定延迟窗口等它插回来。
-                self._note_gap(seq, now)
-        if len(self._pending) > NACK_MAX_PENDING:
-            # 兜底：限制待排序的帧数。
-            self.flush(out)
-        else:
-            self._release(now, out)
+            elif seq in track.missing:
+                del track.missing[seq]
+                self.nack_recovered += 1
+            else:
+                # 根据最高已收序号只登记新缺口。20 帧仅限制单次 NACK，
+                # 不能截断待恢复集合，否则整包重放时会漏计前面的帧。
+                if not 1 <= jump <= self._window + 1:
+                    self.nack_dups += 1
+                    continue
+                if jump > 1:
+                    for i in range(1, jump):
+                        track.missing[(track.newest + i) & _U32_MASK] = _MissingFrame(now + wait)
+                    self.nack_detected += jump - 1
+                track.newest = seq
+            track.pending[seq] = fr
+            track.last_rx = now
+            self.nack_depth_max = max(self.nack_depth_max, len(track.pending))
+            if len(track.pending) + len(track.missing) >= NACK_MAX_PENDING:
+                self._release(track, now, out, force=True)
+
+        for track in self._tracks.values():
+            self._release(track, now, out)
+        if request:
+            self._request(now)
         return out
 
+    def _record_boundary(self, seq: int, track: _ReplayTrack) -> None:
+        gap = self._delta(seq, track.expected)
+        if gap < _U32_HALF:
+            self.resync_gaps += gap
+        else:
+            self.nack_resets += 1
+        self.resync_count += 1
+
     def stats(self) -> dict:
+        tracks = tuple(self._tracks.values())
         return {
+            "nack_devices": len(tracks),
+            "nack_detected": self.nack_detected,
+            "nack_retries": self.nack_retries,
             "nack_recovered": self.nack_recovered,
             "nack_late": self.nack_late,
             "nack_dups": self.nack_dups,
             "nack_resets": self.nack_resets,
             "nack_timeout": self.nack_timeout,
             "nack_giveup_frames": self.nack_giveup_frames,
-            "nack_pending": len(self._pending),
-            "nack_missing": len(self._missing),
-            # 正常应 <= latency；远大于它说明按序缓冲又在扣帧，波形会看出停顿。
+            "nack_pending": sum(len(t.pending) for t in tracks),
+            "nack_missing": sum(len(t.missing) for t in tracks),
             "nack_depth_max": self.nack_depth_max,
             "replay_resyncs": self.resync_count,
             "replay_resync_gaps": self.resync_gaps,
@@ -489,7 +492,8 @@ class RealSource(Source):
         self._ordered_epoch = None
         self._ordered_seq = None
         # ESP 的 v04 与 fw100 都先按序补包，之后再组光学轮次。
-        self._replay = (UdpReplayBuffer(self._rx.request_replay)
+        self._replay = (UdpReplayBuffer(self._rx.request_replay,
+                                        rate_hz=self.udp_profile.get("eeg_rate_hz") or 1000)
                         if udp_replay and self.proto == "udp" and target_ip
                         and hasattr(self._rx, "request_replay") else None)
 
@@ -631,8 +635,12 @@ class RealSource(Source):
                 elif not getattr(df, "header_ok", True):
                     self.n_hdr_bad += 1
                 else:
-                    batch.append({"seq": df.seq, "_epoch": epoch, "frame": df, "at": received})
-            ordered.extend(self._replay.feed(batch) if self._replay else batch)
+                    batch.append({"seq": df.seq, "device_id": df.device_id,
+                                  "_epoch": epoch, "frame": df, "at": received})
+            if self._replay is None:
+                ordered.extend(batch)
+            else:
+                ordered.extend(self._replay.feed(batch, request=not self._halt.is_set()))
             total += len(chunk)
             if self._decoder is not None and total >= 4096:
                 break
@@ -759,6 +767,10 @@ class RealSource(Source):
 
     def stats(self) -> dict:
         d = self._rx.stats()
+        optical = " ".join(d.get(k) or "" for k in
+                           ("optical_status_raw", "optical_anchor_raw", "optical_time_raw"))
+        if optical.strip():
+            d["fnirs_counters"] = parse_fnirs_counters(optical)
         if self._v04_warning:
             d["error"] = self._v04_warning
         d.update({

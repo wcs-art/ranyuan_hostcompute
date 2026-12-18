@@ -935,9 +935,7 @@ class EspUdpReceiver(_ByteReceiver):
             self.nack_send_fail += 1
             return False
         payload = f"NACK,{int(start_seq) & 0xFFFFFFFF},{int(end_seq) & 0xFFFFFFFF}".encode("ascii")
-        before = self.error
-        self._send(payload)
-        if self.error is not None and self.error != before:
+        if not self._send(payload):
             self.nack_send_fail += 1
             return False
         self.nack_sent += 1
@@ -978,16 +976,18 @@ class EspUdpReceiver(_ByteReceiver):
             f"没有找到与 ESP {self.target_ip} 同网段且已连接的无线网卡；"
             "请连接 WLAN 后重试，EEG UDP 不会改走以太网")
 
-    def _send(self, payload: bytes) -> None:
+    def _send(self, payload: bytes) -> bool:
         sk = self._sk
         if sk is None:
-            return
+            return False
         try:
             sk.sendto(payload, self.target)
+            return True
         except OSError as exc:
             if self.running:
                 self.error = f"发送 {payload.decode('ascii')} 失败: {exc}"
                 self._event("send_error", self.error)
+            return False
 
     def _hello(self, reset_tests: bool = False) -> None:
         # 重发 HELLO 时保留已收到的序号，避免少量 UDP 丢包让握手永远达不到 10/10。

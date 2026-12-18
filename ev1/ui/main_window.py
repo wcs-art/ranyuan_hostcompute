@@ -867,6 +867,17 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                                         ("停流", "SEND FAIL", "WIFI FAIL", "RESET_PEER")))
 
     @staticmethod
+    def _replay_details(st):
+        fields = (("nack_sent", "NACK发送"), ("nack_send_fail", "NACK失败"),
+                  ("nack_retries", "NACK重试"), ("nack_detected", "发现缺帧"),
+                  ("nack_missing", "待补"), ("nack_recovered", "NACK补回"),
+                  ("nack_giveup_frames", "NACK放弃帧"), ("nack_late", "NACK迟到"),
+                  ("nack_dups", "重复帧"), ("nack_timeout", "无新帧时释放缓冲"))
+        if not any(st.get(key) for key, _ in fields):
+            return ""
+        return " | ".join(f"{label} {st.get(key) or 0}" for key, label in fields)
+
+    @staticmethod
     def _wifi_details(st):
         d = st.get("wifi_diag") or {}
         if "recover_reason" not in d:
@@ -902,7 +913,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         udp = str(st.get("link") or "").startswith("udp")
         parts = [
-            self.mon.cumulative_loss_text() if hasattr(self.mon, "cumulative_loss_text") else loss,
+            loss,
+            self.mon.cumulative_loss_text() if hasattr(self.mon, "cumulative_loss_text") else "累计丢包 --",
             self.mon.recent_loss_text() if hasattr(self.mon, "recent_loss_text") else "瞬时丢包 --",
             f"链路包 {num('packets')}",
             f"解出帧 {num('frames')}",
@@ -940,18 +952,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             if num("replay_resyncs"):
                 parts.append(f"重建补包窗口 {num('replay_resyncs')} 次"
                              f" | 跨窗口序号缺口 {num('replay_resync_gaps')} 帧")
-            nack = {k: num(k) for k in ("nack_sent", "nack_send_fail", "nack_recovered",
-                                        "nack_late", "nack_timeout",
-                                        "nack_giveup_frames")}
-            if any(nack.values()):
-                parts.append(f"NACK发送 {nack['nack_sent']}")
-                parts.append(f"NACK失败 {nack['nack_send_fail']}")
-                parts.append(f"NACK补回 {nack['nack_recovered']}")
-                parts.append(f"NACK迟到 {nack['nack_late']}")
-                parts.append(f"无新帧时释放缓冲 {nack['nack_timeout']}")
-                parts.append(f"NACK放弃帧 {nack['nack_giveup_frames']}")
-            # 卡顿归因：正常一拍 = 帧率/25 ≈ 20 帧；扣帧最深 ≈ 延迟帧数(30) + 一拍 ≈ 50。
-            # 这两个数明显超标，说明又在"成批到、整段放"，波形就会一卡一卡。
+            replay = self._replay_details(st)
+            if replay:
+                parts.append(replay)
+            # 等待补包时深度可超过普通的 30 帧延迟。
             parts.append(f"扣帧最深 {num('nack_depth_max')}")
             parts.append(f"单拍最多 {int(getattr(self.mon, '_ui_max_batch', 0))} 帧")
         try:
@@ -1200,6 +1204,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             tip_text = (head
                         + f"\n{instant}（最近 500 帧的 seq 缺口率，反映当下链路）"
                         + f"\n{cum}（本次连接累计，含重连间的序号缺口）")
+            replay = self._replay_details(st) if link == "udp-eeg" else ""
+            if replay:
+                tip_text += f"\n{replay}"
             if tail:
                 tip_text += f"\n{tail}"
             if raw:
