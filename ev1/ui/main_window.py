@@ -312,11 +312,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         for label, fn in [("F4 打开工程测试", self.open_test),
                           ("F5 采集参数设置与回读", self.open_acquisition_config),
                           ("F8 软件触发(软标记)", self.soft_mark),
-                          ("F8 SYNC OUT 1Hz脉冲", self.sync_pulse),
+                          ("F8 SYNC IN/OUT 状态（本版未引出）", self.sync_pulse),
                           ("§十四 全部验证", self.run_all)]:
             b = QtWidgets.QPushButton(label)
             if fn == self.soft_mark:
                 b.clicked.connect(self._trigger_soft_mark)
+            elif fn == self.sync_pulse:
+                b.clicked.connect(self.sync_pulse)
             else:
                 b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
             f6.addWidget(b)
@@ -547,10 +549,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage("就绪 | S1统一轴 S2四格式 S3丢包/电量/质量")
 
         from device_manager import DeviceManager
-        from core_events import EventBus, SyncOutGen
+        from core_events import EventBus
         from lsl_outlet import TripleOutlet
         self.devs = DeviceManager(); self.events = EventBus()
-        self.syncgen = SyncOutGen(1.0); self.outlet = TripleOutlet(device_id=1)
+        self.outlet = TripleOutlet(device_id=1)
         self._wins = []
         # 波形定时刷新代理
         self._t = QtCore.QTimer(self)
@@ -799,6 +801,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self.mon._take_frames()
             self._drain_wifi_events()
         self.source = None
+        self._last_sync_event = None
+        self._sync_serial_device({})
         self._refresh_input()
         self._link_kind = self._link_com = ""
         self._link_error = stop_error or None
@@ -868,6 +872,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _install_source(self, src):
         """接管一个已启动的数据源：清旧缓冲、挂到波形区、按格式加标注。"""
         self.source = src
+        self._last_sync_event = None
         self._reset_power()
         self._refresh_input()
         self._loss_log_t = 0.0
@@ -1059,6 +1064,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.lbl_link.setText(f"链路: 统计不可用 ({e})")
             return
 
+        self._sync_serial_device(st)
         self._drain_wifi_events()
         pkts = st.get("packets", 0)
         frames = st.get("frames", 0)
@@ -1687,10 +1693,39 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 旧读数被清掉会让现场误以为电量功能坏了。
         return ret
 
+    def _sync_serial_device(self, stats):
+        # Use the UART handshake ID, never the monitor's default ID.
+        rx = getattr(self.source, "_rx", None)
+        slot = getattr(rx, "device_id", None)
+        idle = stats.get("idle_s")
+        if not (stats.get("link") == "serial" and stats.get("running")
+                and not stats.get("error") and idle is not None and idle < 3
+                and type(slot) is int and 1 <= slot <= 8
+                and self.mon._recv > 0 and self.mon._device_id == slot):
+            slot = None
+        previous = getattr(self, "_s7_serial_id", None)
+        if previous != slot:
+            if previous is not None:
+                self.devs.disconnect(previous)
+            if slot is not None:
+                self.devs.connect(slot)
+            self._s7_serial_id = slot
+        if slot is not None:
+            # Snapshot counters: feeding sparse UI samples would invent gaps.
+            state = self.devs.discover(slot)
+            state.last_seq = self.mon._seq_last
+            state.recv = self.mon._recv
+            state.lost = self.mon._lost
+
     def show_devices(self):
+        self._sync_serial_device(self.source.stats() if self.source is not None else {})
         online = self.devs.online
         if not online:
             return "当前没有已接入设备；设备表未使用模拟 Device ID。"
+        if getattr(self, "_s7_serial_id", None) is not None and len(online) == 1:
+            d = online[0]
+            return (f"Device ID={d.device_id} 串口在线 | 收帧 {d.recv} | "
+                    f"丢包率 {d.loss_rate:.2%} | 包序号 {d.last_seq}")
         return self.devs.table()
     def lsl_loop(self):
         import threading
@@ -2050,7 +2085,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(msg)
 
     def _on_device_event(self, device_id, event_type, event_ts):
-        from core_events import EV_SOFT, ev_label
+        from core_events import EV_SOFT, EV_SYNC_IN, EV_EXT_TRIG, EV_SYNC_OUT, ev_label
 
         pending = self._pending_soft_mark
         if (event_type == EV_SOFT and pending and
@@ -2062,13 +2097,21 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             tag = "EVENT"
         self._say(f"[{tag}] 设备 {device_id} 回传 {ev_label(event_type)} "
                   f"event_type={event_type} event_ts={event_ts}", True)
-        if event_type == EV_SOFT:
+        if event_type in (EV_SYNC_IN, EV_EXT_TRIG, EV_SYNC_OUT):
+            self._last_sync_event = (self.source, device_id, ev_label(event_type), event_ts)
+        if event_type in (EV_SOFT, EV_SYNC_IN, EV_EXT_TRIG, EV_SYNC_OUT):
             self.outlet.push_event(event_type)
 
     def sync_pulse(self):
-        now = time.time()
-        fired = self.syncgen.poll(now) or self.syncgen.poll(now + 1.1)
-        assert fired; self.outlet.push_event(4); return "SYNC OUT脉冲已入流"
+        # EV1 2026-12-18: no external pins. Never manufacture a device event.
+        last = getattr(self, "_last_sync_event", None)
+        detail = "当前未连接" if self.source is None else "本会话暂无同步或外部触发事件"
+        if self.source is not None and last and last[0] is self.source:
+            detail = f"最近事件 Device ID={last[1]} {last[2]} event_ts={last[3]}"
+        msg = f"F8 本版未引出 SYNC IN/OUT，未发送脉冲。{detail}"
+        self._say("[INFO] " + msg, True)
+        self.statusBar().showMessage(msg)
+
     def run_all(self):
         from verify_center import Worker
         self._worker = Worker(self)
