@@ -97,7 +97,7 @@ NACK_MAX_ATTEMPTS = 3             # 含首发，失败也占用次数
 NACK_MAX_PENDING = 4096
 _U32_MASK = 0xFFFFFFFF
 _U32_HALF = 0x80000000
-_HISTORY_FRAMES = 64 * 32         # 旧补包可能比重建阈值更远，不能误作设备复位
+_HISTORY_FRAMES = 64 * 50         # 旧补包可能比重建阈值更远，不能误作设备复位
 
 
 def parse_fnirs_counters(text: str) -> dict[str, int]:
@@ -233,8 +233,8 @@ class UdpReplayBuffer:
         now = time.monotonic()
         out = []
         # ESP 在有积压时可每 4 个实时包插入 1 个补包。给低采样率留出
-        # 5 个包周期，按当前数据报估算，每包最多 32 帧。正常出帧不增加延迟。
-        wait = max(NACK_GAP_WAIT_S, 5 * min(len(frames), 32) / self._rate)
+        # 5 个包周期，按当前数据报估算，每包最多 50 帧。正常出帧不增加延迟。
+        wait = max(NACK_GAP_WAIT_S, 5 * min(len(frames), 50) / self._rate)
         for fr in frames:
             seq = int(fr["seq"]) & _U32_MASK
             epoch = fr.get("_epoch")

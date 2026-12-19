@@ -18,6 +18,7 @@ from collections import deque
 from pathlib import Path
 
 import contract
+from device_frame import RC05_MAGIC, expand_rc05
 
 #: 2026-12-03 新采集板 USART1 3,000,000 baud（EEG 1000 SPS / 100B 帧）。
 #: 缺省值从 config/run.json 取，exe 旁配置改了立即生效；找不到配置才退回 3M。
@@ -924,6 +925,8 @@ class EspUdpReceiver(_ByteReceiver):
         self._first_start = 0.0
         self._last_wall = None
         self._diag = {}
+        self._start_command = b"START"
+        self.rc05_ok = self.rc05_bad = 0
         self._events = deque(maxlen=128)
         self._log_lock = threading.Lock()
         self._log_error = ""
@@ -995,9 +998,10 @@ class EspUdpReceiver(_ByteReceiver):
                 self._resume_attempts < len(_RESUME_AT_S) and
                 (requested or quiet >= _RESUME_AT_S[self._resume_attempts])):
             self._resume_attempts += 1
-            self._event("resume_attempt", f"原端口重发 START #{self._resume_attempts}",
-                        command="START", idle_s=round(quiet, 6))
-            self._send(b"START")
+            cmd = self._start_command.decode("ascii")
+            self._event("resume_attempt", f"原端口重发 {cmd} #{self._resume_attempts}",
+                        command=cmd, idle_s=round(quiet, 6))
+            self._send(self._start_command)
         if quiet >= _REHANDSHAKE_S:
             self.reconnects += 1
             self._event("reconnect", f"停流 {quiet:.3f}s，重新握手 #{self.reconnects}",
@@ -1098,6 +1102,7 @@ class EspUdpReceiver(_ByteReceiver):
                 self._resume_attempts = 0
             self._first_start = 0.0
             self._diag = {}
+            self._start_command = b"START"
             self.last_dropped = self.last_send_fail = None
             self.test_sequences.clear()
             self._last_test_rx = 0.0
@@ -1109,7 +1114,7 @@ class EspUdpReceiver(_ByteReceiver):
         self._last_hello = time.monotonic()
 
     def _start_stream(self) -> None:
-        self._send(b"START")
+        self._send(self._start_command)
         self._last_start = time.monotonic()
         if not self._first_start:
             self._first_start = self._last_start
@@ -1208,11 +1213,31 @@ class EspUdpReceiver(_ByteReceiver):
             self.last_dropped = diag.get("dropped")
             self._event("test_packet", raw_hex=data.hex(), epoch=self._epoch, **diag)
             if len(self.test_sequences) == 10 and not self._last_start:
+                # RC05 uses two reserved diagnostic bytes. Older firmware and
+                # PATTERN continue using START, including reconnect attempts.
+                self._start_command = (b"STARTC" if len(data) == 48 and
+                                       data[34:36] == b"C\x05" else b"START")
                 self._start_stream()
             return
         if len(self.test_sequences) < 10:
             self.invalid_packets += 1
             return
+        if data.startswith(RC05_MAGIC):
+            if self._start_command != b"STARTC":
+                self.invalid_packets += 1
+                return
+            try:
+                expanded = expand_rc05(data)
+            except ValueError as exc:
+                self.rc05_bad += 1
+                self.invalid_packets += 1
+                if self.rc05_bad == 1 or self.rc05_bad % 100 == 0:
+                    self._event("rc05_invalid", f"方案 C 校验失败 {exc}，累计 {self.rc05_bad} 包")
+                return
+            self.rc05_ok += 1
+            if not self._streaming:
+                self._event("rc05", f"方案 C 已启用 RC05，首包 {data[4]} 帧 / {len(data)} B，双 CRC 通过")
+            data = expanded
         # v04 每帧长度不同，交给共用切帧器逐帧检查长度与 CRC。
         v04 = len(data) >= 43 and data[3] == 4
         if data[:2] != b"\xAA\x55" or (not v04 and (len(data) < 100 or len(data) % 100)):
@@ -1254,6 +1279,7 @@ class EspUdpReceiver(_ByteReceiver):
                      "fw_retry_ok": self._retry_successes,
                      "fw_wait_start": self._wait_start_count,
                      "wifi_diag": self._diag, "wifi_log_error": self._log_error,
+                     "rc05_ok": self.rc05_ok, "rc05_bad": self.rc05_bad,
                      "stall_s": time.monotonic() - self._stall if self._stall is not None else 0.0,
                      "nack_sent": self.nack_sent,
                      "nack_send_fail": self.nack_send_fail,

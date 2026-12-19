@@ -381,6 +381,59 @@ def _parse_frame(raw: bytes, ly: FrameLayout) -> DataFrame:
     )
 
 
+RC05_MAGIC = b"RC\x05"
+RC05_MAX_FRAMES = 50
+_RC05_HEADER = struct.Struct("<3sBBBHIIQ")
+
+
+def expand_rc05(data: bytes) -> bytes:
+    """Expand a complete scheme C datagram. Never publish partial/bad batches."""
+    end = len(data) - 2
+    if not 44 <= len(data) <= 1400:
+        raise ValueError("RC05 length")
+    magic, dev, count, eeg_len, length, base, tick, absolute = _RC05_HEADER.unpack_from(data)
+    if (magic != RC05_MAGIC or dev not in range(1, 9) or eeg_len != 12 or
+            not 1 <= count <= RC05_MAX_FRAMES or length != len(data)):
+        raise ValueError("RC05 header")
+    if crc16_modbus(data[:end]) != int.from_bytes(data[end:], "little"):
+        raise ValueError("RC05 packet CRC")
+    pos = _RC05_HEADER.size
+    result = bytearray()
+    synced = None
+    for i in range(count):
+        if pos + 4 > end:
+            raise ValueError("RC05 short record")
+        dt, flags, group, opt = data[pos:pos + 4]
+        pos += 4
+        if i == 0:
+            synced = bool(flags & 2)
+        if ((i == 0 and dt) or flags & 0x70 or bool(flags & 2) != synced or
+                (not synced and absolute) or (group and group not in V04_GROUP_SLOTS) or
+                opt != 6 * len(V04_GROUP_SLOTS.get(group, ())) or
+                bool(flags & FLAG_FNIRS_NEW) != bool(group)):
+            raise ValueError("RC05 flags, group or time")
+        size = eeg_len + (opt + 2 if group else 0) + (5 if flags & 0x80 else 0)
+        if pos + size + 2 > end:
+            raise ValueError("RC05 truncated payload")
+        # Keep the original v04 CRC, never replace it with a newly generated one.
+        body = struct.pack("<BBBIIQBBB", dev, 4, flags & 0x0F,
+                           (base + i) & 0xFFFFFFFF, (tick + dt) & 0xFFFFFFFF,
+                           ((absolute + dt) & 0xFFFFFFFFFFFFFFFF) if synced else 0,
+                           eeg_len, opt, group)
+        body += data[pos:pos + size]
+        if not flags & 0x80:
+            body += bytes(5)
+        pos += size
+        check = data[pos:pos + 2]
+        if crc16_modbus(body) != int.from_bytes(check, "little"):
+            raise ValueError("RC05 v04 frame CRC")
+        result.extend(FRAME_HEAD + body + check)
+        pos += 2
+    if pos != end:
+        raise ValueError("RC05 trailing data")
+    return bytes(result)
+
+
 def _parse_v04_frame(raw: bytes) -> DataFrame:
     """解析固件 AppDataFrame_BuildV04() 输出的单条变长帧。"""
     dev, ver, flags = raw[2:5]
