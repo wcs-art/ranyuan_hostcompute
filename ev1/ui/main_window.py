@@ -1,6 +1,6 @@
 """主界面：左侧波形区、右侧功能控制区、底部采集与保存条。"""
 from __future__ import annotations
-import re, sys, time
+import re, sys, time, threading
 import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
@@ -17,13 +17,7 @@ COMPACT_LINK_LINKS = ("udp", "udp-eeg", "serial")
 #: 界面/CSV/帧长仍由 config/run.json 的 eeg_channels 单一决定。
 SHOW_64_BUTTON = False
 
-#: 自动充电策略。
-#: 2026-12-03 E3 现场确认：本版固件「连接即 CHARGE ON」会触发 CHARGE LOCK
-#: 停发 EEG（波形全空），而 BAT READ 回包无 soc=xx% 时自动停充永远不触发，
-#: 上位机侧无解。用户当日改选「关掉自动充电」：连接后不再下发任何 CHARGE
-#: 命令，充电交给硬件 VBUS/PMIC 自己管（插上即充、满电自停）。
-#: 相关链路 _maybe_auto_charge_on/off、_resume_eeg_uart 全部停用但保留代码，
-#: 以后若下位机改成充电不锁 EEG，把这里改回 True 即可。
+# EV1 只允许用户在待机时恢复充电。旧版按电量自动充电默认关闭。
 AUTO_CHARGE_ON_CONNECT = False
 AUTO_CHARGE_OFF_PCT = 95.0
 
@@ -69,9 +63,24 @@ class _SelectableLog(QtWidgets.QPlainTextEdit):
         super().mouseDoubleClickEvent(event)
 
 
+class _PowerWorker(QtCore.QThread):
+    def __init__(self, target, before, parent):
+        super().__init__(parent)
+        self.target, self.before = target, before
+        self.power, self.error = None, ""
+
+    def run(self):
+        try:
+            from receivers import idle_power_control
+            self.power = idle_power_control(*self.target, before=self.before)
+        except Exception as exc:
+            self.error = str(exc)
+
+
 class _ConnectionWorker(QtCore.QThread):
     ready = QtCore.pyqtSignal(object)
     failed = QtCore.pyqtSignal(str)
+    pause_requested = QtCore.pyqtSignal()
 
     def __init__(self, kind, com, baud, port, target_ip, parent=None, protocol=None):
         super().__init__(parent)
@@ -82,9 +91,22 @@ class _ConnectionWorker(QtCore.QThread):
         # 而真机是 fw100(100B)，现场表现就是"有字节、解出帧 0、CRC 全错"。
         self.protocol = protocol
         self.eeg_input = None
+        self.pause_answer = threading.Event()
+        self.pause_approved = False
+        self.power_error = ""
+        if parent is not None:
+            self.pause_requested.connect(parent._confirm_pause)
+
+    def _ask_pause(self):
+        if self.isInterruptionRequested():
+            return False
+        self.pause_requested.emit()
+        self.pause_answer.wait()
+        return self.pause_approved and not self.isInterruptionRequested()
 
     def run(self):
         src = None
+        from receivers import ChargeLockError
         try:
             from source import make_source, parse_argv
             protocol = self.protocol
@@ -95,12 +117,16 @@ class _ConnectionWorker(QtCore.QThread):
                               port=self.port, host="0.0.0.0", target_ip=self.target_ip,
                               protocol=protocol, eeg_input=self.eeg_input,
                               proto="serial" if self.kind == "serial" else "udp")
+            confirm_pause = self._ask_pause if self.parent() is not None else None
+            if self.kind == "serial" and protocol == "fw04" and hasattr(src, "_rx"):
+                src._rx.confirm_pause = confirm_pause
             if self.kind == "udp":
                 from receivers import request_eeg_udp_mode
                 if protocol == "fw04":
                     src.quick_udp = request_eeg_udp_mode(self.com, self.baud, prefer_run=True,
                                                          eeg_input=self.eeg_input,
-                                                         profile=getattr(src, "udp_profile", None))
+                                                         profile=getattr(src, "udp_profile", None),
+                                                         confirm_pause=confirm_pause)
                 else:
                     request_eeg_udp_mode(self.com, self.baud)
             src.start()
@@ -110,6 +136,8 @@ class _ConnectionWorker(QtCore.QThread):
             self.ready.emit((src, self.kind, self.com, self.baud,
                              self.target_ip, self.port))
         except Exception as exc:  # noqa: BLE001 - 错误传回主线程显示
+            if isinstance(exc, ChargeLockError):
+                self.power_error = str(exc)
             if src is not None:
                 try:
                     src.stop()
@@ -137,7 +165,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
         self._base_title = ("燃元科技数据采集显示上位机"
-                            "  [build 2026-12-17-v04-CFG-EEG2]")
+                            "  [build 2026-12-19-v04-POWER]")
         # E5「通道数可配置」：改 config/run.json 的 eeg_channels 后，标题栏必须能
         # 一眼看出生效的是几路，否则现场无法区分"改配置生效"和"改了但没读"。
         if int(contract.N_EEG) != int(contract.CONTRACT_N_EEG):
@@ -157,6 +185,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.setMinimumWidth(1000)
         self.source = None          # 由 main() 注入或界面"连接"按钮创建, 用于读链路统计
         self._connection_worker = None
+        self._power_worker = None
+        self._idle_power = None
+        self._power_error = ""
         # 导出必须用独立进程：QThread 仍和 GUI 抢同一个 Python GIL，
         # CPU 密集的 CSV 解析/EDF 写出会让波形像暂停一样停住。
         self._export_process = None
@@ -434,10 +465,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                                       QtWidgets.QSizePolicy.Fixed)
         self.btn_export.setFixedWidth(240)
         self.btn_export.setEnabled(False); self.btn_export.clicked.connect(self._on_export)
-        # 电源：按用户 2026-12-03 要求，充电全由上位机自动下发，
-        # 界面不再提供「开启/关闭充电」按钮。btn_charge 置 None 只是兼容
-        # 旧调用 getattr(w, "btn_charge", None)，_update_charge_button 会直接返回。
-        self.btn_charge = None
         for w in (self.btn_record, self.lbl_store, self.btn_export):
             rec_box.addWidget(w)
         bl.addLayout(rec_box, stretch=0)
@@ -454,6 +481,19 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_link.setStyleSheet("color:#8a6d00;")
         display_col = QtWidgets.QVBoxLayout()
         display_col.addWidget(self.lbl_link, stretch=1)
+        power_row = QtWidgets.QHBoxLayout()
+        self.btn_power = QtWidgets.QPushButton("查询电源")
+        self.btn_power.setToolTip("通过所选控制串口查询待机和供电状态，不启动采集")
+        self.btn_power.clicked.connect(lambda: self._start_power())
+        self.btn_charge = QtWidgets.QPushButton("未连接")
+        self.btn_charge.setMinimumWidth(self.btn_charge.fontMetrics().horizontalAdvance("采集中，充电已禁用") + 16)
+        self.btn_charge.clicked.connect(self._on_charge)
+        power_row.addWidget(self.btn_power)
+        power_row.addWidget(self.btn_charge, 1)
+        display_col.addLayout(power_row)
+        for field in (self.cmb_src, self.cmb_com, self.cmb_baud, self.cmb_frame):
+            field.currentTextChanged.connect(self._reset_power)
+        self._update_charge_button()
         # 三处暂停按钮共用一个入口，勾选 = 正在刷新波形
         self.btn_start = QtWidgets.QPushButton("正在显示 · 暂停显示")
         self.btn_start.setMinimumSize(142, 42); self.btn_start.setCheckable(True)
@@ -648,6 +688,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
     def _connect(self):
         """按界面选项建链路并开采集。失败原因直接显示在链路行，不让窗口空着。"""
+        if self._power_worker is not None or self._connection_worker is not None:
+            return
         kind = self.cmb_src.currentData()
         com = self.cmb_com.currentText().strip()
         baud = self.baud_default
@@ -683,11 +725,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._connection_worker.ready.connect(self._connection_ready)
         self._connection_worker.failed.connect(self._connection_failed)
         self._connection_worker.finished.connect(self._connection_finished)
-        self.btn_conn.setEnabled(False)
-        for widget in (self.cmb_src, self.cmb_frame, self.cmb_com, self.cmb_baud, self.btn_scan,
-                       self.ed_udp_ip, self.ed_udp_port):
-            widget.setEnabled(False)
+        self._connection_controls(False)
         self.lbl_link.setText("链路: 正在切换设备模式并连接…")
+        self._reset_power()
         self._refresh_input()
         self._connection_worker.start()
 
@@ -702,10 +742,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             enabled = "、".join(f"CH{i+1}" for i in range(4) if mask & (1 << i))
             self._say(f"[MODE] UDP 已启用 {enabled}，增益 {cfg.get('eeg_gain', 24)}，"
                       "完整停采需要控制串口，拔线测试后请先接回再断开采集")
-        # 自动充电要按链路选通路：串口复用当前句柄，无线临时占控制串口。
         self._link_kind, self._link_com, self._link_baud = kind, com, baud
         self._update_charge_button()
-        self._maybe_auto_charge_on()
         where = (f"{com} @{baud}" if kind in ("text", "serial") else
                  f"{target_ip}:{port}" if kind == "udp" else kind)
         self._say(f"[OK] 已连接: {self.cmb_src.currentText()} — {where}")
@@ -716,6 +754,14 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                       "测完整波形前请先断开那些工具", False)
 
     def _connection_failed(self, error):
+        if getattr(self._connection_worker, "power_error", ""):
+            cancelled = error.startswith("已取消采集")
+            self._power_error = "" if cancelled else error
+            self._link_error = error
+            self.lbl_link.setText(error)
+            self.lbl_link.setStyleSheet("color:#666666;" if cancelled else "color:#b00020;")
+            self._say(f"[电源] {error}", cancelled)
+            return
         self._say(f"[FAIL] 模式切换或连接失败: {error}", False)
         self.show_link_error(error)
 
@@ -724,14 +770,23 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._connection_worker = None
         if worker is not None:
             worker.deleteLater()
-        self.btn_conn.setEnabled(True)
+        self._connection_controls(True)
+
+    def _connection_controls(self, enabled):
+        self.btn_conn.setEnabled(enabled)
         for widget in (self.cmb_src, self.cmb_frame, self.cmb_com, self.cmb_baud, self.btn_scan,
                        self.ed_udp_ip, self.ed_udp_port):
-            widget.setEnabled(True)
-        self._update_connection_fields()
+            widget.setEnabled(enabled)
+        if enabled:
+            self._update_connection_fields()
+        self._update_charge_button()
 
     def _disconnect(self, silent: bool = False):
         stop_error = ""
+        target = (getattr(self, "_link_com", ""), getattr(self, "_link_baud", 0))
+        check_idle = (not silent and self.source is not None
+                      and getattr(self.source, "protocol", "") == "fw04"
+                      and getattr(self, "_link_kind", "") in ("serial", "udp"))
         if self.source is not None:
             drain = (getattr(self.source, "_decoder", None) is not None
                      and self.mon._receiver is self.source)
@@ -752,7 +807,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._auto_charge_sent = False
         self._auto_charge_stopped = False
         self._auto_charge_conflict_logged = False
-        self._update_charge_button()
+        self._reset_power()
         self.mon.detach_receiver()
         self.setWindowTitle(self._base_title)
         for i, p in enumerate(self.mon.plots[:self.mon.n_eeg]):
@@ -767,6 +822,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                                   else "▶ 连接并采集")
         if not silent:
             self._say("已断开数据源")
+            if check_idle and not stop_error and target == self._power_target():
+                self._start_power()
 
     def show_link_error(self, msg: str):
         """链路打不开：把原因和下一步写清楚，别让人只看到一句英文异常。
@@ -811,6 +868,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _install_source(self, src):
         """接管一个已启动的数据源：清旧缓冲、挂到波形区、按格式加标注。"""
         self.source = src
+        self._reset_power()
         self._refresh_input()
         self._loss_log_t = 0.0
         self._link_error = None
@@ -977,6 +1035,19 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _refresh_link(self):
         """刷新链路行：区分「没有包」「有包但没帧」「有错误」三种情况。"""
         if self.source is None:
+            if self._connection_worker or self._power_worker:
+                return
+            if self._power_error:
+                self.lbl_link.setText(self._power_error)
+                self.lbl_link.setStyleSheet("color:#b00020;")
+                return
+            if self._idle_power:
+                p = self._idle_power
+                status = ("电池供电" if not p.usb else
+                          "USB 已接入 · 允许充电" if p.enabled else "USB 已接入 · 充电已暂停")
+                self.lbl_link.setText(f"{self.cmb_com.currentText().strip()} 待机\n{status}")
+                self.lbl_link.setStyleSheet("color:#176056;")
+                return
             if self._link_error:
                 return          # 打开失败的提示要留着, 不能被 500ms 定时刷新冲掉
             self.lbl_link.setText("链路: 未连接（选好类型和端口后点「连接并采集」）")
@@ -1242,15 +1313,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
     def _tick_proxy(self):
         self.mon._tick()
-        # 充电按钮已按用户要求移除；这里保留 getattr 只为兼容旧实例，
-        # 自动充电状态由 _maybe_auto_charge_off() 按 BAT READ 判断。
-        btn = getattr(self, "btn_charge", None)
-        if btn is not None and btn.isEnabled():
-            text = ("开启充电 (CHARGE ON)" if self._charge_next_on()
-                    else "关闭充电 (CHARGE OFF)")
-            if btn.text() != text:
-                btn.setText(text)
-        self._maybe_auto_charge_off()
+        if self._auto_charge_enabled and getattr(self.source, "protocol", None) != "fw04":
+            self._maybe_auto_charge_off()
         if self.cmb_fnirs.itemText(0) != self.mon.cmb_fnirs.itemText(0):
             for i in (0, 1):
                 self.cmb_fnirs.setItemText(i, self.mon.cmb_fnirs.itemText(i))
@@ -1670,26 +1734,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         assert v > 90, v
         # 算法自检：10Hz 正弦是程序造的，不是被测者的脑电。
         return f"算法自检通过 脑放松={v:.1f}（输入为自造 10Hz 正弦，非实测）"
-    def _charge_next_on(self) -> bool:
-        """按最近一次 BAT READ 原文决定按钮下一个动作；没有真实状态就默认开启。
-
-        命令 result=0 是比旧 BAT READ 更新的事实：在下一份 BAT 原文到达前，
-        用最近一次已确认的命令状态覆盖旧原文，防止按钮文字倒退。
-        """
-        raw = str(getattr(self.mon, "battery_raw", "") or "")
-        if self._charge_override is not None and raw == self._charge_override_raw:
-            return not bool(self._charge_override)
-        self._charge_override = None
-        raw = raw.upper()
-        if "DISABLED" in raw:
-            return True
-        if "CHARGING" in raw or "STANDBY" in raw:
-            return False
-        return True
 
     def _charge_control_available(self) -> bool:
-        """是否存在可发 CHARGE 命令的通路。唯一判据，手动/自动共用。"""
-        if not getattr(self, "source", None):
+        """仅供旧版自动策略使用，04 帧采集期间始终禁用。"""
+        if not getattr(self, "source", None) or getattr(self.source, "protocol", None) == "fw04":
             return False
         kind = getattr(self, "_link_kind", "")
         com = getattr(self, "_link_com", "")
@@ -1700,42 +1748,112 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             return True
         return False
 
+    def _confirm_pause(self):
+        worker = self.sender()
+        if worker is None:
+            return
+        try:
+            if worker is not self._connection_worker or worker.isInterruptionRequested():
+                return
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle("设备充电互锁")
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setText(f"{worker.com} 已允许充电，采集前需要暂停充电。")
+            box.setInformativeText("停止采集后可手动恢复充电。取消将保留当前设置。")
+            yes = box.addButton("暂停充电并采集", QtWidgets.QMessageBox.AcceptRole)
+            cancel = box.addButton("取消", QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(cancel)
+            box.exec_()
+            worker.pause_approved = box.clickedButton() is yes
+        finally:
+            worker.pause_answer.set()
+
+    def _power_target(self):
+        if self.cmb_src.currentData() not in ("serial", "udp"):
+            return None
+        com = self.cmb_com.currentText().strip()
+        try:
+            baud = int(self.cmb_baud.currentText().strip() or self.baud_default)
+        except ValueError:
+            return None
+        return (com, baud) if com and baud > 0 else None
+
+    def _reset_power(self, *_):
+        self._idle_power = None
+        self._power_error = ""
+        self._update_charge_button()
+
     def _update_charge_button(self):
-        """按钮在所有链路都可见；不可用时 tooltip 写明原因，不许点了没反应。"""
-        btn = getattr(self, "btn_charge", None)
-        if btn is None:
-            return
-        kind = getattr(self, "_link_kind", "")
-        com = getattr(self, "_link_com", "")
-        baud = getattr(self, "_link_baud", self.baud_default)
-        if not self._charge_control_available():
-            btn.setEnabled(False)
-            btn.setText("充电 ON/OFF")
-            btn.setToolTip(
-                "未连接设备；先点「连接并采集」或「接收 EEG」"
-                if not getattr(self, "source", None) else
-                "当前链路没有可用的控制串口（离线回放/TCP 未给 COM 口）")
-            return
-        rx = getattr(self.source, "_rx", None)
-        if kind == "serial" and hasattr(rx, "send_charge"):
-            tip = (f"串口 {com} @{baud}：复用当前句柄发 CHARGE 命令，等 result=0 确认。\n")
+        busy = self._power_worker is not None or self._connection_worker is not None
+        idle = not busy and self.source is None and self._power_target() is not None
+        self.btn_power.setEnabled(idle)
+        p = self._idle_power
+        self.btn_charge.setEnabled(bool(idle and p and p.usb and not self._power_error))
+        if self.source is not None:
+            active = getattr(self.source, "proto", getattr(self.source, "kind", ""))
+            text = "采集中，充电已禁用" if active in ("serial", "udp") else "未连接"
+            tip = "请先停止采集，暂停显示或停止记录不会解除互锁"
+        elif busy:
+            text, tip = "确认中…", "等待设备返回状态"
+        elif self._power_error:
+            text, tip = "电源状态异常", self._power_error
+        elif not p or not idle:
+            text, tip = "未连接", "选好控制串口后点击查询电源"
+        elif not p.usb:
+            text, tip = "未接入 USB", "电池供电时不更改充电设置"
+        elif p.enabled:
+            text, tip = "暂停充电", "USB 已接入，设备已允许充电"
         else:
-            tip = (f"无线链路：临时占用控制串口 {com} @{baud} 发 CHARGE 命令后释放。\n")
-        btn.setEnabled(True)
-        if not str(getattr(self.mon, "battery_raw", "") or ""):
-            tip += "尚未收到 BAT READ 原文，当前充电状态未知；按钮默认发 CHARGE ON。\n"
-        tip += ("命令格式来自下位机 README_UART_COMMANDS.md:43-44；"
-                "result=0 才算应用成功，result=8 是请求已记录但未应用。\n"
-                "开启充电会触发 CHARGE LOCK，固件停止 EEG 采集与发送；"
-                "关闭充电不会主动放电。")
-        btn.setToolTip(tip)
-        text = ("开启充电 (CHARGE ON)" if self._charge_next_on()
-                else "关闭充电 (CHARGE OFF)")
-        if btn.text() != text:
-            btn.setText(text)
+            text, tip = "恢复充电", "USB 已接入，充电已暂停"
+        self.btn_charge.setText(text)
+        self.btn_charge.setToolTip(tip)
+
+    def _start_power(self, before=None):
+        target = self._power_target()
+        if (not target or self.source is not None or self._connection_worker is not None
+                or self._power_worker is not None):
+            return
+        self._power_worker = _PowerWorker(target, before, self)
+        self._power_worker.finished.connect(self._power_finished)
+        self.lbl_link.setText("正在确认设备待机和供电状态…")
+        self.lbl_link.setStyleSheet("color:#666666;")
+        self._connection_controls(False)
+        self._power_worker.start()
+
+    def _power_finished(self):
+        worker, self._power_worker = self._power_worker, None
+        worker.deleteLater()
+        if self.source is None and worker.target == self._power_target():
+            self._link_error = None
+            self._idle_power, self._power_error = worker.power, worker.error
+            p = worker.power
+            if worker.error:
+                self._say(f"[电源] {worker.error}", False)
+                self.statusBar().showMessage(worker.error, 12000)
+            elif p:
+                note = ("未接入 USB" if not p.usb else
+                        "已允许充电" if p.enabled else "充电已暂停")
+                self._say(f"[电源] {worker.target[0]} 已确认待机，{note}")
+        self._connection_controls(True)
+        self._refresh_link()
+
+    def _on_charge(self):
+        before = self._idle_power
+        target = self._power_target()
+        if not target or not before or not before.usb or not self.btn_charge.isEnabled():
+            return
+        action = "暂停充电" if before.enabled else "恢复充电"
+        if QtWidgets.QMessageBox.question(
+                self, action, f"确认对 {target[0]} 执行「{action}」？",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No) == QtWidgets.QMessageBox.Yes:
+            if before is self._idle_power and target == self._power_target():
+                self._start_power(before)
 
     def _send_charge_command(self, on: bool, tag: str = "CHARGE") -> bool:
-        """手动与自动共用的唯一命令出口；result=0 才认作已应用。"""
+        """旧版自动策略的命令出口。待机操作独立核对 STATUS 和 CONFIG POWER。"""
+        if not self._charge_control_available():
+            return False
         kind = getattr(self, "_link_kind", "")
         com = getattr(self, "_link_com", "")
         baud = getattr(self, "_link_baud", self.baud_default)
@@ -1758,23 +1876,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._update_charge_button()
         return bool(ok)
 
-    def _on_charge(self):
-        """充电开关：只发下位机已确认的 CHARGE ON/OFF，回包不确认就报错。"""
-        com = getattr(self, "_link_com", "")
-        kind = getattr(self, "_link_kind", "")
-        on = self._charge_next_on()
-        name = "ON" if on else "OFF"
-        warn = ("开启充电会触发 CHARGE LOCK，固件停止 EEG 采集与发送；"
-                "要恢复采集需再点本按钮关闭充电。"
-                if on else "关闭充电后仍需 EEG UART ON 才恢复数据帧；固件不会主动放电。")
-        ret = QtWidgets.QMessageBox.question(
-            self, f"确认发送 CHARGE {name}",
-            f"目标: {com or kind}\n命令: CHARGE {name}\n{warn}\n\n确认继续？",
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No)
-        if ret != QtWidgets.QMessageBox.Yes:
-            return
-        self._send_charge_command(on)
 
     def _maybe_auto_charge_on(self):
         """连接成功即默认充电。执行一次并留痕，失败也留痕，不静默。"""
@@ -1869,7 +1970,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if self.cmb_src.currentData() in ("serial", "text"):
             from test_panel import AdsEngineeringDialog
 
-            if self.source is not None or self._connection_worker is not None:
+            if self.source is not None or self._connection_worker is not None or self._power_worker is not None:
                 raise RuntimeError("请先结束记录并断开采集，再打开 F4 串口工程测试")
             com = self.cmb_com.currentText().strip()
             if not com:
@@ -1899,7 +2000,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         import contract
         from parameter_panel import AcquisitionConfigDialog
 
-        if self.source is not None or self._connection_worker is not None:
+        if self.source is not None or self._connection_worker is not None or self._power_worker is not None:
             raise RuntimeError("请先结束记录并断开采集")
         if self.cmb_src.currentData() != "serial" or contract.N_EEG != 4:
             raise RuntimeError("本窗口用于四路 EEG 样机的二进制串口模式")
@@ -1975,8 +2076,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._worker.start(); return "后台逐项验证中…"
 
     def closeEvent(self, event):
+        if self._power_worker is not None and self._power_worker.isRunning():
+            self._power_worker.wait()
         worker = self._connection_worker
         if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            worker.pause_answer.set()
             worker.wait()
         if worker is not None:
             pending = getattr(worker, "result_source", None)

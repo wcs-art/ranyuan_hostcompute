@@ -2,6 +2,7 @@
 from __future__ import annotations
 from typing import Optional, Union
 from types import SimpleNamespace
+from dataclasses import dataclass
 
 from datetime import datetime
 import json
@@ -278,7 +279,8 @@ def _send_eeg_command(ser, command: str, expected: Union[bytes, re.Pattern], tim
         if b"ERR EEG OUTPUT" in received:
             tail = received.split(b"ERR EEG OUTPUT", 1)[1].split(b"\n", 1)[0]
             raise LinkError(f"固件拒绝 {command}: ERR EEG OUTPUT{tail.decode('ascii', 'replace')}")
-        if b"ERR CHARGE OFF result=" in received or b"OK CHARGE OFF result=8" in received:
+        if isinstance(expected, bytes) and (b"ERR CHARGE OFF result=" in received
+                                            or b"OK CHARGE OFF result=8" in received):
             line = received.split(b"CHARGE OFF result=", 1)[1].split(b"\n", 1)[0].strip()
             raise LinkError(f"CHARGE OFF 未实际生效 (result={line.decode('ascii', 'replace')})；请检查电源管理芯片")
         del received[:-4096]
@@ -474,7 +476,95 @@ def _legacy_input_support(ser, eeg_input):
     return _input_supported(_INPUT_STATUS.search(reply), eeg_input)
 
 
-def _prepare_run(ser, pre, eeg_input, *, require_cfg=False):
+@dataclass(frozen=True)
+class IdlePower:
+    usb: bool
+    enabled: bool
+    device_id: int
+
+
+# EV1 AppPower_ChargeStatus. Only stable states can authorize a write.
+_POWER_FAULTS = {0: "电源状态尚未就绪", 6: "温度保护", 7: "充电超时",
+                 8: "输入电压异常", 9: "充电控制故障", 10: "电源芯片通信异常"}
+_POWER_REPLY = re.compile(rb"(?m)^(?:CONFIG POWER [^\r\n]*|ERR [^\r\n]*)\r?\n")
+
+
+def _read_idle_power(ser, state=None):
+    """STATUS gates all writes. CONFIG POWER is cached by the firmware."""
+    if state is None:
+        state = _INPUT_STATUS.search(_send_eeg_command(ser, "STATUS", _INPUT_STATUS, 2.0))
+    if not state or state[1] != b"IDLE" or b" test=- " not in state[0]:
+        raise ChargeLockError("未确认设备待机，请先停止采集或工程测试")
+    if any(not re.search(rb" " + key + rb"=0\b", state[0])
+           for key in (b"EEG", b"FNIRS", b"UART", b"UDP")):
+        raise ChargeLockError("未确认 EEG、光学和数据输出均已停止")
+    slot = re.search(rb" id=(\d+)\b", state[0])
+    if not slot:
+        raise ChargeLockError("STATUS 缺少设备编号，未执行充电操作")
+    try:
+        raw = _send_eeg_command(ser, "CONFIG POWER", _POWER_REPLY, 2.0)
+    except CommandTimeoutError as exc:
+        raise ChargeLockError("CONFIG POWER 无回包，请确认设备支持电源查询") from exc
+    line = _POWER_REPLY.search(raw)[0].strip()
+    if not line.startswith(b"CONFIG POWER "):
+        raise ChargeLockError("电源查询失败，请检查固件版本和设备状态：" +
+                              line.decode("ascii", "replace"))
+    fields = {}
+    for item in line.split()[2:]:
+        key, _, value = item.partition(b"=")
+        if not value.isdigit() or key in fields:
+            raise ChargeLockError("CONFIG POWER 电源回包格式异常")
+        fields[key] = int(value)
+    try:
+        lock, requested, applied, result, telemetry, vbus, charge = (
+            fields[k] for k in (b"lock", b"requested", b"applied", b"result",
+                                b"telemetry", b"vbus", b"charge"))
+    except KeyError as exc:
+        raise ChargeLockError("CONFIG POWER 电源回包不完整") from exc
+    if (any(v not in (0, 1) for v in (lock, requested, applied, vbus))
+            or lock != int(state[2])):
+        raise ChargeLockError("电源互锁状态发生变化，请重新查询")
+    # On battery the PMIC goes to standby and reports NOT_ACTIVE (8).
+    if not vbus and not lock and charge == 1 and telemetry in (0, 8) and result in (0, 8):
+        return IdlePower(False, False, int(slot[1]))
+    if charge in _POWER_FAULTS:
+        raise ChargeLockError(_POWER_FAULTS[charge])
+    if telemetry or result or not applied:
+        raise ChargeLockError(f"电源通信或控制未确认，telemetry={telemetry} result={result} applied={applied}")
+    if not vbus and not lock and charge == 2:
+        return IdlePower(False, False, int(slot[1]))
+    if not vbus or lock != requested or charge not in ((3, 4, 5) if requested else (2,)):
+        raise ChargeLockError(f"充电锁或电源回读不一致，lock={lock} requested={requested} charge={charge}")
+    return IdlePower(True, bool(requested), int(slot[1]))
+
+
+def _change_idle_power(ser, before):
+    # The caller may have been showing a modal dialog. Never toggle blindly.
+    if not before.usb or _read_idle_power(ser) != before:
+        raise ChargeLockError("设备或供电状态已变化，请重新查询电源")
+    on = not before.enabled
+    command = CHARGE_COMMANDS[on]
+    ack = re.compile(rb"(?m)^(?:OK " + command.encode() + rb" result=\d+|ERR [^\r\n]*)\r?\n")
+    try:
+        line = ack.search(_send_eeg_command(ser, command, ack, 3.0))[0]
+    except CommandTimeoutError as exc:
+        raise ChargeLockError(f"{command} 未收到完整回执，请重新查询电源") from exc
+    ok, reason = parse_charge_reply(line, on)
+    if not ok:
+        raise ChargeLockError(reason)
+    after = _read_idle_power(ser)
+    if after != IdlePower(True, on, before.device_id):
+        raise ChargeLockError(f"{command} 回执成功，但设备状态未确认，请重新查询电源")
+    return after
+
+
+def idle_power_control(com, baud, before=None):
+    """One short-lived control handle, never opened over an active receiver."""
+    with _open_serial_handle(com, baud) as ser:
+        return _read_idle_power(ser) if before is None else _change_idle_power(ser, before)
+
+
+def _prepare_run(ser, pre, eeg_input, *, require_cfg=False, confirm_pause=None):
     """共用待机检查。禁止关闭正在执行的工程测试或绕开充电锁。"""
     if _boot_log_offset(pre) >= 0:
         _wait_for_command_ready(ser, pre, bytearray())
@@ -489,7 +579,14 @@ def _prepare_run(ser, pre, eeg_input, *, require_cfg=False):
     if supports_cfg and not supports_input:
         raise LinkError("CFG 固件未报告 REF/RLD，已取消开流")
     if state[2] != b"0":
-        raise ChargeLockError("充电锁生效，请确认停充后再连接 (CHARGE OFF)")
+        if confirm_pause is None:
+            raise ChargeLockError("充电锁生效，请确认停充后再连接 (CHARGE OFF)")
+        power = _read_idle_power(ser, state)
+        if not power.usb or not power.enabled:
+            raise ChargeLockError("无法确认是普通充电互锁，已取消开采")
+        if not confirm_pause():
+            raise ChargeLockError("已取消采集，未更改充电设置")
+        _change_idle_power(ser, power)
     if state[1] == b"TEST" or re.search(rb" test=[A-Z]+", state[0]):
         raise LinkError("设备正在自检，请等自检完成后连接")
     if state[1] not in (b"IDLE", b"RUN", b"MANUAL"):
@@ -509,8 +606,8 @@ def _stop_failed_run(ser, exc):
         raise LinkError(f"{exc}；停采也未确认: {stop_error}") from exc
 
 
-def _quick_run(ser, output, pre=b"", eeg_input=None):
-    identity = _prepare_run(ser, pre, eeg_input)
+def _quick_run(ser, output, pre=b"", eeg_input=None, confirm_pause=None):
+    identity = _prepare_run(ser, pre, eeg_input, confirm_pause=confirm_pause)
     if identity is None:
         return None
     uid, slot, _ = identity
@@ -526,15 +623,16 @@ def _quick_run(ser, output, pre=b"", eeg_input=None):
     return uid, slot, bytes(capture)
 
 
-def _custom_uart_run(ser, pre, rx):
-    return _custom_run(ser, pre, rx, "UART")
+def _custom_uart_run(ser, pre, rx, confirm_pause=None):
+    return _custom_run(ser, pre, rx, "UART", confirm_pause)
 
 
-def _custom_run(ser, pre, rx, output):
+def _custom_run(ser, pre, rx, output, confirm_pause=None):
     """F5 四板联合采集。旧固件仅串口允许分步启动。"""
     if rx.eeg_rate_hz not in (250, 500, 1000) or len(rx.optical_led_codes) != 4:
         raise LinkError("四板 v04 联合采集要求 250/500/1000 SPS 和四组 LED 电流码，请在 F5 核对")
-    identity = _prepare_run(ser, pre, rx.eeg_input or DEFAULT_INPUT, require_cfg=output == "UDP")
+    identity = _prepare_run(ser, pre, rx.eeg_input or DEFAULT_INPUT, require_cfg=output == "UDP",
+                            confirm_pause=confirm_pause)
     if identity is None:
         raise LinkError("自定义四板采集需要支持 STATUS / STOP 的固件")
     mask = rx.eeg_channel_mask if rx.eeg_channel_mask is not None else 15
@@ -607,7 +705,8 @@ def stop_run_udp(com, baud):
         _send_eeg_command(ser, "STOP", _STOP_IDLE, 3.0)
 
 
-def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None, profile=None) -> bool:
+def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None, profile=None,
+                         confirm_pause=None) -> bool:
     """临时占用控制串口，确认切到 UDP 后立即释放，供无线接收器使用。"""
     try:
         import serial
@@ -619,10 +718,10 @@ def request_eeg_udp_mode(com: str, baud: int, prefer_run=False, eeg_input=None, 
     try:
         with serial.Serial(com, baud, timeout=0.2, write_timeout=2) as ser:
             if custom is not None:
-                _custom_run(ser, b"", custom, "UDP")
+                _custom_run(ser, b"", custom, "UDP", confirm_pause)
                 return True
             if prefer_run:
-                if _quick_run(ser, "UDP", eeg_input=eeg_input) is None:
+                if _quick_run(ser, "UDP", eeg_input=eeg_input, confirm_pause=confirm_pause) is None:
                     raise LinkError("固件不支持 RUN UDP，已取消 v04 开流，未切换为固定帧")
                 return True
             _start_eeg_with_charge_unlock(ser, "EEG OUTPUT UART",
@@ -1669,18 +1768,22 @@ class SerialReceiver(_ByteReceiver):
         先探测旧帧流并停流；旧 ID 的帧不能进入新会话。分配 ID 后等待 ACK
         期间读到的字节暂存，start() 时再入队。
         """
+        # A UI confirmation belongs only to this explicit connection attempt.
+        confirm_pause = getattr(self, "confirm_pause", None)
+        self.confirm_pause = None
         ser = _open_serial_handle(self.com, self.baud)
         try:
             pre, frame_head = self._probe_stream(ser)
             self.quick_run = self.custom_run = False
             if self.prefer_run and self.optical_mode in ("SEQ", "PAR"):
                 if self._run_profile:
-                    result = _quick_run(ser, "UART", pre, eeg_input=self.eeg_input)
+                    result = _quick_run(ser, "UART", pre, eeg_input=self.eeg_input,
+                                        confirm_pause=confirm_pause)
                     if result is None:
                         raise LinkError("固件不支持 RUN UART，请更新固件或显式选择旧帧模式")
                     self.quick_run = True
                 else:
-                    result = _custom_uart_run(ser, pre, self)
+                    result = _custom_uart_run(ser, pre, self, confirm_pause)
                     self.custom_run = True
                 self.device_uid, self.device_id, self._pre_bytes = result
                 import device_frame
@@ -1941,9 +2044,10 @@ class SerialReceiver(_ByteReceiver):
                 self._consume_bytes(d)
                 status = self._status_tail + d
                 if b"CHARGE LOCK: EEG TX disabled" in status:
-                    self.error = ("固件触发充电禁传停发 EEG（已由 VBUS/PMIC 充电，"
-                                  "非上位机下发）。上位机已停用自动充电命令，"
-                                  "恢复 EEG 需下位机解除 CHARGE LOCK 并发 EEG UART ON")
+                    self.error = ("固件触发充电禁传，请先停止采集，查询电源并重新连接。"
+                                  if self.prefer_run else
+                                  "固件触发充电禁传停发 EEG（非上位机下发）。"
+                                  "请确认解除 CHARGE LOCK 后再发 EEG UART ON")
                 self._status_tail = status[-64:]
                 pending.extend(d)
             now = time.monotonic()

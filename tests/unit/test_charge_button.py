@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """充电命令：只发下位机 README_UART_COMMANDS.md:43-44 已确认的 CHARGE ON/OFF。
-界面按钮已按用户 2026-12-03 要求移除，改为自动下发；命令出口测试保留。
+待机时允许用户经状态核验后手动操作，采集期间禁止通过界面改变充电。
 
 期望来源（[规格]，非从实现反推）：
   - `CHARGE ON` -> `OK/ERR CHARGE ON result=<u>\r\n`
@@ -123,8 +123,8 @@ def test_serial_receiver_send_charge_requires_open_port():
 
 
 # 5 -----------------------------------------------------------------------
-def test_no_charge_button_and_command_path(tmp_path, monkeypatch):
-    """[E2 离屏] 按钮已移除；命令仍可经统一出口下发并留下回包状态。"""
+def test_idle_charge_button_and_legacy_command_path(tmp_path, monkeypatch):
+    """[E2 离屏] 未连接及采集中均禁止手动充电。"""
     import os
 
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -134,7 +134,7 @@ def test_no_charge_button_and_command_path(tmp_path, monkeypatch):
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     w = main_window.ClassicMainWindow()
-    assert w.btn_charge is None, "充电按钮不应再出现在界面上"
+    assert w.btn_charge.text() == "未连接" and not w.btn_charge.isEnabled()
     assert w._charge_control_available() is False
 
     sent = {}
@@ -149,6 +149,10 @@ def test_no_charge_button_and_command_path(tmp_path, monkeypatch):
     w._link_com = "COM9"
     w._link_baud = 921600
     w.mon.battery_raw = "IP5356M CHARGE DISABLED vbat=3800mV soc=1%"
+    w._update_charge_button()
+    assert not w.btn_charge.isEnabled() and not w.btn_power.isEnabled()
+    w.btn_charge.click()
+    assert not sent
     assert w._charge_control_available() is True
 
     ok = w._send_charge_command(True)
