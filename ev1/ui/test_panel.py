@@ -35,7 +35,63 @@ class TestPanel(QtWidgets.QGroupBox):
         self.send(encode(self.dev, Cmd.REG_READ, bytes([0, reg & 0xFF])))
 
 
-def _run_ads_engineering(com, baud, register):
+_TEST_RATES = {0x94: 1000, 0x95: 500, 0x96: 250}
+_LED_CHANNELS = (6, 5, 4, 1)  # Firmware AppFnirs_VerifyLedPreset, S1..S4
+
+
+def _test_config1(command, value, log):
+    if value not in _TEST_RATES:
+        raise ValueError("仅允许 CONFIG1 的三个采样率档位")
+
+    def read():
+        prefix = "OK ENG EEG REG READ reg=01 value="
+        line = command("ENG EEG REG READ 1", prefix)
+        v = int(line[len(prefix):len(prefix)+2], 16)
+        if line != f"{prefix}{v:02X} readback={v:02X}":
+            raise ValueError("CONFIG1 回读不一致")
+        return v
+
+    def write(v):
+        prefix = "OK ENG EEG REG WRITE reg=01 "
+        line = command(f"ENG EEG REG WRITE 1 {v}", prefix)
+        if line != f"{prefix}value={v:02X} readback={v:02X}" or read() != v:
+            raise ValueError("CONFIG1 写入校验失败")
+
+    old = read()
+    if old not in _TEST_RATES or old == value:
+        raise ValueError("原值不在支持范围或与目标相同，未写入")
+    try:
+        write(value)
+    finally:
+        try:
+            write(old)
+            log.append(f"已恢复 CONFIG1=0x{old:02X} 并独立回读")
+        except Exception as exc:
+            raise RuntimeError(f"未确认恢复 CONFIG1=0x{old:02X}，请停止测试并通过 F5 恢复：{exc}") from exc
+
+
+def _test_led(command, led, log):
+    import time
+    ch, tx, code = led
+    if ch not in _LED_CHANNELS or tx not in (1, 2) or not 1 <= code <= 63:
+        raise ValueError("单灯参数越界")
+    expected = code << 6 if tx == 2 else code
+    try:
+        line = command(f"ENG LED ON {ch} {tx} {code} 2000", "OK ENG LED ON ")
+        if line != (f"OK ENG LED ON ch={ch} tx={tx} code={code} ms=2000 "
+                    f"reg22={expected:06X} pulse_us=800 period_us=10000"):
+            raise ValueError("点亮回读与目标不符")
+        time.sleep(1)
+    finally:
+        try:
+            if command("ENG LED OFF", "OK ENG LED OFF ") != "OK ENG LED OFF reg22=000000":
+                raise ValueError("电流未清零")
+            log.append("已确认关灯，寄存器清零")
+        except Exception as exc:
+            raise RuntimeError(f"未确认关灯，请停止测试并检查设备：{exc}") from exc
+
+
+def _run_ads_engineering(com, baud, register, *, config1=None, led=None):
     """在独占的串口会话中读寄存器或采集内部自检波形。"""
     import re
     import time
@@ -72,7 +128,11 @@ def _run_ads_engineering(com, baud, register):
             _stop_optical_until_idle(ser)
             log.append("光学已停止（hal=0）")
             command("ENG EEG STOP", "OK ENG EEG STOP")
-            if register is not None:
+            if config1 is not None:
+                _test_config1(command, config1, log)
+            elif led is not None:
+                _test_led(command, led, log)
+            elif register is not None:
                 line = command(f"ENG EEG REG READ {register}",
                                f"OK ENG EEG REG READ reg={register:02X} ")
                 if not re.fullmatch(
@@ -148,6 +208,33 @@ class AdsEngineeringDialog(QtWidgets.QDialog):
         self.plot.setLabel("bottom", "相对时间", units="s")
         self.curves = [self.plot.plot(pen=color, name=f"EEG{i + 1}") for i, color in
                        enumerate(("#e6b440", "#37cf88", "#56a9ff", "#dd73db"))]
+        row = QtWidgets.QHBoxLayout()
+        self.target = QtWidgets.QComboBox()
+        for v in (0x95, 0x96, 0x94):
+            self.target.addItem(f"CONFIG1 0x{v:02X} ({_TEST_RATES[v]} SPS)", v)
+        self.write_btn = QtWidgets.QPushButton("试写、回读并恢复")
+        self.write_btn.clicked.connect(self._try_write)
+        for widget in (self.target, self.write_btn):
+            row.addWidget(widget)
+        layout.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        self.lamp = QtWidgets.QComboBox()
+        for i, ch in enumerate(_LED_CHANNELS, 1):
+            self.lamp.addItem(f"S{i} (AFE CH{ch})", ch)
+        self.tx = QtWidgets.QComboBox()
+        self.tx.addItem("wave1 / TX2", 2)
+        self.tx.addItem("wave2 / TX1", 1)
+        self.code = QtWidgets.QSpinBox()
+        self.code.setRange(1, 63)
+        self.code.setValue(10)
+        self.code.setPrefix("电流码 ")
+        self.light_btn = QtWidgets.QPushButton("单 LED 强制点亮（脉冲约 1 秒）")
+        self.light_btn.clicked.connect(self._try_led)
+        for widget in (self.lamp, self.tx, self.code, self.light_btn):
+            row.addWidget(widget)
+        layout.addLayout(row)
+        self.controls = (self.reg, self.target, self.write_btn, self.lamp,
+                         self.tx, self.code, self.light_btn)
         layout.addWidget(self.plot, 1)
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -164,16 +251,31 @@ class AdsEngineeringDialog(QtWidgets.QDialog):
             return
         self._start(register)
 
-    def _start(self, register):
+    def _try_write(self):
+        box = QtWidgets.QMessageBox
+        if box.question(self, "受控写入", f"临时写入 {self.target.currentText()}，校验后恢复原值。继续？",
+                        box.Yes | box.No, box.No) == box.Yes:
+            self._start(None, config1=self.target.currentData())
+
+    def _try_led(self):
+        box = QtWidgets.QMessageBox
+        if box.question(self, "仅限台架", f"请勿佩戴或直视光源。确认点亮 {self.lamp.currentText()} "
+                        f"{self.tx.currentText()} {self.code.text()}？",
+                        box.Yes | box.No, box.No) == box.Yes:
+            self._start(None, led=(self.lamp.currentData(), self.tx.currentData(), self.code.value()))
+
+    def _start(self, register, **options):
         if self._future is not None:
             return
+        for widget in self.controls:
+            widget.setEnabled(False)
         self.read_btn.setEnabled(False)
         self.test_btn.setEnabled(False)
         self.log.setPlainText("等待设备回包…")
         if register is None:
             for curve in self.curves:
                 curve.clear()
-        self._future = self._pool.submit(_run_ads_engineering, self.com, self.baud, register)
+        self._future = self._pool.submit(_run_ads_engineering, self.com, self.baud, register, **options)
         self._timer.start(50)
 
     def _collect(self):
@@ -188,6 +290,8 @@ class AdsEngineeringDialog(QtWidgets.QDialog):
                 curve.setData(list(seconds), list(data))
         self.log.setPlainText(message)
         self.report(message, ok)
+        for widget in self.controls:
+            widget.setEnabled(True)
         self.read_btn.setEnabled(True)
         self.test_btn.setEnabled(True)
 

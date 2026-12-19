@@ -63,5 +63,5 @@
   "eeg_vref": 4.5,
   "eeg_preamp_gain": 1000.0,
   "extra_cols": false,
-  "eeg_channel_mask": 1
+  "eeg_channel_mask": 15
 }

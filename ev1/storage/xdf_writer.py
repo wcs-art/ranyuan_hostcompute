@@ -100,8 +100,8 @@ def write_xdf(path: Union[str, Path], streams: dict, clock_offsets: Optional[dic
         buf += _chunk(3, sid, bytes(samp))
         # 标记与数据流同一台上位机打的时间戳，就跟着主流用同一条时钟校正信息；
         # 没有校正信息时一条都不写（不能只给标记流补 0，那等于谎报已对时）。
-        for _, off in (clock_offsets or {}).get(marker_name, []):
-            buf += _chunk(4, sid, struct.pack("<dd", evs[0][0], off))
+        for correction_time, off in (clock_offsets or {}).get(marker_name, []):
+            buf += _chunk(4, sid, struct.pack("<dd", correction_time, off))
         foot = (f'<?xml version="1.0"?><info><first_timestamp>{evs[0][0]}</first_timestamp>'
                 f"<last_timestamp>{evs[-1][0]}</last_timestamp>"
                 f"<sample_count>{len(evs)}</sample_count></info>").encode()
