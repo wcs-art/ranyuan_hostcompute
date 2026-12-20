@@ -148,6 +148,9 @@ class UdpReplayBuffer:
         self._retry_s = float(retry_s)
         self._window = max(1, int(window_frames))
         self._max_request = max(1, int(max_request))
+        self._rc05 = False
+        self._legacy_limits = self._window, self._max_request, self._retry_s
+        self.last_abandoned = None
         self._rate = max(1, int(rate_hz))
         self._epoch = None
         self._tracks: dict[int, _ReplayTrack] = {}
@@ -161,6 +164,14 @@ class UdpReplayBuffer:
     def _delta(seq: int, expected: int) -> int:
         return (seq - expected) & _U32_MASK
 
+    def set_rc05(self, enabled: bool) -> None:
+        """Select limits from the queued datagram, never a later handshake."""
+        self._rc05 = enabled
+        if enabled:
+            self._window, self._max_request, self._retry_s = _HISTORY_FRAMES, 50, 0.12
+        else:
+            self._window, self._max_request, self._retry_s = self._legacy_limits
+
     def _request(self, now: float) -> None:
         # 一个 socket 共用节流。优先尚未请求的区间，再轮到相同区间的重试。
         if self._send_nack is None or (self._last_nack_t is not None and
@@ -169,7 +180,7 @@ class UdpReplayBuffer:
         candidate = None
         for track in self._tracks.values():
             for seq, hole in track.missing.items():
-                if now >= hole.deadline or hole.attempts >= NACK_MAX_ATTEMPTS:
+                if now >= hole.deadline or hole.attempts >= (8 if self._rc05 else NACK_MAX_ATTEMPTS):
                     continue
                 if candidate is None or hole.attempts < candidate[0]:
                     candidate = (hole.attempts, track, seq)
@@ -195,7 +206,9 @@ class UdpReplayBuffer:
                  *, force: bool = False) -> None:
         if not track.pending:
             return
-        stalled = not force and now - track.last_rx >= self._hold_s
+        # A missing packet can be in AT recovery. Healthy tails still flush at 200 ms.
+        hold = 4.5 if self._rc05 and track.missing else self._hold_s
+        stalled = not force and now - track.last_rx >= hold
         if stalled:
             self.nack_timeout += 1
         keep = 0 if force or stalled else self._latency - 1
@@ -205,11 +218,16 @@ class UdpReplayBuffer:
             hole = track.missing.get(seq)
             if hole is not None:
                 if (not force and not stalled and self._send_nack is not None
-                        and now < hole.deadline):
+                        and (now < hole.deadline or
+                             (self._rc05 and now - track.last_rx >= self._hold_s))):
                     break
                 del track.missing[seq]
                 track.abandoned[seq] = None
                 self.nack_giveup_frames += 1
+                if self.last_abandoned and (self.last_abandoned[1] + 1) & _U32_MASK == seq:
+                    self.last_abandoned = (self.last_abandoned[0], seq)
+                else:
+                    self.last_abandoned = (seq, seq)
             else:
                 out.append(track.pending.pop(seq))
             track.expected = (seq + 1) & _U32_MASK
@@ -234,7 +252,7 @@ class UdpReplayBuffer:
         out = []
         # ESP 在有积压时可每 4 个实时包插入 1 个补包。给低采样率留出
         # 5 个包周期，按当前数据报估算，每包最多 50 帧。正常出帧不增加延迟。
-        wait = max(NACK_GAP_WAIT_S, 5 * min(len(frames), 50) / self._rate)
+        wait = max(1.2 if self._rc05 else NACK_GAP_WAIT_S, 5 * min(len(frames), 50) / self._rate)
         for fr in frames:
             seq = int(fr["seq"]) & _U32_MASK
             epoch = fr.get("_epoch")
@@ -271,7 +289,7 @@ class UdpReplayBuffer:
                 del track.missing[seq]
                 self.nack_recovered += 1
             else:
-                # 根据最高已收序号只登记新缺口。20 帧仅限制单次 NACK，
+                # 根据最高已收序号只登记新缺口。每次请求上限仅限制单次 NACK，
                 # 不能截断待恢复集合，否则整包重放时会漏计前面的帧。
                 if not 1 <= jump <= self._window + 1:
                     self.nack_dups += 1
@@ -313,6 +331,7 @@ class UdpReplayBuffer:
             "nack_resets": self.nack_resets,
             "nack_timeout": self.nack_timeout,
             "nack_giveup_frames": self.nack_giveup_frames,
+            "nack_last_abandoned": self.last_abandoned,
             "nack_pending": sum(len(t.pending) for t in tracks),
             "nack_missing": sum(len(t.missing) for t in tracks),
             "nack_depth_max": self.nack_depth_max,
@@ -640,6 +659,7 @@ class RealSource(Source):
             if self._replay is None:
                 ordered.extend(batch)
             else:
+                self._replay.set_rc05(getattr(chunk, "rc05", False))
                 ordered.extend(self._replay.feed(batch, request=not self._halt.is_set()))
             total += len(chunk)
             if self._decoder is not None and total >= 4096:
@@ -658,10 +678,13 @@ class RealSource(Source):
                 if changed or step != 1:
                     self._v04_assembler = device_frame.V04RoundAssembler()
                     missing = step - 1 if 0 < step < _U32_HALF else None
+                    event = getattr(self._rx, "_event", None)
+                    if event and missing and not changed:
+                        event("sequence_gap", f"未补回 {missing} 帧，序号 {(previous+1)&_U32_MASK}～{(seq-1)&_U32_MASK}",
+                              missing=missing, previous_seq=previous, seq=seq, epoch=epoch)
                     if changed or step == 0 or step > NACK_REPLAY_WINDOW_FRAMES + 1:
                         self._first_dev_seq = self._first_dev_tick = None
                         self._last_dev_seq = self._last_dev_tick = None
-                        event = getattr(self._rx, "_event", None)
                         if event:
                             label = f"缺口 {missing} 帧" if missing is not None else "序号回退或重复"
                             event("sequence_boundary", f"序号 {previous} → {seq}，{label}",

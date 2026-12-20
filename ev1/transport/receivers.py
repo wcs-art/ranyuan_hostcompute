@@ -984,6 +984,8 @@ class EspUdpReceiver(_ByteReceiver):
         if not self.running or not self._streaming:
             return
         quiet = now - self._last_eeg
+        # Keep the original socket/epoch while RC05 repairs its AT session.
+        rehandshake = 4.8 if self._start_command == b"STARTC" else _REHANDSHAKE_S
         requested = self._wait_start.is_set()
         if self._stall is None and (requested or quiet >= _RESUME_AT_S[0]):
             self._stall = self._last_eeg
@@ -994,7 +996,7 @@ class EspUdpReceiver(_ByteReceiver):
         if requested:
             self._wait_start.clear()
         # STREAM 中固件忽略 START，不触碰在途包。只在限次恢复无效后才用 HELLO。
-        if (self._stall is not None and quiet < _REHANDSHAKE_S and
+        if (self._stall is not None and quiet < rehandshake and
                 self._resume_attempts < len(_RESUME_AT_S) and
                 (requested or quiet >= _RESUME_AT_S[self._resume_attempts])):
             self._resume_attempts += 1
@@ -1002,7 +1004,7 @@ class EspUdpReceiver(_ByteReceiver):
             self._event("resume_attempt", f"原端口重发 {cmd} #{self._resume_attempts}",
                         command=cmd, idle_s=round(quiet, 6))
             self._send(self._start_command)
-        if quiet >= _REHANDSHAKE_S:
+        if quiet >= rehandshake:
             self.reconnects += 1
             self._event("reconnect", f"停流 {quiet:.3f}s，重新握手 #{self.reconnects}",
                         last_packet=self._last_wall, idle_s=round(quiet, 6))
@@ -1263,7 +1265,9 @@ class EspUdpReceiver(_ByteReceiver):
         self._last_eeg = now
         self._last_wall = datetime.now().astimezone().isoformat(timespec="milliseconds")
         self.error = None
-        self._push(_EspPayload(data, self._epoch))
+        chunk = _EspPayload(data, self._epoch)
+        chunk.rc05 = self._start_command == b"STARTC"
+        self._push(chunk)
 
     def stats(self) -> dict:
         info = super().stats()

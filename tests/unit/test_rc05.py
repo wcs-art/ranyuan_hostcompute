@@ -79,9 +79,51 @@ def test_negotiation_recovery_and_fallback():
             rx._handle_datagram(PACKET, rx.target)
             assert rx.pop() is None
             rx._handle_datagram(RAW, rx.target)
-        assert rx.pop() == RAW
+        item = rx.pop()
+        assert item == RAW and item.rc05 == (cmd == b"STARTC")
         rx._check_idle(rx._last_eeg + 1.1)
         assert sent[-1] == cmd
+
+def test_rc05_repair_keeps_socket_and_orders_only_once():
+    rx = EspUdpReceiver("192.168.4.1")
+    sent = []
+    rx._send = lambda data: sent.append(data) or True
+    rx.running = rx._streaming = True
+    rx._start_command = b"STARTC"
+    rx._last_eeg = 1.
+    rx._check_idle(3.5)
+    assert rx._epoch == 0 and b"HELLO" not in sent
+    rx._check_idle(6.)
+    assert rx._epoch == 1 and b"HELLO" in sent
+
+    def batch(n):
+        return [dict(seq=i & 0xffffffff) for i in range(n, n+50)]
+
+    requests, out = [], []
+    buf = UdpReplayBuffer(lambda a, b: requests.append((a, b)))
+    buf.set_rc05(True)
+    with patch("source.time.monotonic") as clock:
+        for tm, frames in [(0., batch(-75)), (.05, batch(25)), (.4, []),
+                           (.8, batch(-25)), (.85, batch(-25))]:
+            clock.return_value = tm
+            out.extend(buf.feed(frames))
+        out.extend(buf.flush())
+    assert requests[0] == (0xffffffff-24, 24)
+    assert [f["seq"] for f in out] == [i & 0xffffffff for i in range(-75, 75)]
+    assert buf.nack_recovered == buf.nack_dups == 50 and not buf.nack_giveup_frames
+
+
+def test_rc05_expired_gap_has_sequence_range():
+    buf = UdpReplayBuffer(lambda a, b: True, latency_frames=1)
+    buf.set_rc05(True)
+    with patch("source.time.monotonic") as clock:
+        clock.return_value = 0.
+        assert buf.feed([{"seq": 100}, {"seq": 151}]) == [{"seq": 100}]
+        clock.return_value = 1.3
+        assert buf.feed([{"seq": 152}]) == [{"seq": 151}, {"seq": 152}]
+    assert buf.nack_giveup_frames == 50
+    assert buf.stats()["nack_last_abandoned"] == (101, 150)
+
 
 
 def test_missing_whole_batch_replayed_before_gap_timeout():
