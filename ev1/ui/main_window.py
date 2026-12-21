@@ -290,26 +290,16 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         # 多设备 LSL S7
         g4 = QtWidgets.QGroupBox("多设备·LSL (S7)"); f4 = QtWidgets.QVBoxLayout(g4)
         for label, fn in [("S7 设备表刷新", self.show_devices),
-                          ("S7 Outlet自环测试", self.lsl_loop),
                           ("S7 时钟偏移判定", self.check_sync)]:
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
             f4.addWidget(b)
         vl.addWidget(g4)
 
-        # 姿态指标 S8/S9
-        g5 = QtWidgets.QGroupBox("运动姿态·状态指标 (S8/S9)"); f5 = QtWidgets.QVBoxLayout(g5)
-        for label, fn in [("S8 打开运动姿态", self.open_motion),
-                          ("S9 打开状态指标", self.open_metrics),
-                          ("S9 指标算法自检", self.check_metrics)]:
-            b = QtWidgets.QPushButton(label)
-            b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
-            f5.addWidget(b)
-        vl.addWidget(g5)
-
         # 工程 F4/F8/验证
         g6 = QtWidgets.QGroupBox("工程·同步·验收 (F4/F8/§十四)"); f6 = QtWidgets.QVBoxLayout(g6)
         for label, fn in [("F4 打开工程测试", self.open_test),
+                          ("S7 Outlet自环测试", self.lsl_loop),
                           ("F5 采集参数设置与回读", self.open_acquisition_config),
                           ("F8 软件触发(软标记)", self.soft_mark),
                           ("F8 SYNC IN/OUT 状态（本版未引出）", self.sync_pulse),

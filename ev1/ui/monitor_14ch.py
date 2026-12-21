@@ -2557,7 +2557,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
     def cumulative_loss_text(self) -> str:
         """开机以来累计 seq 缺口率：只用于悬停诊断，不进状态栏主行。"""
         cumulative = self._lost / max(1, self._lost + self._recv)
-        return f"累计丢包 {cumulative:.1%}（丢 {self._lost} / 收 {self._recv}）"
+        return f"累计丢包 {cumulative:.4%}（丢 {self._lost} / 收 {self._recv}）"
 
     def recent_loss_text(self) -> str:
         """瞬时丢帧率：最近 LOSS_WINDOW_FRAMES 帧的 seq 缺口率，时长按实测帧率换算。
