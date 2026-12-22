@@ -258,7 +258,7 @@ class ProbeCoordDialog(QtWidgets.QDialog):
 
         self.lbl_path = QtWidgets.QLabel(f"保存位置：{self._path}")
         self.lbl_path.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        self.lbl_path.setStyleSheet("color:#666;")
+        self.lbl_path.setStyleSheet("color:#8ea8c1;")
         lay.addWidget(self.lbl_path)
 
         btns = QtWidgets.QHBoxLayout()
@@ -303,9 +303,9 @@ class FnirsMapPanel(QtWidgets.QWidget):
     """
 
     #: 质量 → 颜色。与波形区状态栏同一套语义，现场不用记两套色。
-    _Q_COLOR = {"正常": "#2e7d32", "饱和": "#e08a00", "暗噪声": "#1565c0",
-                "异常": "#c62828", "未标定": "#757575", "--": "#9e9e9e",
-                "好": "#2e7d32", "中": "#b35b00", "差": "#c62828"}
+    _Q_COLOR = {"正常": "#34d399", "饱和": "#fbbf24", "暗噪声": "#60a5fa",
+                "异常": "#f87171", "未标定": "#94a3b8", "--": "#9e9e9e",
+                "好": "#34d399", "中": "#fbbf24", "差": "#f87171"}
     #: 10 条通道固定识别色：线色和图上 CH 标签同色，表格质量列仍用质量色。
     _CH_COLORS = ("#ffd54f", "#4fc3f7", "#81c784", "#ff8a65", "#ba68c8",
                   "#4db6ac", "#f06292", "#aed581", "#7986cb", "#ffb74d")
@@ -318,10 +318,14 @@ class FnirsMapPanel(QtWidgets.QWidget):
         self._quality_fn = quality_fn
         self._quality: list[str] = []
         lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 14)
+        lay.setSpacing(10)
 
         head = QtWidgets.QHBoxLayout()
+        head.setSpacing(8)
         self.lbl_state = QtWidgets.QLabel("正在读取坐标…")
         self.lbl_state.setWordWrap(True)
+        self.lbl_state.setStyleSheet("color:#c3d7ea; font-size:8.5pt;")
         head.addWidget(self.lbl_state, 1)
         self.btn_reload = QtWidgets.QPushButton("重新读取坐标")
         self.btn_reload.clicked.connect(self.refresh)
@@ -338,7 +342,18 @@ class FnirsMapPanel(QtWidgets.QWidget):
 
         self.plot = pg.PlotWidget(title="S4 源-探位置与通道映射")
         self.plot.setAspectLocked(True)
-        self.plot.showGrid(x=True, y=True, alpha=0.25)
+        self.plot.setBackground("#081522")
+        self.plot.setTitle("S4 源-探位置与通道映射", color="#e9f2ff", size="11pt")
+        self.plot.showGrid(x=True, y=True, alpha=0.14)
+        self.plot.getViewBox().setBorder(pg.mkPen("#16324c"))
+        self.plot.setStyleSheet(
+            "PlotWidget{background:#0c1d31;border:1px solid #1d3a56;border-radius:12px;}")
+        self.plot.setViewportMargins(8, 8, 8, 8)
+        for _ax in ("left", "bottom"):
+            a = self.plot.getAxis(_ax)
+            a.setPen(pg.mkPen("#2b4a65"))
+            a.setTextPen(pg.mkPen("#9fb8d0"))
+            a.setStyle(tickFont=QtGui.QFont("Microsoft YaHei UI", 8))
         lay.addWidget(self.plot, 3)
 
         self.tbl = QtWidgets.QTableWidget(0, 5)
@@ -346,6 +361,8 @@ class FnirsMapPanel(QtWidgets.QWidget):
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.tbl.horizontalHeader().setStretchLastSection(True)
+        self.tbl.setShowGrid(False)
+        self.tbl.setAlternatingRowColors(True)
         # 10 条通道必须一屏看全，不能让后面 6 条藏在滚动条下面。
         self.tbl.setMinimumHeight(270)
         self.tbl.setMaximumHeight(270)
@@ -439,7 +456,7 @@ class FnirsMapPanel(QtWidgets.QWidget):
             status = str(probe.get("status") or "")
             src = str(probe.get("source") or "")
             why = "；".join(x for x in (src, status) if x) or "未填 confirmed=true"
-            return None, (f"<b style='color:#c25e00'>待甲方 S4 布局坐标表</b>（合同 Q8）："
+            return None, (f"<b style='color:#ffb454'>待甲方 S4 布局坐标表</b>（合同 Q8）："
                           f"{why}。点右上「编辑坐标」按表格填 X/Y/Z（mm）并勾选已确认，"
                           f"无需改代码或手写 JSON。"), ""
         preview["is_preview"] = True
@@ -450,12 +467,12 @@ class FnirsMapPanel(QtWidgets.QWidget):
         got, pending, err = self._load()
         self.plot.clear()
         if err:
-            self.lbl_state.setText(f"<b style='color:#c62828'>{err}</b>")
+            self.lbl_state.setText(f"<b style='color:#ff8a8a'>{err}</b>")
             self._fill_table(None)
             return
         if got is None:
             self.lbl_state.setText(pending)
-            ti = pg.TextItem("待甲方 S4 坐标表\n（不画假布局）", color=(200, 94, 0),
+            ti = pg.TextItem("待甲方 S4 坐标表\n（不画假布局）", color="#ffb454",
                              anchor=(0.5, 0.5))
             self.plot.addItem(ti)
             ti.setPos(0, 0)
@@ -481,13 +498,13 @@ class FnirsMapPanel(QtWidgets.QWidget):
         for si, sp in enumerate(s2, 1):
             self.plot.plot([sp[0]], [sp[1]], pen=None, symbol="star", symbolSize=22,
                            symbolBrush=pg.mkBrush("#ef6c00"), symbolPen=pg.mkPen("#4e342e"))
-            ti = pg.TextItem(f"S{si}", color=(239, 108, 0), anchor=(0.5, -0.4))
+            ti = pg.TextItem(f"S{si}", color="#ff9f43", anchor=(0.5, -0.4))
             self.plot.addItem(ti)
             ti.setPos(float(sp[0]), float(sp[1]))
         for di, dp in enumerate(d2, 1):
             self.plot.plot([dp[0]], [dp[1]], pen=None, symbol="o", symbolSize=11,
                            symbolBrush=pg.mkBrush("#90a4ae"), symbolPen=pg.mkPen("#37474f"))
-            ti = pg.TextItem(f"D{di}", color=(55, 71, 79), anchor=(0.5, -0.3))
+            ti = pg.TextItem(f"D{di}", color="#9fb8d0", anchor=(0.5, -0.3))
             self.plot.addItem(ti)
             ti.setPos(float(dp[0]), float(dp[1]))
 
@@ -512,7 +529,7 @@ class FnirsMapPanel(QtWidgets.QWidget):
         is_preview = bool(got.get("is_preview"))
         if is_preview:
             self.lbl_state.setText(
-                "<b style='color:#c25e00'>示意布局 · 非甲方冻结坐标</b>："
+                "<b style='color:#ffb454'>示意布局 · 非甲方冻结坐标</b>："
                 f"{got.get('source_label', '甲方示意图估读')}。"
                 f"{len(src)} 光源 × {len(det)} 探测器，按甲方时序图的 {len(pairs)} 条配对画出。"
                 f"CH1~CH{len(pairs)} = 数据 fNIRS1~fNIRS{len(pairs)}（一一对应）。"
@@ -533,7 +550,6 @@ class FnirsMapPanel(QtWidgets.QWidget):
         n = len(pairs)
         self.tbl.setRowCount(n)
         for i, (s1, d1) in enumerate(pairs):
-            self.tbl.setRowHeight(i, 24)
             cells = (f"fNIRS{i + 1}/CH{i + 1}", f"S{s1}", f"D{d1}",
                      f"{float(dist[i]):.1f}" if dist is not None else "—",
                      (self._quality[i] if i < len(self._quality) else "—"))

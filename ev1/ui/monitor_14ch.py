@@ -27,6 +27,13 @@ BASELINE_SEC = 2.0
 PAGE_SIZE = 4
 PAGE_COLS = 2
 
+CHANNEL_COLORS = (
+    "#2dd4bf", "#f5a623", "#38bdf8", "#a3e635",
+    "#a78bfa", "#fb923c", "#f472b6", "#facc15",
+    "#22d3ee", "#84cc16", "#e879f9", "#60a5fa",
+    "#fb7185", "#4ade80",
+)
+
 #: 自动量程用的分位点。不能用 max/min 定量程: 现场一个半包毛刺就能把量程撑到
 #: 上万倍, 真实信号被压成一条直线。实测例子: 数据在 -112666 附近波动 ±40,
 #: 窗口里混进 1 个 -127968 的毛刺, 按 max-min 得量程 21933 -> 起伏只占 0.8%
@@ -681,6 +688,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             p = pg.PlotWidget(title=n, axisItems={
                 'left': _RawValueAxis('left'), 'bottom': _IntegerTimeAxis('bottom')},
                 viewBox=_MinZoomViewBox(min_x_span=self.win_s))
+            p.setBackground("#081522")
             p.showGrid(x=True, y=True)
             # 只让鼠标改横轴：纵轴永远由程序按可见数据贴合（自动档）或按标尺固定档。
             # 之前 x/y 都开放，滚轮一下就把 Y 也缩了/拖了，数据跑出窗口后屏幕上什么都没有，
@@ -701,9 +709,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             p.getViewBox().sigRangeChangedManually.connect(
                 lambda *_, k=r: self._on_manual_zoom(k))
             p.getViewBox().sigWheelZoom.connect(self._on_wheel_zoom)
-            c = p.plot(pen="y", dynamicRangeLimit=None)
+            c = p.plot(pen=CHANNEL_COLORS[r % len(CHANNEL_COLORS)], dynamicRangeLimit=None)
             # 空着的子图不能只是一片黑: 现场分不清"这条链路没送这个通道"和"程序没跑"
-            tip = pg.TextItem("等待数据…", color="#909090", anchor=(0.5, 0.5))
+            tip = pg.TextItem("等待数据…", color="#6f8aa4", anchor=(0.5, 0.5))
             tip.setPos(self.win_s / 2.0, 0.0); tip.hide()
             p.addItem(tip); self._tips.append(tip)
             # 纵轴上下限读数：用 QLabel 贴在小图里。
@@ -712,7 +720,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             for top in (True, False):
                 lb = QtWidgets.QLabel("", p)
                 lb.setFixedSize(58, 13)
-                lb.setStyleSheet("color:#c8c8c8; font-size:7pt; background:rgba(0,0,0,110);")
+                lb.setStyleSheet("color:#2b4a65; font-size:7pt; background:rgba(0,0,0,110);")
                 lb.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
                 lb.hide(); lb.raise_()
                 (self._ylbl_hi if top else self._ylbl_lo).append(lb)
@@ -746,6 +754,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._big = pg.PlotWidget(axisItems={
             'left': _RawValueAxis('left'), 'bottom': _IntegerTimeAxis('bottom')},
             viewBox=_MinZoomViewBox(min_x_span=self.win_s))
+        self._big.setBackground("#081522")
         self._big.showGrid(x=True, y=True)
         self._big.setMouseEnabled(x=True, y=False)   # 纵轴恒由数据贴合，见网格页注释
         self._big.setLabel('bottom', '时间', units='s')
@@ -760,8 +769,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._big.getAxis('left').setStyle(tickTextWidth=86)
         self._big.getAxis('left').setStyle(showValues=True)
         self._style_axes(self._big)
-        self._big_curve = self._big.plot(pen="y", dynamicRangeLimit=None)
-        self._big_tip = pg.TextItem("等待数据…", color="#909090", anchor=(0.5, 0.5))
+        self._big_curve = self._big.plot(pen=CHANNEL_COLORS[0], dynamicRangeLimit=None)
+        self._big_tip = pg.TextItem("等待数据…", color="#6f8aa4", anchor=(0.5, 0.5))
         self._big_tip.setPos(self.win_s / 2.0, 0.0); self._big_tip.hide()
         self._big.addItem(self._big_tip)
         self._big.scene().sigMouseClicked.connect(
@@ -777,6 +786,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             'left': _RawValueAxis('left'), 'right': _RawValueAxis('right'),
             'bottom': _IntegerTimeAxis('bottom')},
             viewBox=_MinZoomViewBox(min_x_span=self.win_s))
+        self._overlay.setBackground("#081522")
         self._overlay.showGrid(x=True, y=True)
         self._overlay.setMouseEnabled(x=True, y=False)
         self._overlay.setLabel('bottom', '时间', units='s')
@@ -786,8 +796,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         right_axis = self._overlay.getAxis('right')
         right_axis.enableAutoSIPrefix(False)
         right_axis.autoSIPrefixScale = 1.0
-        right_axis.setPen(pg.mkPen('#c8c8c8'))
-        right_axis.setTextPen(pg.mkPen('#e6e6e6'))
+        right_axis.setPen(pg.mkPen('#2b4a65'))
+        right_axis.setTextPen(pg.mkPen('#9fb8d0'))
         self._overlay.setXRange(0, self.win_s, padding=0)
         self._overlay.getViewBox().sigRangeChangedManually.connect(
             lambda *_: self._on_manual_zoom(-2))
@@ -807,7 +817,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._sync_overlay_viewbox()
         self._overlay_legend = self._overlay.addLegend(
             offset=(12, 12), colCount=7, labelTextSize='8pt',
-            labelTextColor='#e6e6e6', brush=pg.mkBrush(0, 0, 0, 160),
+            labelTextColor='#9fb8d0', brush=pg.mkBrush(0, 0, 0, 160),
             pen=pg.mkPen('#606060'))
         colors = (
             '#f5d442', '#40c9ff', '#ff6b87', '#a4e05e',
@@ -1232,8 +1242,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 ax.labelUnitPrefix = ''
                 ax._updateLabel()       # 标签里的"(k原始值)"也要一并去掉
                 # 轴线和刻度文字分开设：setPen 只管轴线/刻度，不保证管文字
-                ax.setPen(pg.mkPen('#c8c8c8'))
-                ax.setTextPen(pg.mkPen('#e6e6e6'))
+                ax.setPen(pg.mkPen('#2b4a65'))
+                ax.setTextPen(pg.mkPen('#9fb8d0'))
             except Exception:  # noqa: BLE001
                 pass
 

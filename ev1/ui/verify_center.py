@@ -157,7 +157,7 @@ class VerifyCenter(QtWidgets.QDialog):
             "不代表链路已通，也不构成 §十四 验收结论。"
         )
         tip.setWordWrap(True)
-        tip.setStyleSheet("color:#b00020; background:#fff2f2; padding:8px; border:1px solid #e0b4b4;")
+        tip.setStyleSheet("color:#ffb4b4; background:#3a1818; padding:8px; border:1px solid #7f2d2d; border-radius:8px;")
         lay.addWidget(tip)
         self.btn = QtWidgets.QPushButton("开始离线自检")
         self.btn.clicked.connect(self.start)

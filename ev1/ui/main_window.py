@@ -1,6 +1,6 @@
 """主界面：左侧波形区、右侧功能控制区、底部采集与保存条。"""
 from __future__ import annotations
-import re, sys, time, threading
+import datetime, re, sys, time, threading
 import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
@@ -20,6 +20,503 @@ SHOW_64_BUTTON = False
 # EV1 只允许用户在待机时恢复充电。旧版按电量自动充电默认关闭。
 AUTO_CHARGE_ON_CONNECT = False
 AUTO_CHARGE_OFF_PCT = 95.0
+
+# 深色工作站主题（参照睡眠监测工作站视觉稿）：仅调整 Qt 控件外观，
+# 采集、按钮回调与数据处理不变。
+APP_STYLESHEET = """
+QWidget {
+    color: #c9dcee;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 9pt;
+}
+QMainWindow, QWidget#centralWidget, QDialog, QMessageBox {
+    background: #07111f;
+}
+QFrame#topHeader {
+    background: #0a1728;
+    border: 1px solid #182f48;
+    border-radius: 14px;
+}
+QLabel#headerTitle {
+    color: #f2f8ff;
+    font-size: 13pt;
+    font-weight: 700;
+    background: transparent;
+}
+QLabel#headerSubtitle {
+    color: #8fa9c2;
+    font-size: 8.5pt;
+    background: transparent;
+    padding-bottom: 2px;
+}
+QLabel#headerClock {
+    color: #8fa9c2;
+    font-size: 8.5pt;
+    background: transparent;
+    padding-left: 8px;
+}
+QLabel#headerPill {
+    border-radius: 13px;
+    padding: 5px 12px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+QLabel#headerPill[tone="green"] { color: #5eead4; background: #0c2a2b; border: 1px solid #1c5c52; }
+QLabel#headerPill[tone="cyan"] { color: #67e8f9; background: #0a2836; border: 1px solid #1b5871; }
+QLabel#headerPill[tone="amber"] { color: #fbbf24; background: #2b2211; border: 1px solid #6b4e16; }
+QLabel#headerPill[tone="gold"] { color: #facc15; background: #2a2410; border: 1px solid #665515; }
+QLabel#headerPill[tone="slate"] { color: #93aec7; background: #101f30; border: 1px solid #24425e; }
+QGroupBox {
+    background: #0a192b;
+    border: 1px solid #193451;
+    border-radius: 14px;
+    margin-top: 0px;
+    padding: 38px 12px 12px 12px;
+    font-weight: 700;
+    color: #ecf5ff;
+}
+QGroupBox::title {
+    subcontrol-origin: padding;
+    subcontrol-position: top left;
+    left: 14px;
+    top: 9px;
+    padding: 0px;
+    color: #f2f8ff;
+    font-size: 12.5pt;
+    font-weight: 700;
+    background: transparent;
+}
+QGroupBox QGroupBox {
+    background: #0c1d31;
+    border: 1px solid #1c3854;
+    border-radius: 12px;
+    margin-top: 0px;
+    padding: 31px 10px 10px 10px;
+    font-size: 10pt;
+    font-weight: 700;
+    color: #e6f1ff;
+}
+QGroupBox QGroupBox::title {
+    left: 12px;
+    top: 8px;
+    font-size: 10pt;
+    color: #e6f1ff;
+}
+QLabel { color: #c3d7ea; background: transparent; }
+QLabel:disabled { color: #566d84; }
+QPushButton {
+    background: #102338;
+    border: 1px solid #23415d;
+    border-radius: 9px;
+    padding: 6px 12px;
+    color: #d6e6f5;
+}
+QPushButton:hover {
+    background: #16324d;
+    border-color: #2dd4bf;
+    color: #f2fdff;
+}
+QPushButton:pressed {
+    background: #0e3b47;
+    border-color: #1db5ad;
+}
+QPushButton:checked {
+    background: #0e3a46;
+    border-color: #2dd4bf;
+    color: #dffefb;
+}
+QPushButton:disabled {
+    background: #0a1624;
+    color: #4d657c;
+    border-color: #16283a;
+}
+QGroupBox#controlPanel QPushButton {
+    padding: 9px 10px;
+    background: #0e2237;
+    border: 1px solid #1e3d59;
+    border-radius: 9px;
+    color: #d3e4f5;
+}
+QGroupBox#controlPanel QPushButton:hover {
+    background: #143250;
+    border-color: #2dd4bf;
+    color: #f4fdff;
+}
+QGroupBox#controlPanel QPushButton:pressed { background: #0e3b47; }
+QGroupBox#controlPanel QPushButton:checked {
+    background: #0e3a46;
+    border-color: #2dd4bf;
+    color: #dffefb;
+}
+QGroupBox#controlPanel QPushButton:disabled {
+    background: #0b1726;
+    color: #4d657c;
+    border-color: #172b3e;
+}
+QPushButton#connectButton {
+    background: #0e8f8f;
+    border: 1px solid #2de0d4;
+    border-radius: 12px;
+    color: #f2ffff;
+    font-size: 10pt;
+    font-weight: 700;
+    padding: 10px 12px;
+}
+QPushButton#connectButton:hover { background: #12a6a4; }
+QPushButton#connectButton:pressed { background: #0a6d72; }
+QPushButton#connectButton:disabled {
+    background: #12333d;
+    border-color: #1c4b55;
+    color: #6f93a1;
+}
+QPushButton#recordButton {
+    background: #f59e0b;
+    border: 1px solid #fbbf24;
+    border-radius: 10px;
+    color: #fff8e7;
+    font-size: 10pt;
+    font-weight: 700;
+    padding: 10px 16px;
+}
+QPushButton#recordButton:hover { background: #fbb332; }
+QPushButton#recordButton:pressed { background: #d97706; }
+QPushButton#recordButton:checked {
+    background: #dc2626;
+    border-color: #ff9a9a;
+    color: #ffffff;
+}
+QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QListWidget, QTreeWidget {
+    background: #091828;
+    border: 1px solid #22405c;
+    border-radius: 8px;
+    color: #dbe9f8;
+    selection-background-color: #0e6f7c;
+    selection-color: #ffffff;
+    padding: 5px 9px;
+}
+QComboBox { padding-right: 24px; }
+QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+    border-color: #2f6580;
+}
+QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+    border-color: #2dd4bf;
+}
+QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    color: #566d84;
+    background: #0a1624;
+    border-color: #192c3f;
+}
+QComboBox::drop-down {
+    border: 0;
+    width: 22px;
+}
+QComboBox::down-arrow {
+    image: none;
+    width: 0;
+    height: 0;
+    border-left: 4px solid #091828;
+    border-right: 4px solid #091828;
+    border-top: 5px solid #8fb0cc;
+    margin-right: 8px;
+}
+QComboBox QAbstractItemView {
+    background: #0c1d2f;
+    border: 1px solid #2a4864;
+    border-radius: 8px;
+    color: #dce9f8;
+    selection-background-color: #0e6f7c;
+    selection-color: #ffffff;
+    outline: 0;
+    padding: 4px;
+}
+QPlainTextEdit, QTextEdit {
+    background: #06111d;
+    border: 1px solid #1a3550;
+    border-radius: 9px;
+    color: #b9d1e6;
+    selection-background-color: #0e6f7c;
+    selection-color: #ffffff;
+    padding: 6px;
+    font-family: "Consolas", "Cascadia Mono", "Microsoft YaHei UI", monospace;
+    font-size: 8.5pt;
+}
+QCheckBox { spacing: 7px; color: #c3d7ea; background: transparent; }
+QCheckBox:disabled { color: #566d84; }
+QCheckBox::indicator {
+    width: 15px; height: 15px;
+    border: 1px solid #47657f;
+    border-radius: 4px;
+    background: #091725;
+}
+QCheckBox::indicator:hover { border-color: #2dd4bf; }
+QCheckBox::indicator:checked {
+    background: #14c1b8;
+    border-color: #57f0e4;
+}
+QTabBar { qproperty-drawBase: 0; background: transparent; }
+QTabBar::tab {
+    background: #0c1d31;
+    color: #8fa9c2;
+    border: 1px solid #1f3850;
+    border-radius: 9px;
+    padding: 6px 16px;
+    margin-right: 6px;
+    font-weight: 600;
+}
+QTabBar::tab:hover { color: #d5e8f8; border-color: #2f6580; }
+QTabBar::tab:selected {
+    background: #0f3d48;
+    color: #c8fffa;
+    border-color: #2dd4bf;
+}
+QScrollArea { border: 0; background: transparent; }
+QScrollArea > QWidget > QWidget { background: transparent; }
+QAbstractScrollArea::corner { background: #07111f; }
+QScrollBar:vertical { background: transparent; width: 9px; margin: 2px; border-radius: 4px; }
+QScrollBar::handle:vertical { background: #24425d; border-radius: 4px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: #2dd4bf; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { background: transparent; height: 9px; margin: 2px; border-radius: 4px; }
+QScrollBar::handle:horizontal { background: #24425d; border-radius: 4px; min-width: 28px; }
+QScrollBar::handle:horizontal:hover { background: #2dd4bf; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QSplitter::handle { background: #0c1d31; }
+QSplitter::handle:horizontal { width: 8px; }
+QSplitter::handle:vertical { height: 8px; }
+QSplitter::handle:hover { background: #1f7f86; }
+QStatusBar {
+    background: #06111d;
+    border-top: 1px solid #1a3147;
+    color: #8aa4bd;
+}
+QStatusBar::item { border: 0; }
+QMenu {
+    background: #0c1d2f;
+    border: 1px solid #2a4864;
+    border-radius: 8px;
+    color: #dce9f8;
+    padding: 4px;
+}
+QMenu::item { padding: 6px 18px; border-radius: 5px; }
+QMenu::item:selected { background: #0e6f7c; }
+QTableWidget, QTableView {
+    background: #091828;
+    alternate-background-color: #0b1d31;
+    gridline-color: #16304a;
+    border: 1px solid #1b3854;
+    border-radius: 10px;
+    color: #dbe9f8;
+    selection-background-color: #0e5560;
+    selection-color: #ffffff;
+}
+QTableWidget::item, QTableView::item { padding: 2px 6px; border: 0; }
+QHeaderView { background: transparent; }
+QHeaderView::section {
+    background: #0d2137;
+    color: #9fb8d0;
+    border: 0;
+    border-bottom: 1px solid #1e3c58;
+    padding: 6px 8px;
+    font-weight: 600;
+}
+QTableCornerButton::section { background: #0d2137; border: 0; }
+QToolTip {
+    background: #102338;
+    color: #e5f0fa;
+    border: 1px solid #36516a;
+    padding: 5px;
+}
+QGroupBox#bottomPanel {
+    padding: 28px 10px 8px 10px;
+}
+QGroupBox#bottomPanel::title {
+    top: 6px;
+}
+/* ---- 底部三个分区卡片（连接 / 记录 / 设备状态） ---- */
+QFrame#bottomCard {
+    background: #0c1d31;
+    border: 1px solid #1c3854;
+    border-radius: 12px;
+}
+QFrame#bottomCard QFrame#deviceStrip {
+    background: transparent;
+    border: 0;
+}
+QLabel#fieldLabel {
+    color: #8fa9c2;
+    font-size: 8.5pt;
+    background: transparent;
+}
+QLabel#storeState {
+    color: #9fb7cd;
+    font-size: 8.3pt;
+    background: transparent;
+}
+/* ---- 右侧控制面板分页与多种控件形态 ---- */
+QTabWidget#controlTabs::pane {
+    border: 0;
+    background: transparent;
+    top: -1px;
+}
+QTabWidget#controlTabs QTabBar::tab {
+    padding: 5px 9px;
+    margin-right: 4px;
+    font-size: 8.5pt;
+    border-radius: 8px;
+}
+QGroupBox#tabCard {
+    background: #0c1d31;
+    border: 1px solid #1c3854;
+    border-radius: 12px;
+    margin-top: 0px;
+    padding: 30px 10px 10px 10px;
+    font-size: 9.5pt;
+    color: #e6f1ff;
+}
+QGroupBox#tabCard::title {
+    left: 12px;
+    top: 8px;
+    font-size: 9.5pt;
+    color: #e6f1ff;
+}
+QPushButton#segButton {
+    background: #0c1e31;
+    border: 1px solid #22405c;
+    border-radius: 9px;
+    padding: 6px 8px;
+    color: #a9c2d8;
+    font-weight: 600;
+}
+QPushButton#segButton:hover { border-color: #2dd4bf; color: #e6fffd; }
+QPushButton#segButton:checked {
+    background: #0f4a4f;
+    border-color: #2dd4bf;
+    color: #d9fffb;
+}
+QPushButton#chChip {
+    background: #0b1a2b;
+    border: 1px solid #1e3a55;
+    border-radius: 7px;
+    padding: 4px 4px;
+    color: #8fa9c2;
+    font-size: 7.8pt;
+    font-weight: 600;
+}
+QPushButton#chChip:hover { border-color: #2f6580; color: #d6e8f7; }
+QPushButton#chChip:checked {
+    background: #0e3b44;
+    border-color: #2dd4bf;
+    color: #b9fff5;
+}
+QSlider#winSlider::groove:horizontal {
+    height: 4px;
+    background: #22384f;
+    border-radius: 2px;
+}
+QSlider#winSlider::sub-page:horizontal {
+    background: #22d3ee;
+    border-radius: 2px;
+}
+QSlider#winSlider::add-page:horizontal {
+    background: #22384f;
+    border-radius: 2px;
+}
+QSlider#winSlider::handle:horizontal {
+    width: 14px;
+    height: 14px;
+    margin: -6px 0;
+    border-radius: 7px;
+    background: #2dd4bf;
+    border: 2px solid #b5fbf5;
+}
+QSlider#winSlider::handle:horizontal:hover { background: #5eead4; }
+QLabel#winValue {
+    color: #d7ecff;
+    font-weight: 700;
+    font-size: 9.5pt;
+}
+/* ---- 底部右侧设备连接状态条 ---- */
+QFrame#deviceStrip {
+    background: #0b1b2e;
+    border: 1px solid #1d3a56;
+    border-radius: 10px;
+}
+QLabel#stripKey {
+    color: #cfe0f2;
+    font-weight: 600;
+    font-size: 9pt;
+}
+QLabel#stripState { font-weight: 700; font-size: 9.5pt; }
+QLabel#stripState[tone="ok"] { color: #2dd4bf; }
+QLabel#stripState[tone="idle"] { color: #829ab1; }
+QLabel#stripState[tone="err"] { color: #ffb3ad; }
+QLabel#stripSub { color: #8fa9c2; font-size: 8pt; }
+QLabel#stripHealth { font-weight: 600; font-size: 8.8pt; }
+QLabel#stripHealth[tone="ok"] { color: #34d399; }
+QLabel#stripHealth[tone="idle"] { color: #829ab1; }
+QLabel#stripHealth[tone="warn"] { color: #fbbf24; }
+QLabel#stripHealth[tone="err"] { color: #ffb3ad; }
+QFrame#stripSep { background: #223c55; border: 0; }
+/* 链路状态 / 报错行：高对比 callout，报错时加浅红底+描边，避免深底红字发暗 */
+QLabel#linkState {
+    color: #c2d6e8;
+    font-size: 9pt;
+    font-weight: 600;
+    padding: 3px 6px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+}
+QLabel#linkState[tone="ok"] {
+    color: #5ff0c4;
+    background: rgba(45, 212, 191, 0.10);
+    border-color: rgba(45, 212, 191, 0.30);
+}
+QLabel#linkState[tone="idle"] { color: #a9c1d8; }
+QLabel#linkState[tone="info"] {
+    color: #ffd98a;
+    background: rgba(245, 158, 11, 0.10);
+    border-color: rgba(245, 158, 11, 0.28);
+}
+QLabel#linkState[tone="warn"] {
+    color: #ffd08a;
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(251, 191, 36, 0.38);
+}
+QLabel#linkState[tone="err"] {
+    color: #ffc7c2;
+    background: rgba(239, 68, 68, 0.20);
+    border-color: rgba(255, 130, 120, 0.60);
+}
+QPushButton#smallAction {
+    background: #0d2236;
+    border: 1px solid #1e3d59;
+    border-radius: 8px;
+    padding: 6px 8px;
+    color: #c8dcef;
+    font-size: 8.5pt;
+}
+QPushButton#smallAction:hover { border-color: #2dd4bf; color: #effdff; }
+QPushButton#smallAction:disabled {
+    background: #0a1624;
+    color: #4d657c;
+    border-color: #16283a;
+}
+QPushButton#ghostAction {
+    background: transparent;
+    border: 1px solid #2b5b6b;
+    border-radius: 9px;
+    padding: 7px 10px;
+    color: #7ee8df;
+    font-weight: 600;
+    font-size: 8.8pt;
+}
+QPushButton#ghostAction:hover { background: #0e2c38; border-color: #2dd4bf; }
+QPushButton#ghostAction:checked {
+    background: #12303a;
+    border-color: #2dd4bf;
+    color: #d9fffb;
+}
+"""
 
 
 class _LogItem:
@@ -159,6 +656,112 @@ def _export_program_args(spec_path, result_path):
         str(script), "--internal-export-worker", str(spec_path), str(result_path)]
 
 
+class _PulseLogo(QtWidgets.QWidget):
+    """顶栏心电/脉搏小图标（纯绘制，无功能）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(36, 32)
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        r = QtCore.QRectF(1.5, 2.5, 30.0, 27.0)
+        p.setPen(QtGui.QPen(QtGui.QColor("#1b6b70"), 1.2))
+        p.setBrush(QtGui.QColor("#0c2c35"))
+        p.drawRoundedRect(r, 8, 8)
+        pen = QtGui.QPen(QtGui.QColor("#2ee6d6"), 2.0)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.RoundJoin)
+        p.setPen(pen)
+        pts = [(4, 16), (9, 16), (12, 9), (15, 23), (18, 13), (21, 17), (25, 16), (28, 16)]
+        path = QtGui.QPainterPath()
+        path.moveTo(*pts[0])
+        for x, y in pts[1:]:
+            path.lineTo(x, y)
+        p.drawPath(path)
+        p.end()
+
+
+class _PlugIcon(QtWidgets.QWidget):
+    """底部设备连接状态条的插头图标（纯绘制，不参与功能）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(24, 24)
+        self._on = False
+
+    def set_on(self, on):
+        on = bool(on)
+        if on != self._on:
+            self._on = on
+            self.update()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        col = QtGui.QColor("#2dd4bf" if self._on else "#6b8199")
+        fill = QtGui.QColor("#0f3b44" if self._on else "#122131")
+        pen = QtGui.QPen(col, 1.7)
+        pen.setCapStyle(QtCore.Qt.RoundCap)
+        p.setPen(pen)
+        p.setBrush(fill)
+        p.drawRoundedRect(QtCore.QRectF(6.0, 8.0, 12.0, 9.0), 2.6, 2.6)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.drawLine(QtCore.QPointF(9.0, 4.6), QtCore.QPointF(9.0, 8.0))
+        p.drawLine(QtCore.QPointF(15.0, 4.6), QtCore.QPointF(15.0, 8.0))
+        p.drawLine(QtCore.QPointF(12.0, 17.0), QtCore.QPointF(12.0, 20.5))
+        p.end()
+
+
+class _CapsuleIcon(QtWidgets.QWidget):
+    """底部设备信息前的小电池/胶囊图标（纯绘制）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(16, 20)
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        pen = QtGui.QPen(QtGui.QColor("#7dd3fc"), 1.3)
+        p.setPen(pen)
+        p.setBrush(QtGui.QColor("#0c2238"))
+        p.drawRoundedRect(QtCore.QRectF(4.0, 2.6, 8.0, 15.4), 2.6, 2.6)
+        p.setBrush(QtGui.QColor("#7dd3fc"))
+        p.setPen(QtCore.Qt.NoPen)
+        p.drawRoundedRect(QtCore.QRectF(6.2, 1.0, 3.6, 1.7), 0.8, 0.8)
+        p.drawEllipse(QtCore.QRectF(6.0, 12.2, 1.5, 1.5))
+        p.drawEllipse(QtCore.QRectF(8.6, 12.2, 1.5, 1.5))
+        p.end()
+
+
+class _SignalDots(QtWidgets.QWidget):
+    """底部连接状态的三个小圆点（纯装饰，连接后点亮）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 16)
+        self._on = False
+
+    def set_active(self, on):
+        on = bool(on)
+        if on != self._on:
+            self._on = on
+            self.update()
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtCore.Qt.NoPen)
+        cols = (("#2dd4bf", "#22d3ee", "#14b8a6") if self._on
+                else ("#31465c", "#31465c", "#31465c"))
+        for i, c in enumerate(cols):
+            p.setBrush(QtGui.QColor(c))
+            p.drawEllipse(QtCore.QRectF(2.0 + i * 8.0, 5.5, 5.0, 5.0))
+        p.end()
+
+
 class ClassicMainWindow(QtWidgets.QMainWindow):
     def __init__(self, protocol=None, baud=None):
         super().__init__()
@@ -216,55 +819,196 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.btn_record.hide()  # S2: 上面内嵌条的记录隐藏, 统一用底部记录 (单窗调试时仍可用)
         self.mon.lbl_store.hide()  # S2: 记录状态统一看底部lbl_store
         if hasattr(self.mon, "ch_scroll"):
-            self.mon.ch_scroll.hide()  # S1: 通道开关只留外部一条, 内嵌条隐藏
-        left_box = QtWidgets.QGroupBox(
+            self.mon.ch_scroll.hide()  # S1: 通道开关统一收到右侧控制面板
+        # 工具栏统一收进右侧"控制面板": 左栏只留波形区；重复控件只留一个。
+        self.mon.lbl.hide()        # 顶部长状态文字先隐藏（信息仍写日志/悬停）
+        self.mon.btn_pause.hide()  # 与右侧"暂停/继续显示"重复, 只保留右侧
+        self.mon.cmb_fnirs.hide()  # 与右侧指标切换重复, 只保留右侧
+        self.mon.cmb_win.hide()    # 时间窗统一用右侧滑块
+        left_box = QtWidgets.QGroupBox("实时脑电监测")
+        left_box.setObjectName("plotPanel")
+        left_box.setToolTip(
             f"{self.mon.n_total}通道同步显示 · {self.mon.n_eeg}EEG+{contract.N_FNIRS}fNIRS"
             f" · 每页 4 图滚轮翻页 (S1/E5)")
         left_lay = QtWidgets.QVBoxLayout(left_box)
+        left_lay.setContentsMargins(8, 4, 8, 6)
+        left_lay.setSpacing(2)
         left_lay.addWidget(self.mon.centralWidget())
-        # 通道开关条 (S1/E5)
-        ch_bar = QtWidgets.QHBoxLayout()
-        ch_bar.addWidget(QtWidgets.QLabel("通道开关:"))
+        self._mons = []  # S1/E5: 已打开的64通道窗, 外部开关联动
+
+        # ---- 右: 控制面板（分页：显示 / 信号 / 回放 / 工具） ----
+        right_box = QtWidgets.QGroupBox("控制面板")
+        right_box.setObjectName("controlPanel")
+        right_lay = QtWidgets.QVBoxLayout(right_box)
+        right_lay.setContentsMargins(10, 4, 10, 10)
+        right_lay.setSpacing(6)
+        self.ctrl_tabs = QtWidgets.QTabWidget()
+        self.ctrl_tabs.setObjectName("controlTabs")
+        self.ctrl_tabs.setDocumentMode(True)
+        right_lay.addWidget(self.ctrl_tabs)
+
+        def _new_tab(title):
+            sc = QtWidgets.QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QtWidgets.QFrame.NoFrame)
+            sc.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+            host = QtWidgets.QWidget()
+            box = QtWidgets.QVBoxLayout(host)
+            box.setContentsMargins(2, 8, 2, 6)
+            box.setSpacing(10)
+            sc.setWidget(host)
+            self.ctrl_tabs.addTab(sc, title)
+            return box
+
+        def _card(box, title):
+            g = QtWidgets.QGroupBox(title)
+            g.setObjectName("tabCard")
+            v = QtWidgets.QVBoxLayout(g)
+            v.setContentsMargins(10, 6, 10, 10)
+            v.setSpacing(8)
+            box.addWidget(g)
+            return v
+
+        def _adopt(widget, target):
+            """把内嵌 Monitor14 的既有控件搬到右侧卡片（控件对象与信号原样保留）。"""
+            if widget is None:
+                return
+            widget.setParent(None)
+            target.addWidget(widget)
+
+        # ===================== 页1: 显示 =====================
+        box = _new_tab("显示")
+
+        # 视图切换（原左栏工具栏的视图页签/放大/跟随/时间轴）
+        v = _card(box, "视图")
+        v.addWidget(QtWidgets.QLabel("通道视图"))
+        _adopt(self.mon.view_tabs, v)
+        self.mon.view_tabs.setExpanding(False)
+        self.mon.view_tabs.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                                         QtWidgets.QSizePolicy.Fixed)
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
+        _adopt(self.mon.btn_solo, row)
+        _adopt(self.mon.btn_follow, row)
+        v.addLayout(row)
+        _adopt(self.mon.btn_clock, v)
+        self.btn_pause = QtWidgets.QPushButton("暂停 / 继续显示")
+        self.btn_pause.setObjectName("segButton")
+        self.btn_pause.setCheckable(True)
+        self.btn_pause.toggled.connect(self._set_paused)
+        v.addWidget(self.btn_pause)
+        row_zoom = QtWidgets.QHBoxLayout()
+        _adopt(self.mon.btn_overlay_zoom, row_zoom)
+        _adopt(self.mon.btn_overlay_reset, row_zoom)
+        v.addLayout(row_zoom)
+
+        # fNIRS 指标 / 时间窗滑块 / 图谱 / 量程
+        v = _card(box, "fNIRS 显示")
+        v.addWidget(QtWidgets.QLabel("显示指标"))
+        self.cmb_fnirs = QtWidgets.QComboBox()
+        self.cmb_fnirs.addItems(["ΔHbO2", "ΔHbR"])
+        self.cmb_fnirs.currentIndexChanged.connect(self.mon._set_fnirs_metric)
+        self.mon.cmb_fnirs.currentIndexChanged.connect(self.cmb_fnirs.setCurrentIndex)
+        self.cmb_fnirs.hide()  # 旧下拉框仅保留兼容同步；界面改用分段按钮
+        metric_row = QtWidgets.QHBoxLayout()
+        metric_row.setSpacing(6)
+        self._metric_group = QtWidgets.QButtonGroup(self)
+        self._metric_group.setExclusive(True)
+        self._metric_btns = []
+        for i in range(2):
+            b = QtWidgets.QPushButton(self.cmb_fnirs.itemText(i))
+            b.setObjectName("segButton")
+            b.setCheckable(True)
+            self._metric_group.addButton(b, i)
+            b.clicked.connect(lambda _=False, k=i: self._on_metric_clicked(k))
+            metric_row.addWidget(b, 1)
+            self._metric_btns.append(b)
+        self._metric_btns[0].setChecked(True)
+        self.mon.cmb_fnirs.currentIndexChanged.connect(self._sync_metric_buttons)
+        v.addLayout(metric_row)
+
+        self.sld_win = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sld_win.setObjectName("winSlider")
+        self.sld_win.setRange(0, len(self.mon.WIN_CHOICES) - 1)
+        self.sld_win.setSingleStep(1)
+        self.sld_win.setPageStep(1)
+        self.sld_win.setValue(self.mon.cmb_win.currentIndex())
+        self.lbl_win_val = QtWidgets.QLabel("10s")
+        self.lbl_win_val.setObjectName("winValue")
+        self.lbl_win_val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.lbl_win_val.setMinimumWidth(34)
+        win_row = QtWidgets.QHBoxLayout()
+        win_row.setSpacing(8)
+        win_row.addWidget(QtWidgets.QLabel("时间窗口"))
+        win_row.addWidget(self.sld_win, 1)
+        win_row.addWidget(self.lbl_win_val)
+        v.addLayout(win_row)
+        self.sld_win.valueChanged.connect(self._on_win_slider)
+        self.mon.cmb_win.currentIndexChanged.connect(self._sync_window_choice)
+        self._sync_window_choice(self.sld_win.value())
+
+        _adopt(self.mon.btn_wave_view, v)
+        v.addWidget(QtWidgets.QLabel("EEG 量程"))
+        _adopt(self.mon.cmb_scale, v)
+        v.addWidget(QtWidgets.QLabel("fNIRS 量程"))
+        _adopt(self.mon.cmb_fnirs_scale, v)
+
+        # 通道显示（原底部通道开关条，改为右侧紧凑开关块）
+        v = _card(box, "通道显示")
+        grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(5)
         self._chks = []
         labels = self.mon.eeg_names + [f"fNIRS{i+1}" for i in range(contract.N_FNIRS)]
         for i, lab in enumerate(labels):
-            c = QtWidgets.QCheckBox(lab); c.setChecked(True)
-            c.toggled.connect(lambda v, k=i: self._toggle_ch_all(k, v))
-            self._chks.append(c); ch_bar.addWidget(c)
-        left_lay.addLayout(ch_bar)
-        self._mons = []  # S1/E5: 已打开的64通道窗, 外部开关联动
+            c = QtWidgets.QPushButton(lab)
+            c.setObjectName("chChip")
+            c.setCheckable(True)
+            c.setChecked(True)
+            c.toggled.connect(lambda val, k=i: self._toggle_ch_all(k, val))
+            self._chks.append(c)
+            grid.addWidget(c, i // 3, i % 3)
+        v.addLayout(grid)
 
-        # ---- 右: 功能控制滚动区 ----
-        right_box = QtWidgets.QGroupBox("功能控制")
-        right_lay = QtWidgets.QVBoxLayout(right_box)
-        scroll = QtWidgets.QScrollArea(); scroll.setWidgetResizable(True)
-        inner = QtWidgets.QWidget(); vl = QtWidgets.QVBoxLayout(inner)
+        # 状态说明
+        v = _card(box, "状态说明")
+        self.mon.lbl_quality.setWordWrap(True)
+        self.mon.lbl_quality.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                           QtWidgets.QSizePolicy.Preferred)
+        _adopt(self.mon.lbl_quality, v)
+        self.mon.lbl_fnirs_legend.setWordWrap(True)
+        self.mon.lbl_fnirs_legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                                QtWidgets.QSizePolicy.Preferred)
+        _adopt(self.mon.lbl_fnirs_legend, v)
+        box.addStretch(1)
 
-        # 显示切换 S1
-        g1 = QtWidgets.QGroupBox("EEG/fNIRS 显示 (S1)"); f1 = QtWidgets.QVBoxLayout(g1)
-        self.cmb_fnirs = QtWidgets.QComboBox(); self.cmb_fnirs.addItems(["ΔHbO2", "ΔHbR"])
-        self.cmb_fnirs.currentIndexChanged.connect(self.mon._set_fnirs_metric)
-        self.mon.cmb_fnirs.currentIndexChanged.connect(self.cmb_fnirs.setCurrentIndex)
-        self.cmb_win = QtWidgets.QComboBox(); self.cmb_win.addItems(["5s", "10s", "30s"])
-        self.cmb_win.setCurrentIndex(1)
-        self.cmb_win.currentIndexChanged.connect(
-            lambda i: self.mon._set_win(self.mon.WIN_CHOICES.index((5.0, 10.0, 30.0)[i])))
-        self.mon.cmb_win.currentIndexChanged.connect(self._sync_window_choice)
-        f1.addWidget(QtWidgets.QLabel("fNIRS 默认ΔHbO2, 可切ΔHbR (S1)")); f1.addWidget(self.cmb_fnirs)
-        f1.addWidget(QtWidgets.QLabel("时间窗")); f1.addWidget(self.cmb_win)
-        self.btn_pause = QtWidgets.QPushButton("暂停/继续显示 (S1)")
-        self.btn_pause.setCheckable(True)
-        self.btn_pause.toggled.connect(self._set_paused)
-        f1.addWidget(self.btn_pause)
+        # ===================== 页2: 信号 =====================
+        box = _new_tab("信号")
+        v = _card(box, "EEG 信号")
+        v.addWidget(QtWidgets.QLabel("电压口径"))
+        _adopt(self.mon._voltage_view, v)
+        _adopt(self.mon.btn_filter, v)
+        _adopt(self.mon._filter_view, v)
+        self.mon.filter_status.setWordWrap(True)
+        self.mon.filter_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
+                                             QtWidgets.QSizePolicy.Preferred)
+        _adopt(self.mon.filter_status, v)
+        v = _card(box, "fNIRS 光学")
+        _adopt(self.mon.chk_optional_cols, v)
+        _adopt(self.mon.btn_optical_cfg, v)
+        box.addStretch(1)
+
+        # ===================== 页3: 回放·记录 =====================
+        box = _new_tab("回放")
+        v = _card(box, "回放 (S6)")
         self.btn_64 = QtWidgets.QPushButton("打开64通道 (E5)")
-        self.btn_64.clicked.connect(self.open_64); f1.addWidget(self.btn_64)
+        self.btn_64.clicked.connect(self.open_64)
         self.btn_64.setVisible(SHOW_64_BUTTON)
-        vl.addWidget(g1)
-
-        # 离线/回放 S6
-        g2 = QtWidgets.QGroupBox("回放 (S6)"); f2 = QtWidgets.QVBoxLayout(g2)
+        v.addWidget(self.btn_64)
         self.btn_replay = QtWidgets.QPushButton("打开回放…")
-        self.btn_replay.clicked.connect(self.open_replay); f2.addWidget(self.btn_replay)
+        self.btn_replay.clicked.connect(self.open_replay)
+        v.addWidget(self.btn_replay)
         # 直接把 .txt 文本数据挂到主窗口波形区，用来测缩放/暂停/通道开关。
         # 与上面的 CSV 回放不同：这个是离线文件源，全程不碰串口。
         self.btn_text_replay = QtWidgets.QPushButton("导入文本回放(.txt)…")
@@ -272,32 +1016,31 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             "选择文本数据文件，在主窗口波形区离线回放；不占串口、不连接真机。\n"
             "若当前真机链路正在采集，会先询问再断开。")
         self.btn_text_replay.clicked.connect(self.open_text_replay)
-        f2.addWidget(self.btn_text_replay)
+        v.addWidget(self.btn_text_replay)
         self.btn_old = QtWidgets.QPushButton("旧离线分析工具")
-        self.btn_old.clicked.connect(self.open_old); f2.addWidget(self.btn_old)
-        vl.addWidget(g2)
+        self.btn_old.clicked.connect(self.open_old)
+        v.addWidget(self.btn_old)
+        box.addStretch(1)
 
-        # 质量映射电量 S3/S4/H6
-        g3 = QtWidgets.QGroupBox("质量·映射·电量 (S3/S4/H6)"); f3 = QtWidgets.QVBoxLayout(g3)
+        # ===================== 页4: 工具 =====================
+        box = _new_tab("工具")
+        v = _card(box, "质量·映射·电量 (S3/S4/H6)")
+        _adopt(self.mon.btn_verify, v)
         for label, fn in [("S3 质量判定自检", self.check_quality),
                           ("S4 打开通道映射", self.open_map),
                           ("H6 读取电量", self.read_battery)]:
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
-            f3.addWidget(b)
-        vl.addWidget(g3)
+            v.addWidget(b)
 
-        # 多设备 LSL S7
-        g4 = QtWidgets.QGroupBox("多设备·LSL (S7)"); f4 = QtWidgets.QVBoxLayout(g4)
+        v = _card(box, "多设备·LSL (S7)")
         for label, fn in [("S7 设备表刷新", self.show_devices),
                           ("S7 时钟偏移判定", self.check_sync)]:
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
-            f4.addWidget(b)
-        vl.addWidget(g4)
+            v.addWidget(b)
 
-        # 工程 F4/F8/验证
-        g6 = QtWidgets.QGroupBox("工程·同步·验收 (F4/F8/§十四)"); f6 = QtWidgets.QVBoxLayout(g6)
+        v = _card(box, "工程·同步·验收 (F4/F8/§十四)")
         for label, fn in [("F4 打开工程测试", self.open_test),
                           ("S7 Outlet自环测试", self.lsl_loop),
                           ("F5 采集参数设置与回读", self.open_acquisition_config),
@@ -311,17 +1054,21 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 b.clicked.connect(self.sync_pulse)
             else:
                 b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
-            f6.addWidget(b)
-        vl.addWidget(g6)
-        vl.addStretch(1)
-        scroll.setWidget(inner); right_lay.addWidget(scroll)
+            v.addWidget(b)
+        box.addStretch(1)
+
+        # S6 回放仅供开发排查，不属于甲方验收标准。后续改界面时继续隐藏，除非验收范围正式增加 S6。
+        self.ctrl_tabs.tabBar().setTabVisible(2, False)
 
         # ---- 底: 采集保存串口条 ----
         bottom = QtWidgets.QGroupBox("采集、保存与串口")
+        bottom.setObjectName("bottomPanel")
         bl = QtWidgets.QHBoxLayout(bottom)
+        bl.setContentsMargins(2, 0, 2, 0)
+        bl.setSpacing(10)
         # 日志：完整原文、自动折行、可选中复制；高度随底部区域拖动变化。
         self.log = _SelectableLog(self._open_log_dialog)
-        self.log.setMinimumHeight(110)
+        self.log.setMinimumHeight(84)
         self.log.setContextMenuPolicy(QtCore.Qt.ActionsContextMenu)
         act_copy_sel = QtWidgets.QAction("复制选中", self.log)
         act_copy_sel.triggered.connect(self.log.copy)
@@ -340,10 +1087,16 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         log_head.addStretch(1)
         log_col.addLayout(log_head)
         log_col.addWidget(self.log)
-        bl.addLayout(log_col, stretch=2)
+        self.log.setMinimumWidth(170)
+        bl.addLayout(log_col, stretch=1)
 
         # ---- 链路连接：换线/换口不必重启程序, 也不必改 config/run.json ----
-        conn_box = QtWidgets.QVBoxLayout()
+        conn_card = QtWidgets.QFrame()
+        conn_card.setObjectName("bottomCard")
+        conn_card.setMinimumHeight(126)
+        conn_box = QtWidgets.QVBoxLayout(conn_card)
+        conn_box.setContentsMargins(12, 8, 12, 8)
+        conn_box.setSpacing(0)
         self.cmb_src = QtWidgets.QComboBox()
         for label, key in (("文本串口 (有线 FireWater)", "text"),
                            ("二进制串口 (AA55 帧)", "serial"),
@@ -352,12 +1105,15 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                            ("模拟数据 (仅自检)", "sim")):
             self.cmb_src.addItem(label, key)
         self.cmb_src.setCurrentIndex(self.cmb_src.findData("serial"))
+        self.cmb_src.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self.cmb_com = QtWidgets.QComboBox(); self.cmb_com.setEditable(True)
-        self.cmb_com.setMinimumWidth(72)
+        self.cmb_com.setFixedWidth(148)
         self.cmb_baud = QtWidgets.QComboBox(); self.cmb_baud.setEditable(True)
+        self.cmb_baud.setFixedWidth(112)
         self.cmb_baud.addItems([str(self.baud_default), "921600",
                                 "460800", "230400", "115200"])
         self.cmb_frame = QtWidgets.QComboBox()
+        self.cmb_frame.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self.cmb_frame.addItem("04 分组变长（兼容 100B）", "fw04")
         self.cmb_frame.addItem("01/02/03 固定 100B", "fw100")
         frame_index = self.cmb_frame.findData(self.protocol)
@@ -366,33 +1122,56 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             frame_index = self.cmb_frame.count() - 1
         self.cmb_frame.setCurrentIndex(frame_index)
         self.cmb_frame.setToolTip("选择后点连接；已连接时再次点击可按新格式重连")
+        self.lbl_frame = QtWidgets.QLabel("帧格式")
+        self.lbl_frame.setObjectName("fieldLabel")
         self.lbl_com = QtWidgets.QLabel("控制串口")
+        self.lbl_com.setObjectName("fieldLabel")
+        self.lbl_com.setFixedWidth(54)
         self.lbl_udp_ip = QtWidgets.QLabel("ESP IP")
+        self.lbl_udp_ip.setObjectName("fieldLabel")
         self.ed_udp_ip = QtWidgets.QLineEdit()
         self.ed_udp_ip.setPlaceholderText("192.168.3.140")
         self.ed_udp_ip.setToolTip("请填 WIFI STATUS 返回的 ESP IP")
-        self.ed_udp_ip.setMinimumWidth(110)
+        self.ed_udp_ip.setFixedWidth(108)
         self.lbl_udp_port = QtWidgets.QLabel("端口")
+        self.lbl_udp_port.setObjectName("fieldLabel")
         self.ed_udp_port = QtWidgets.QLineEdit("5000")
         self.ed_udp_port.setFixedWidth(54)
         self.ed_udp_port.setToolTip("ESP 的 UDP 端口；本机接收端口自动分配")
         self.btn_scan = QtWidgets.QPushButton("刷新端口")
+        self.btn_scan.setMinimumWidth(84)
         self.btn_scan.clicked.connect(self._rescan_ports)
         self.btn_conn = QtWidgets.QPushButton("▶ 连接并采集")
-        self.btn_conn.setMinimumSize(120, 60)
-        self.btn_conn.setStyleSheet("font-weight:bold;")
+        self.btn_conn.setObjectName("connectButton")
+        self.btn_conn.setFixedSize(136, 46)
+        self.btn_conn.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+                                    QtWidgets.QSizePolicy.Fixed)
         self.btn_conn.clicked.connect(self._toggle_link)
-        r1 = QtWidgets.QHBoxLayout(); r1.addWidget(self.cmb_src, stretch=2)
-        r1.addWidget(QtWidgets.QLabel("帧格式"))
-        r1.addWidget(self.cmb_frame, stretch=2)
-        r1.addWidget(self.cmb_baud, stretch=1)
-        r2 = QtWidgets.QHBoxLayout(); r2.addWidget(self.lbl_com)
-        r2.addWidget(self.cmb_com, stretch=1)
+        r1 = QtWidgets.QHBoxLayout()
+        r1.setSpacing(8)
+        r1.addWidget(self.cmb_src)
+        r1.addWidget(self.lbl_frame)
+        r1.addWidget(self.cmb_frame)
+        r1.addWidget(self.cmb_baud)
+        r1.addStretch(1)
+        r2 = QtWidgets.QHBoxLayout()
+        r2.setSpacing(8)
+        r2.addWidget(self.lbl_com)
+        r2.addWidget(self.cmb_com)
         r2.addWidget(self.btn_scan)
         for widget in (self.lbl_udp_ip, self.ed_udp_ip,
                        self.lbl_udp_port, self.ed_udp_port):
             r2.addWidget(widget)
-        conn_box.addLayout(r1); conn_box.addLayout(r2)
+        r2.addStretch(1)
+        # 左侧三行纵向均匀分布（卡片有富余高度时不再挤在顶部）
+        conn_col = QtWidgets.QVBoxLayout()
+        conn_col.setContentsMargins(0, 0, 0, 0)
+        conn_col.setSpacing(0)
+        conn_col.addStretch(1)
+        conn_col.addLayout(r1)
+        conn_col.addStretch(1)
+        conn_col.addLayout(r2)
+        conn_col.addStretch(1)
         import receivers
         self.chk_srb1 = QtWidgets.QCheckBox("开启共参考 SRB1")
         self.chk_rld = QtWidgets.QCheckBox("开启 RLD")
@@ -415,26 +1194,41 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.chk_rld.toggled.connect(self._input_changed)
         self.btn_save_input.clicked.connect(self._save_input)
         inputs = QtWidgets.QHBoxLayout()
+        inputs.setSpacing(10)
         for widget in (self.chk_srb1, self.chk_rld, self.btn_save_input, self.lbl_input):
             inputs.addWidget(widget)
         inputs.addStretch(1)
-        conn_box.addLayout(inputs)
-        conn_box.addStrut(472)
-        bl.addLayout(conn_box, stretch=3)
-        bl.addWidget(self.btn_conn)
+        conn_col.addLayout(inputs)
+        conn_col.addStretch(1)
+        # 「连接并采集」放进串口卡片右侧，垂直居中；卡片不再单独占一列
+        conn_inner = QtWidgets.QHBoxLayout()
+        conn_inner.setContentsMargins(0, 0, 0, 0)
+        conn_inner.setSpacing(18)
+        conn_inner.addLayout(conn_col, 1)
+        conn_inner.addWidget(self.btn_conn, 0, QtCore.Qt.AlignVCenter)
+        conn_box.addLayout(conn_inner, 1)
+        bl.addWidget(conn_card, stretch=0)
         self._rescan_ports()
         self.cmb_src.currentIndexChanged.connect(self._update_connection_fields)
         self.cmb_frame.currentIndexChanged.connect(self._update_connection_fields)
         self._update_connection_fields()
 
-        rec_box = QtWidgets.QVBoxLayout()
+        rec_card = QtWidgets.QFrame()
+        rec_card.setObjectName("bottomCard")
+        rec_card.setFixedWidth(200)
+        rec_card.setMinimumHeight(126)
+        rec_box = QtWidgets.QVBoxLayout(rec_card)
+        rec_box.setContentsMargins(10, 8, 10, 8)
+        rec_box.setSpacing(6)
         self.btn_record = QtWidgets.QPushButton("● 开始记录 (S2)")
+        self.btn_record.setObjectName("recordButton")
         self.btn_record.setCheckable(True)
-        self.btn_record.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+        self.btn_record.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                                       QtWidgets.QSizePolicy.Fixed)
-        self.btn_record.setFixedWidth(190)
+        self.btn_record.setFixedHeight(38)
         self.btn_record.toggled.connect(self._on_record)
         self.lbl_store = QtWidgets.QLabel("未记录 (S2: CSV/EDF/SNIRF/XDF)")
+        self.lbl_store.setObjectName("storeState")
         # 外层按钮与内层 Monitor14 按钮必须同步三态；状态源在 mon，
         # 这里只做镜像，避免两处各自 setText 出现"按钮说开始、标签说记录中"。
         self.mon.recordStateChanged.connect(self._apply_record_state)
@@ -448,19 +1242,22 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._apply_record_state(REC_IDLE)
         # 导出后 lbl_store 会塞进长路径/跳过原因；不让它的 sizeHint 把同列按钮拉宽。
         self.lbl_store.setWordWrap(True)
-        self.lbl_store.setMinimumWidth(230)
-        self.lbl_store.setMaximumWidth(380)
+        self.lbl_store.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
         self.lbl_store.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
-                                     QtWidgets.QSizePolicy.Preferred)
+                                     QtWidgets.QSizePolicy.Expanding)
         self.btn_export = QtWidgets.QPushButton("导出EDF/SNIRF/XDF (S2)")
-        self.btn_export.setSizePolicy(QtWidgets.QSizePolicy.Fixed,
+        self.btn_export.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                                       QtWidgets.QSizePolicy.Fixed)
-        self.btn_export.setFixedWidth(240)
+        self.btn_export.setFixedHeight(32)
         self.btn_export.setEnabled(False); self.btn_export.clicked.connect(self._on_export)
-        for w in (self.btn_record, self.lbl_store, self.btn_export):
-            rec_box.addWidget(w)
-        bl.addLayout(rec_box, stretch=0)
+        rec_box.addWidget(self.btn_record)
+        rec_box.addWidget(self.lbl_store, 1)
+        rec_box.addWidget(self.btn_export)
+        bl.addWidget(rec_card, stretch=0)
         self.lbl_link = QtWidgets.QLabel("链路: 未连接")
+        self.lbl_link.setObjectName("linkState")
+        self.lbl_link.setProperty("tone", "info")
+        self.lbl_link.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
         self.lbl_link.setToolTip(
             "UDP 模式右下角只显示丢包率与电量；悬停可看完整诊断。\n"
             "链路包 = 每次串口 read() 或每个 UDP 数据报，一次可含多帧；\n"
@@ -469,29 +1266,90 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             "丢包率 = seq 缺口率，与波形区状态栏同源。")
         self.lbl_link.setWordWrap(True)
         self.lbl_link.setMinimumWidth(160)
+        self.lbl_link.setMinimumHeight(64)
         self.lbl_link.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.lbl_link.setStyleSheet("color:#8a6d00;")
-        display_col = QtWidgets.QVBoxLayout()
+        status_card = QtWidgets.QFrame()
+        status_card.setObjectName("bottomCard")
+        status_card.setMinimumWidth(340)
+        status_card.setMinimumHeight(132)
+        display_col = QtWidgets.QVBoxLayout(status_card)
+        display_col.setContentsMargins(10, 6, 10, 6)
+        display_col.setSpacing(5)
+        # 设备连接状态条（参照视觉稿：插头 + 设备连接 + 信号点 + 设备/固件 + 状态）
+        self.device_strip = QtWidgets.QFrame()
+        self.device_strip.setObjectName("deviceStrip")
+        strip_box = QtWidgets.QVBoxLayout(self.device_strip)
+        strip_box.setContentsMargins(10, 3, 10, 3)
+        strip_box.setSpacing(1)
+        strip_lay = QtWidgets.QHBoxLayout()
+        strip_lay.setSpacing(6)
+        self._plug_icon = _PlugIcon()
+        strip_lay.addWidget(self._plug_icon)
+        lbl_key = QtWidgets.QLabel("设备连接：")
+        lbl_key.setObjectName("stripKey")
+        strip_lay.addWidget(lbl_key)
+        self.lbl_conn_state = QtWidgets.QLabel("未连接")
+        self.lbl_conn_state.setObjectName("stripState")
+        strip_lay.addWidget(self.lbl_conn_state)
+        self._sig_dots = _SignalDots()
+        strip_lay.addWidget(self._sig_dots)
+        strip_lay.addStretch(1)
+        sep = QtWidgets.QFrame()
+        sep.setObjectName("stripSep")
+        sep.setFixedWidth(1)
+        sep.setFixedHeight(16)
+        self._strip_sep = sep
+        strip_lay.addWidget(sep)
+        self.lbl_health = QtWidgets.QLabel("● 状态：未连接")
+        self.lbl_health.setObjectName("stripHealth")
+        strip_lay.addWidget(self.lbl_health)
+        strip_box.addLayout(strip_lay)
+        dev_row = QtWidgets.QHBoxLayout()
+        dev_row.setSpacing(6)
+        dev_row.addSpacing(2)
+        dev_row.addWidget(_CapsuleIcon())
+        self.lbl_dev_name = QtWidgets.QLabel("设备：--")
+        self.lbl_dev_name.setObjectName("stripSub")
+        self.lbl_dev_fw = QtWidgets.QLabel("固件 --")
+        self.lbl_dev_fw.setObjectName("stripSub")
+        dev_row.addWidget(self.lbl_dev_name)
+        dev_row.addWidget(self.lbl_dev_fw)
+        dev_row.addStretch(1)
+        strip_box.addLayout(dev_row)
+        self.device_strip.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                                        QtWidgets.QSizePolicy.Fixed)
+        display_col.addWidget(self.device_strip)
         display_col.addWidget(self.lbl_link, stretch=1)
-        power_row = QtWidgets.QHBoxLayout()
+        act_row = QtWidgets.QHBoxLayout()
+        act_row.setSpacing(8)
         self.btn_power = QtWidgets.QPushButton("查询电源")
+        self.btn_power.setObjectName("smallAction")
+        self.btn_power.setMinimumWidth(88)
+        self.btn_power.setFixedHeight(34)
         self.btn_power.setToolTip("通过所选控制串口查询待机和供电状态，不启动采集")
         self.btn_power.clicked.connect(lambda: self._start_power())
         self.btn_charge = QtWidgets.QPushButton("未连接")
-        self.btn_charge.setMinimumWidth(self.btn_charge.fontMetrics().horizontalAdvance("采集中，充电已禁用") + 16)
+        self.btn_charge.setObjectName("smallAction")
+        self.btn_charge.setMinimumWidth(self.btn_charge.fontMetrics().horizontalAdvance("采集中，充电已禁用") + 20)
+        self.btn_charge.setFixedHeight(34)
         self.btn_charge.clicked.connect(self._on_charge)
-        power_row.addWidget(self.btn_power)
-        power_row.addWidget(self.btn_charge, 1)
-        display_col.addLayout(power_row)
         for field in (self.cmb_src, self.cmb_com, self.cmb_baud, self.cmb_frame):
             field.currentTextChanged.connect(self._reset_power)
         self._update_charge_button()
         # 三处暂停按钮共用一个入口，勾选 = 正在刷新波形
         self.btn_start = QtWidgets.QPushButton("正在显示 · 暂停显示")
-        self.btn_start.setMinimumSize(142, 42); self.btn_start.setCheckable(True)
+        self.btn_start.setObjectName("ghostAction")
+        self.btn_start.setMinimumSize(142, 34); self.btn_start.setFixedHeight(34)
+        self.btn_start.setCheckable(True)
         self.btn_start.toggled.connect(lambda v: self._set_paused(not v))
-        display_col.addWidget(self.btn_start)
-        bl.addLayout(display_col, stretch=1)
+        act_row.addWidget(self.btn_power)
+        act_row.addWidget(self.btn_charge, 1)
+        act_row.addWidget(self.btn_start, 1)
+        display_col.addStretch(1)
+        display_col.addLayout(act_row)
+        bl.addWidget(status_card, stretch=0)
+        # 隐藏重复按钮必须在控件挂进布局/父窗口之后设置，否则会被 show 冲掉。
+        self._update_charge_button()
         if hasattr(self.mon, "btn_pause"):
             self.mon.btn_pause.toggled.connect(self._set_paused)
         self._set_paused(False)
@@ -527,7 +1385,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         bottom_scroll = ConnectionScroll()
         bottom_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         bottom_scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        bottom.setMinimumSize(1240, 184)
+        bottom.setMinimumSize(1240, 204)
         bottom_scroll.setWidget(bottom)
         bottom_scroll.setMinimumHeight(bottom.minimumHeight() + 20)
         root.addWidget(bottom_scroll)
@@ -535,6 +1393,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         root.setStretchFactor(0, 5)
         root.setStretchFactor(1, 1)
         outer = QtWidgets.QVBoxLayout(cw)
+        outer.setContentsMargins(12, 10, 12, 8)
+        outer.setSpacing(8)
+        outer.addWidget(self._build_header_bar())
         outer.addWidget(root)
         self.statusBar().showMessage("就绪 | S1统一轴 S2四格式 S3丢包/电量/质量")
 
@@ -552,6 +1413,13 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.timer.stop()  # 用本窗统一节拍, 避免双定时器
         self._t_link = QtCore.QTimer(); self._t_link.timeout.connect(self._refresh_link)
         self._t_link.start(500)
+        # 顶栏状态胶囊（连接/采样率/电量/记录时长/时钟）：仅展示现有状态，不参与控制。
+        self._hdr_rec_last = 0.0
+        self._hdr_rec_active = False
+        self._t_hdr = QtCore.QTimer(self)
+        self._t_hdr.timeout.connect(self._refresh_header)
+        self._t_hdr.start(500)
+        self._refresh_header()
         # Esc 退出单通道放大 —— 必须挂在本窗口(真正显示、有焦点), 不能挂 mon 自己。
         # 根因: 这里只把 mon.centralWidget() 嵌进来(见上文 line ~29), Monitor14
         # 这个窗口对象从不 show, 挂在它上面的 QShortcut 不在活动窗口链里,
@@ -561,6 +1429,148 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._esc = QtWidgets.QShortcut(QtGui.QKeySequence("Esc"), self)
         self._esc.setContext(QtCore.Qt.WindowShortcut)
         self._esc.activated.connect(self.mon._restore_grid)
+
+    # ---- 顶栏状态区（仅显示，不参与采集/记录逻辑） ----
+    def _build_header_bar(self):
+        hdr = QtWidgets.QFrame(); hdr.setObjectName("topHeader")
+        hdr.setFixedHeight(60)
+        hl = QtWidgets.QHBoxLayout(hdr)
+        hl.setContentsMargins(16, 8, 16, 8); hl.setSpacing(10)
+        hl.addWidget(_PulseLogo(hdr))
+        title = QtWidgets.QLabel("睡眠监测工作站"); title.setObjectName("headerTitle")
+        sub = QtWidgets.QLabel("EEG + fNIRS"); sub.setObjectName("headerSubtitle")
+        hl.addWidget(title)
+        hl.addWidget(sub, 0, QtCore.Qt.AlignBottom)
+        hl.addStretch(1)
+        self.lbl_hdr_link = self._make_pill("slate", 104)
+        self.lbl_hdr_rate = self._make_pill("cyan", 138)
+        self.lbl_hdr_bat = self._make_pill("amber", 108)
+        self.lbl_hdr_dur = self._make_pill("gold", 168)
+        for w in (self.lbl_hdr_link, self.lbl_hdr_rate,
+                  self.lbl_hdr_bat, self.lbl_hdr_dur):
+            hl.addWidget(w)
+        self.lbl_hdr_clock = QtWidgets.QLabel("")
+        self.lbl_hdr_clock.setObjectName("headerClock")
+        hl.addWidget(self.lbl_hdr_clock)
+        return hdr
+
+    @staticmethod
+    def _make_pill(tone, min_width=0):
+        lab = QtWidgets.QLabel("")
+        lab.setObjectName("headerPill")
+        lab.setProperty("tone", tone)
+        lab.setAlignment(QtCore.Qt.AlignCenter)
+        if min_width:
+            lab.setMinimumWidth(min_width)
+        return lab
+
+    def _set_link_tone(self, tone):
+        """只切换链路状态行的配色档位（样式），文本仍由原逻辑写入。"""
+        lab = self.lbl_link
+        if lab.property("tone") != tone:
+            lab.setProperty("tone", tone)
+            lab.style().unpolish(lab)
+            lab.style().polish(lab)
+            lab.update()
+
+    @staticmethod
+    def _set_pill(lab, text, tone=None):
+        if tone is not None and lab.property("tone") != tone:
+            lab.setProperty("tone", tone)
+            lab.style().unpolish(lab)
+            lab.style().polish(lab)
+        if lab.text() != text:
+            lab.setText(text)
+
+    @staticmethod
+    def _fmt_hms(seconds):
+        sec = int(max(0.0, seconds))
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{s:02d}"
+
+    def _refresh_header(self):
+        if not hasattr(self, "lbl_hdr_link"):
+            return
+        mon = self.mon
+        connected = self.source is not None
+        self._set_pill(self.lbl_hdr_link,
+                       "● 已连接" if connected else "○ 未连接",
+                       "green" if connected else "slate")
+        fs = float(getattr(mon, "fs_measured", 0.0) or 0.0)
+        if fs <= 0:
+            fs = float(getattr(mon, "fs_eeg", 0.0) or 0.0)
+        self._set_pill(self.lbl_hdr_rate,
+                       f"● 采样率 {fs:.0f} Hz" if fs > 0 else "● 采样率 -- Hz", "cyan")
+        bat = getattr(mon, "battery_pct", -1.0)
+        bat = -1.0 if bat is None else float(bat)
+        self._set_pill(self.lbl_hdr_bat,
+                       f"● 电量 {bat:.0f}%" if bat >= 0 else "● 电量 --%", "amber")
+        state = getattr(mon, "_rec_state", REC_IDLE)
+        if state == REC_RUNNING:
+            t0 = float(getattr(mon, "_t0", time.time()))
+            self._hdr_rec_last = max(0.0, time.time() - t0)
+            self._hdr_rec_active = True
+        else:
+            self._hdr_rec_active = False
+        self._set_pill(self.lbl_hdr_dur,
+                       f"● 记录时长 {self._fmt_hms(self._hdr_rec_last)}", "gold")
+        self.lbl_hdr_clock.setText(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        self._refresh_status_strip()
+
+    @staticmethod
+    def _set_tone(widget, tone):
+        if widget.property("tone") != tone:
+            widget.setProperty("tone", tone)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
+    def _refresh_status_strip(self):
+        """底部右侧设备连接状态条：只读现有链路/帧状态，不参与任何控制。"""
+        if not hasattr(self, "lbl_conn_state"):
+            return
+        mon = self.mon
+        connected = self.source is not None
+        err = bool(getattr(self, "_link_error", None))
+        self._plug_icon.set_on(connected and not err)
+        self._sig_dots.set_active(connected and not err)
+        if err:
+            state, tone = "异常", "err"
+        elif connected:
+            state, tone = "已连接", "ok"
+        else:
+            state, tone = "未连接", "idle"
+        self.lbl_conn_state.setText(state)
+        self._set_tone(self.lbl_conn_state, tone)
+        recv = int(getattr(mon, "_recv", 0) or 0)
+        did = int(getattr(mon, "_device_id", 1) or 1)
+        self.lbl_dev_name.setText(
+            f"设备：EEG-fNIRS-{did:02d}" if connected and recv > 0 else "设备：--")
+        self.lbl_dev_fw.setText("固件 --")
+        if err:
+            health, htone = "异常", "err"
+        elif connected and recv > 0:
+            health, htone = "正常", "ok"
+        elif connected:
+            health, htone = "等待数据", "warn"
+        else:
+            health, htone = "未连接", "idle"
+        self.lbl_health.setText(f"● 状态：{health}")
+        self._set_tone(self.lbl_health, htone)
+        # 未连接时左侧「设备连接：未连接」已经表达同一件事，右侧状态不再重复显示；
+        # 只有连上后（等待数据/正常/异常）才显示。
+        show_health = connected or err
+        if hasattr(self, "_strip_sep"):
+            self._strip_sep.setVisible(show_health)
+        self.lbl_health.setVisible(show_health)
+        # 空闲未连接时「链路: 未连接（…）」与连接状态条重复，先隐藏；
+        # 连接中/已连接/报错/待机供电状态时仍正常显示。
+        show_link = (connected or err
+                     or getattr(self, "_connection_worker", None) is not None
+                     or getattr(self, "_power_worker", None) is not None
+                     or getattr(self, "_idle_power", None) is not None
+                     or bool(getattr(self, "_power_error", "")))
+        self.lbl_link.setVisible(bool(show_link))
 
     def keyPressEvent(self, e):
         """Esc 退出单通道放大的兜底通道。
@@ -751,7 +1761,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self._power_error = "" if cancelled else error
             self._link_error = error
             self.lbl_link.setText(error)
-            self.lbl_link.setStyleSheet("color:#666666;" if cancelled else "color:#b00020;")
+            self._set_link_tone("idle" if cancelled else "err")
             self._say(f"[电源] {error}", cancelled)
             return
         self._say(f"[FAIL] 模式切换或连接失败: {error}", False)
@@ -807,10 +1817,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         for i, p in enumerate(self.mon.plots[:self.mon.n_eeg]):
             p.setTitle(self.mon.eeg_names[i])
         self.lbl_link.setText("链路: 未连接（选好类型和端口后点「连接并采集」）")
-        self.lbl_link.setStyleSheet("color:#666666;")
+        self._set_link_tone("idle")
         if stop_error:
             self.lbl_link.setText(f"链路: 串口已释放，但固件停采未确认：{stop_error}")
-            self.lbl_link.setStyleSheet("color:#b00020;")
+            self._set_link_tone("err")
         if hasattr(self, "btn_conn"):
             self.btn_conn.setText("▶ 接收 EEG" if self.cmb_src.currentData() == "udp"
                                   else "▶ 连接并采集")
@@ -831,7 +1841,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         low = text.lower()
         if self.cmb_src.currentData() == "udp":
             self.lbl_link.setText(f"链路: 打开失败 — {text}\n⚠ 检查 ESP IP、UDP 端口、电脑网段和防火墙")
-            self.lbl_link.setStyleSheet("color:#b00020;")
+            self._set_link_tone("err")
             self.btn_conn.setText("▶ 接收 EEG")
             self._link_error = text
             return
@@ -855,7 +1865,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         elif "permission" in low or "access is denied" in low or "拒绝访问" in text:
             tip = "端口被占用：先断开 VOFA、串口助手等工具，再点「连接并采集」"
         self.lbl_link.setText(f"链路: 打开失败 — {text}\n⚠ {tip}")
-        self.lbl_link.setStyleSheet("color:#b00020;")
+        self._set_link_tone("err")
         self.btn_conn.setText("▶ 连接并采集")
         self._link_error = text
 
@@ -1034,19 +2044,19 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 return
             if self._power_error:
                 self.lbl_link.setText(self._power_error)
-                self.lbl_link.setStyleSheet("color:#b00020;")
+                self._set_link_tone("err")
                 return
             if self._idle_power:
                 p = self._idle_power
                 status = ("电池供电" if not p.usb else
                           "USB 已接入 · 允许充电" if p.enabled else "USB 已接入 · 充电已暂停")
                 self.lbl_link.setText(f"{self.cmb_com.currentText().strip()} 待机\n{status}")
-                self.lbl_link.setStyleSheet("color:#176056;")
+                self._set_link_tone("ok")
                 return
             if self._link_error:
                 return          # 打开失败的提示要留着, 不能被 500ms 定时刷新冲掉
             self.lbl_link.setText("链路: 未连接（选好类型和端口后点「连接并采集」）")
-            self.lbl_link.setStyleSheet("color:#666666;")
+            self._set_link_tone("idle")
             return
         try:
             st = self.source.stats()
@@ -1178,10 +2188,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             base += f" | CRC错 {crc_bad}"
         if err:
             self.lbl_link.setText(base + f"\n⚠ {err}")
-            self.lbl_link.setStyleSheet("color:#b00020;")
+            self._set_link_tone("err")
         elif st.get("stall_s"):
             self.lbl_link.setText(base + f"\n⚠ 数据包中断 {st['stall_s']:.1f}s，{st.get('phase')}")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif (requested_optical and int(st.get("optical_fallbacks") or 0) and
               int(st.get("fnirs_version") or 0) == 1):
             seq = st.get("optical_fallback_seq")
@@ -1193,7 +2203,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.lbl_link.setText(
                 base + f"\n⚠ 光学数据在 EEG 序号 {seq} 从 04 退到 01"
                 f"，EEG 仍在发送{latest}")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif (requested_optical and frames >= 100 and
               int(st.get("fnirs_version") or 0) !=
               (4 if getattr(self.source, "protocol", "") == "fw04" and
@@ -1204,21 +2214,21 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 f"请核对 {requested_optical} 光学状态与所选帧格式。" +
                 (f"FNIRS STATUS: {optical_status}" if optical_status else
                  "正在等待 FNIRS STATUS 诊断回包"))
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif (requested_optical and frames >= 1000 and
               int(st.get("fnirs_new_frames") or 0) == 0):
             self.lbl_link.setText(base + "\n⚠ 已收到 EEG，但没有新光学轮次；检查 FNIRS STATUS、LED 设置与光学板连接")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif requested_optical in ("SEQ3", "PAR3") and st.get("fnirs_phase_unlocked"):
             self.lbl_link.setText(
                 base + "\n⚠ 三板七槽继续采集，但 EEG/光学相位超过 1 ms；"
                 "此数据只供试验，尚不满足同步验收")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif hdr_bad:
             self.lbl_link.setText(base + "\n⚠ 帧头自报的通道数/版本/ratio 与上位机配置不一致 → "
                                         "固件布局和代码里的 FrameLayout 不是同一套, "
                                         "先跑 tools/hexdump_frames.py 确认真实帧长")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif link == "udp-eeg" and st.get("phase") != "接收 EEG":
             if st.get("tests", 0) < 10:
                 tip = ("等待 ESP 的 10 个测试包：确认固件已切到 UDP、"
@@ -1228,21 +2238,21 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             if st.get("port_unreachable"):
                 tip += "；目标端口不可达，请核对 ESP IP/端口"
             self.lbl_link.setText(base + "\n… " + tip)
-            self.lbl_link.setStyleSheet("color:#8a6d00;")
+            self._set_link_tone("info")
         elif idle is not None and idle > 3.0:
             # 串口一直开着、read 也不报错, 但板子已经不发了 —— 这时原实现显示绿字,
             # 现场看到的是"波形停在某个值不动", 会当成界面卡死或算法问题。
             tip = ("正在重新发送 HELLO 恢复 UDP 流" if link == "udp-eeg" else
                    "复位中 / 固件卡住 / 线只供电不传数据")
             self.lbl_link.setText(base + f"\n⚠ 已 {idle:.0f}s 没有新数据：{tip}")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         elif frames > 0:
             self.lbl_link.setText(base)
-            self.lbl_link.setStyleSheet("color:#0a7d28;")
+            self._set_link_tone("ok")
         elif pkts > 0:
             self.lbl_link.setText(base + "\n⚠ 收到字节但解不出帧 → 帧格式/CRC 与上位机不一致，"
                                         "请用 --raw-dump 抓包后跑 tools/hexdump_frames.py")
-            self.lbl_link.setStyleSheet("color:#c25e00;")
+            self._set_link_tone("warn")
         else:
             if link == "serial":
                 tip = ("… 等待数据：确认板子在发、COM 口选对、波特率与固件一致"
@@ -1252,7 +2262,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             else:
                 tip = "… 等待数据：检查模组工作模式、PC 防火墙、端口号"
             self.lbl_link.setText(base + "\n" + tip)
-            self.lbl_link.setStyleSheet("color:#8a6d00;")
+            self._set_link_tone("info")
 
         # 有线和无线同一个口径：右下角只要两个真机数值——丢包率 + BAT READ 电量。
         # 串口那行原来把「链路包/解出帧/Hz/丢包率/电量/下位机丢包」十来项横着排，
@@ -1314,6 +2324,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if self.cmb_fnirs.itemText(0) != self.mon.cmb_fnirs.itemText(0):
             for i in (0, 1):
                 self.cmb_fnirs.setItemText(i, self.mon.cmb_fnirs.itemText(i))
+        if hasattr(self, "_metric_btns"):
+            self._sync_metric_buttons(self.mon.cmb_fnirs.currentIndex())
         # S2: 只要有CSV就保持导出可用 (修"导出按钮没反应": 内外两套记录按钮不同步)
         # 导出进行中不能被这段定时刷新重新启用，否则用户会连点第二个导出任务。
         try:
@@ -1364,7 +2376,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         cur = self.log.textCursor()
         cur.movePosition(QtGui.QTextCursor.End)
         fmt = QtGui.QTextCharFormat()
-        fmt.setForeground(QtGui.QColor("darkGreen" if ok else "red"))
+        fmt.setForeground(QtGui.QColor("#7ee787" if ok else "#ff8a8a"))
         cur.setCharFormat(fmt)
         if cur.position() > 0:
             cur.insertText("\n")
@@ -1392,15 +2404,41 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             b.blockSignals(False)
         self.btn_start.setText("显示已暂停 · 继续" if on else "正在显示 · 暂停显示")
 
-    def _sync_window_choice(self, index):
-        """内层时间窗改为外层也有的档位时，让两个选择框保持一致。"""
+    def _on_win_slider(self, index):
+        """右侧时间窗口滑块：档位与 Monitor14.WIN_CHOICES 同一份定义。"""
         if not (0 <= index < len(self.mon.WIN_CHOICES)):
             return
-        outer = self.cmb_win.findText(f"{self.mon.WIN_CHOICES[index]:g}s")
-        if outer >= 0 and outer != self.cmb_win.currentIndex():
-            self.cmb_win.blockSignals(True)
-            self.cmb_win.setCurrentIndex(outer)
-            self.cmb_win.blockSignals(False)
+        self.lbl_win_val.setText(f"{self.mon.WIN_CHOICES[index]:g}s")
+        self.mon._set_win(index)
+
+    def _sync_window_choice(self, index):
+        """内层时间窗变化时，右侧滑块与数值标签保持一致。"""
+        if not (0 <= index < len(self.mon.WIN_CHOICES)):
+            return
+        self.lbl_win_val.setText(f"{self.mon.WIN_CHOICES[index]:g}s")
+        if self.sld_win.value() != index:
+            self.sld_win.blockSignals(True)
+            self.sld_win.setValue(index)
+            self.sld_win.blockSignals(False)
+
+    def _on_metric_clicked(self, index):
+        self.mon._set_fnirs_metric(index)
+        self._sync_metric_buttons(index)
+
+    def _sync_metric_buttons(self, index):
+        """fNIRS 指标切换按钮与内层下拉框保持一致（含图谱切换后的文案）。"""
+        if hasattr(self, "cmb_fnirs") and self.cmb_fnirs.currentIndex() != index:
+            self.cmb_fnirs.blockSignals(True)
+            self.cmb_fnirs.setCurrentIndex(index)
+            self.cmb_fnirs.blockSignals(False)
+        if not hasattr(self, "_metric_btns"):
+            return
+        for i, b in enumerate(self._metric_btns):
+            b.setText(self.mon.cmb_fnirs.itemText(i))
+            if b.isChecked() != (i == index):
+                b.blockSignals(True)
+                b.setChecked(i == index)
+                b.blockSignals(False)
 
     def _apply_record_state(self, state):
         """外层记录按钮镜像 mon 的三态，不自己判定状态。"""
@@ -1413,16 +2451,16 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 b.setToolTip("正在记录；再次点击 = 结束记录并保存 CSV")
                 b.setStyleSheet(
                     "QPushButton{color:#ffffff;background:#c62828;"
-                    "border:1px solid #8e0000;border-radius:3px;"
-                    "padding:3px 8px;font-weight:bold;}")
+                    "border:1px solid #ff9a9a;border-radius:10px;"
+                    "padding:9px 14px;font-weight:700;}")
             elif state == REC_DONE:
                 b.setText("✓ 已结束记录")
                 b.setChecked(False)
                 b.setToolTip("记录已结束并保存；可再次点击开始新记录")
                 b.setStyleSheet(
                     "QPushButton{color:#ffffff;background:#2e7d32;"
-                    "border:1px solid #1b5e20;border-radius:3px;"
-                    "padding:3px 8px;font-weight:bold;}")
+                    "border:1px solid #4ade80;border-radius:10px;"
+                    "padding:9px 14px;font-weight:700;}")
             else:
                 b.setText("● 开始记录")
                 b.setChecked(False)
@@ -1832,6 +2870,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             text, tip = "恢复充电", "USB 已接入，充电已暂停"
         self.btn_charge.setText(text)
         self.btn_charge.setToolTip(tip)
+        # 未连接且没有待机电源信息时按钮只显示「未连接」，与设备状态条重复，
+        # 此时隐藏；采集中/确认中/已读到电源状态/异常时才显示。
 
     def _start_power(self, before=None):
         target = self._power_target()
@@ -1841,7 +2881,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._power_worker = _PowerWorker(target, before, self)
         self._power_worker.finished.connect(self._power_finished)
         self.lbl_link.setText("正在确认设备待机和供电状态…")
-        self.lbl_link.setStyleSheet("color:#666666;")
+        self._set_link_tone("idle")
         self._connection_controls(False)
         self._power_worker.start()
 
@@ -2143,6 +3183,8 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
                   保留旧的自动连接行为。
     """
     app = QtWidgets.QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(APP_STYLESHEET)
     w = ClassicMainWindow(protocol=protocol, baud=baud)
     w.mon.extra_cols = bool(extra_cols)
     if eeg_log is not None:
