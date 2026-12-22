@@ -1,7 +1,7 @@
 """工程测试面板：脑电自检信号、灯珠强制点亮、读寄存器。"""
 from __future__ import annotations
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 
 from commands import Cmd, encode
 
@@ -9,16 +9,49 @@ from commands import Cmd, encode
 class TestPanel(QtWidgets.QGroupBox):
     def __init__(self, send=None, dev: int = 1):
         super().__init__("头带工程测试")
+        self.setObjectName("tabCard")
         self.dev = int(dev)
         self.send = send or (lambda b: None)
-        lay = QtWidgets.QHBoxLayout(self)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 12)
+        lay.setSpacing(10)
+
+        hint = QtWidgets.QLabel("命令经当前链路发送到设备，仅用于头带工程测试。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(10)
         self.b1 = QtWidgets.QPushButton("脑电自检信号")
         self.b2 = QtWidgets.QPushButton("头带灯珠点亮")
+        for btn in (self.b1, self.b2):
+            btn.setObjectName("engAction")
+            btn.setMinimumHeight(40)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+        row.addWidget(self.b1, 1)
+        row.addWidget(self.b2, 1)
+        lay.addLayout(row)
+
+        reg_row = QtWidgets.QHBoxLayout()
+        reg_row.setSpacing(10)
+        reg_lbl = QtWidgets.QLabel("寄存器地址")
+        reg_lbl.setObjectName("dialogField")
         self.reg = QtWidgets.QLineEdit("0x00")
-        self.reg.setMaximumWidth(60)
+        self.reg.setObjectName("regInput")
+        self.reg.setAlignment(QtCore.Qt.AlignCenter)
+        self.reg.setFixedWidth(96)
         self.b3 = QtWidgets.QPushButton("读取头带参数")
-        for w in (self.b1, self.b2, self.reg, self.b3):
-            lay.addWidget(w)
+        self.b3.setObjectName("engAction")
+        self.b3.setMinimumHeight(40)
+        self.b3.setMinimumWidth(148)
+        self.b3.setCursor(QtCore.Qt.PointingHandCursor)
+        reg_row.addWidget(reg_lbl)
+        reg_row.addWidget(self.reg)
+        reg_row.addStretch(1)
+        reg_row.addWidget(self.b3)
+        lay.addLayout(reg_row)
+
         self.b1.clicked.connect(lambda: self.send(encode(self.dev, Cmd.TEST_SIGNAL, b"\x01")))
         # 灯珠恢复用同一条命令的 on=0
         self.b2.clicked.connect(lambda: self.send(encode(self.dev, Cmd.LED_FORCE, bytes([1, 1]))))
@@ -191,10 +224,18 @@ class AdsEngineeringDialog(QtWidgets.QDialog):
         self._timer = QtCore.QTimer(self)
         self._timer.timeout.connect(self._collect)
         layout = QtWidgets.QVBoxLayout(self)
-        layout.addWidget(QtWidgets.QLabel("自检采样约 3 秒并自动退出测试模式。完成后回到主界面重新连接采集。"))
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        hint = QtWidgets.QLabel("自检采样约 3 秒并自动退出测试模式。完成后回到主界面重新连接采集。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
         row = QtWidgets.QHBoxLayout()
+        row.setSpacing(10)
         self.reg = QtWidgets.QLineEdit("0x00")
-        self.reg.setMaximumWidth(80)
+        self.reg.setObjectName("regInput")
+        self.reg.setAlignment(QtCore.Qt.AlignCenter)
+        self.reg.setFixedWidth(96)
         self.read_btn = QtWidgets.QPushButton("读取 ADS1299 寄存器")
         self.test_btn = QtWidgets.QPushButton("采集内部自检波形")
         self.read_btn.clicked.connect(self._read)
@@ -203,6 +244,15 @@ class AdsEngineeringDialog(QtWidgets.QDialog):
             row.addWidget(item)
         layout.addLayout(row)
         self.plot = pg.PlotWidget()
+        self.plot.setBackground("#081522")
+        self.plot.showGrid(x=True, y=True, alpha=0.14)
+        self.plot.getViewBox().setBorder(pg.mkPen("#16324c"))
+        self.plot.setStyleSheet(
+            "PlotWidget{background:#0c1d31;border:1px solid #1d3a56;border-radius:12px;}")
+        for _ax in ("left", "bottom"):
+            axis = self.plot.getAxis(_ax)
+            axis.setPen(pg.mkPen("#2b4a65"))
+            axis.setTextPen(pg.mkPen("#9fb8d0"))
         self.plot.addLegend()
         self.plot.setLabel("left", "ADC 原始码")
         self.plot.setLabel("bottom", "相对时间", units="s")
@@ -233,6 +283,10 @@ class AdsEngineeringDialog(QtWidgets.QDialog):
         for widget in (self.lamp, self.tx, self.code, self.light_btn):
             row.addWidget(widget)
         layout.addLayout(row)
+        for btn in (self.read_btn, self.test_btn, self.write_btn, self.light_btn):
+            btn.setObjectName("engAction")
+            btn.setMinimumHeight(38)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.controls = (self.reg, self.target, self.write_btn, self.lamp,
                          self.tx, self.code, self.light_btn)
         layout.addWidget(self.plot, 1)

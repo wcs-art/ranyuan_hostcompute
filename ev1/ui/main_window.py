@@ -408,6 +408,92 @@ QPushButton#chChip:checked {
     border-color: #2dd4bf;
     color: #b9fff5;
 }
+/* 工具页统一动作按钮：代码徽标 + 左对齐标题 + 右箭头 */
+QPushButton#toolButton {
+    background: #0d2136;
+    border: 1px solid #1d3b57;
+    border-radius: 9px;
+    padding: 0;
+    color: transparent;
+}
+QPushButton#toolButton:hover {
+    background: #12304a;
+    border-color: #2dd4bf;
+}
+QPushButton#toolButton:pressed {
+    background: #0c3540;
+    border-color: #1db5ad;
+}
+QPushButton#toolButton:focus { border-color: #2dd4bf; }
+QPushButton#toolButton:disabled {
+    background: #0a1624;
+    border-color: #16283a;
+}
+QLabel#toolCode {
+    color: #7df3e7;
+    background: rgba(45, 212, 191, 0.12);
+    border: 1px solid rgba(45, 212, 191, 0.32);
+    border-radius: 6px;
+    font-size: 7.8pt;
+    font-weight: 700;
+    padding: 0 6px;
+}
+QLabel#toolLabel {
+    color: #d7e8f8;
+    font-size: 9pt;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#toolArrow {
+    color: #5f82a1;
+    font-size: 12pt;
+    font-weight: 700;
+    background: transparent;
+}
+/* 独立弹窗（F4 工程测试 / F5 参数等）：深色窗口底 + 与主界面一致的卡片与动作按钮 */
+QWidget#dialogWindow { background: #07111f; }
+QLabel#dialogHint {
+    color: #8fa9c2;
+    font-size: 8.5pt;
+    font-weight: 400;
+    background: transparent;
+}
+QLabel#dialogField {
+    color: #9fb8d0;
+    font-size: 8.5pt;
+    font-weight: 400;
+    background: transparent;
+}
+QLineEdit#regInput {
+    min-height: 30px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-weight: 600;
+}
+QPushButton#engAction {
+    min-height: 40px;
+    padding: 0 16px;
+    background: #0d2136;
+    border: 1px solid #1d3b57;
+    border-radius: 9px;
+    color: #d7e8f8;
+    font-weight: 600;
+}
+QPushButton#engAction:hover {
+    background: #12304a;
+    border-color: #2dd4bf;
+    color: #f2fdff;
+}
+QPushButton#engAction:pressed {
+    background: #0c3540;
+    border-color: #1db5ad;
+}
+QPushButton#engAction:disabled {
+    background: #0a1624;
+    border-color: #16283a;
+    color: #4d657c;
+}
 QSlider#winSlider::groove:horizontal {
     height: 4px;
     background: #22384f;
@@ -762,6 +848,22 @@ class _SignalDots(QtWidgets.QWidget):
         p.end()
 
 
+def _apply_dark_window(win):
+    """把弹窗的 Windows 原生标题栏切到深色（仅外观，失败时静默保持系统默认）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE（Win10 2004+ / 旧版）
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    ctypes.c_void_p(int(win.winId())), ctypes.c_uint(attr),
+                    ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:  # noqa: BLE001 - 纯视觉增强，任何异常都不影响窗口功能
+        pass
+
+
 class ClassicMainWindow(QtWidgets.QMainWindow):
     def __init__(self, protocol=None, baud=None):
         super().__init__()
@@ -938,7 +1040,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_win_val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.lbl_win_val.setMinimumWidth(34)
         win_row = QtWidgets.QHBoxLayout()
+        win_row.setContentsMargins(0, 8, 0, 0)
         win_row.setSpacing(8)
+        self.sld_win.setMinimumHeight(24)
         win_row.addWidget(QtWidgets.QLabel("时间窗口"))
         win_row.addWidget(self.sld_win, 1)
         win_row.addWidget(self.lbl_win_val)
@@ -1022,15 +1126,47 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         v.addWidget(self.btn_old)
         box.addStretch(1)
 
+        def _decorate_tool_button(btn, code, shown=""):
+            """工具页按钮统一外观：左侧代码徽标 + 标题 + 右箭头（只改样式，不改点击逻辑）。"""
+            orig = btn.text()
+            btn.setText("")
+            btn.setAccessibleName(orig)
+            btn.setObjectName("toolButton")
+            btn.setMinimumHeight(40)
+            btn.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
+                              QtWidgets.QSizePolicy.Fixed)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+            lay = QtWidgets.QHBoxLayout(btn)
+            lay.setContentsMargins(10, 3, 10, 3)
+            lay.setSpacing(10)
+            chip = QtWidgets.QLabel(code)
+            chip.setObjectName("toolCode")
+            chip.setAlignment(QtCore.Qt.AlignCenter)
+            chip.setFixedHeight(22)
+            chip.setMinimumWidth(36)
+            lay.addWidget(chip)
+            name = QtWidgets.QLabel(shown or btn.text())
+            name.setObjectName("toolLabel")
+            lay.addWidget(name, 1)
+            arrow = QtWidgets.QLabel("›")
+            arrow.setObjectName("toolArrow")
+            arrow.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            lay.addWidget(arrow)
+            for lab in (chip, name, arrow):
+                lab.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+            return btn
+
         # ===================== 页4: 工具 =====================
         box = _new_tab("工具")
         v = _card(box, "质量·映射·电量 (S3/S4/H6)")
         _adopt(self.mon.btn_verify, v)
+        _decorate_tool_button(self.mon.btn_verify, "✓", "离线自检")
         for label, fn in [("S3 质量判定自检", self.check_quality),
                           ("S4 打开通道映射", self.open_map),
                           ("H6 读取电量", self.read_battery)]:
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
+            _decorate_tool_button(b, label.split(" ", 1)[0], label.split(" ", 1)[1])
             v.addWidget(b)
 
         v = _card(box, "多设备·LSL (S7)")
@@ -1038,6 +1174,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                           ("S7 时钟偏移判定", self.check_sync)]:
             b = QtWidgets.QPushButton(label)
             b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
+            _decorate_tool_button(b, label.split(" ", 1)[0], label.split(" ", 1)[1])
             v.addWidget(b)
 
         v = _card(box, "工程·同步·验收 (F4/F8/§十四)")
@@ -1054,6 +1191,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 b.clicked.connect(self.sync_pulse)
             else:
                 b.clicked.connect(lambda _=False, f=fn, l=label: self._run(l, f))
+            code, _, shown = label.partition(" ")
+            _decorate_tool_button(b, "§14" if code == "§十四" else code, shown)
             v.addWidget(b)
         box.addStretch(1)
 
@@ -1291,8 +1430,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_conn_state = QtWidgets.QLabel("未连接")
         self.lbl_conn_state.setObjectName("stripState")
         strip_lay.addWidget(self.lbl_conn_state)
-        self._sig_dots = _SignalDots()
-        strip_lay.addWidget(self._sig_dots)
         strip_lay.addStretch(1)
         sep = QtWidgets.QFrame()
         sep.setObjectName("stripSep")
@@ -1304,18 +1441,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_health.setObjectName("stripHealth")
         strip_lay.addWidget(self.lbl_health)
         strip_box.addLayout(strip_lay)
-        dev_row = QtWidgets.QHBoxLayout()
-        dev_row.setSpacing(6)
-        dev_row.addSpacing(2)
-        dev_row.addWidget(_CapsuleIcon())
-        self.lbl_dev_name = QtWidgets.QLabel("设备：--")
-        self.lbl_dev_name.setObjectName("stripSub")
-        self.lbl_dev_fw = QtWidgets.QLabel("固件 --")
-        self.lbl_dev_fw.setObjectName("stripSub")
-        dev_row.addWidget(self.lbl_dev_name)
-        dev_row.addWidget(self.lbl_dev_fw)
-        dev_row.addStretch(1)
-        strip_box.addLayout(dev_row)
         self.device_strip.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                                         QtWidgets.QSizePolicy.Fixed)
         display_col.addWidget(self.device_strip)
@@ -1437,7 +1562,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         hl = QtWidgets.QHBoxLayout(hdr)
         hl.setContentsMargins(16, 8, 16, 8); hl.setSpacing(10)
         hl.addWidget(_PulseLogo(hdr))
-        title = QtWidgets.QLabel("睡眠监测工作站"); title.setObjectName("headerTitle")
+        title = QtWidgets.QLabel("燃元科技EV1阶段上位机"); title.setObjectName("headerTitle")
         sub = QtWidgets.QLabel("EEG + fNIRS"); sub.setObjectName("headerSubtitle")
         hl.addWidget(title)
         hl.addWidget(sub, 0, QtCore.Qt.AlignBottom)
@@ -1533,7 +1658,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         connected = self.source is not None
         err = bool(getattr(self, "_link_error", None))
         self._plug_icon.set_on(connected and not err)
-        self._sig_dots.set_active(connected and not err)
         if err:
             state, tone = "异常", "err"
         elif connected:
@@ -1542,11 +1666,6 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             state, tone = "未连接", "idle"
         self.lbl_conn_state.setText(state)
         self._set_tone(self.lbl_conn_state, tone)
-        recv = int(getattr(mon, "_recv", 0) or 0)
-        did = int(getattr(mon, "_device_id", 1) or 1)
-        self.lbl_dev_name.setText(
-            f"设备：EEG-fNIRS-{did:02d}" if connected and recv > 0 else "设备：--")
-        self.lbl_dev_fw.setText("固件 --")
         if err:
             health, htone = "异常", "err"
         elif connected and recv > 0:
@@ -3047,6 +3166,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
             dialog = AdsEngineeringDialog(com, baud, report, self)
             dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            _apply_dark_window(dialog)
             dialog.open()
             return "已打开 ADS1299 串口工程测试"
 
@@ -3058,8 +3178,17 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self._say(f"[FAIL] 工程测试命令: {e}", False)
                 self.statusBar().showMessage(f"工程测试命令失败: {e}")
 
-        w = QtWidgets.QWidget(); w.setWindowTitle("工程测试")
-        lay = QtWidgets.QVBoxLayout(w); lay.addWidget(TestPanel(send=_send)); w.show()
+        w = QtWidgets.QWidget()
+        w.setObjectName("dialogWindow")
+        w.setWindowTitle("F4 工程测试 · 头带")
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(0)
+        lay.addWidget(TestPanel(send=_send))
+        w.setMinimumSize(520, 0)
+        w.resize(560, 236)
+        _apply_dark_window(w)
+        w.show()
         self._wins.append(w); return "工程测试已打开（命令走当前链路）"
     def open_acquisition_config(self):
         import contract
@@ -3079,6 +3208,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
 
         dialog = AcquisitionConfigDialog(com, baud, report, self)
         dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        _apply_dark_window(dialog)
         dialog.open()
         return "已打开 F5 串口参数窗口"
 

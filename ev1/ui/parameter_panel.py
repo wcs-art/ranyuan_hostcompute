@@ -95,6 +95,7 @@ def _run_f5(com, baud, requested=None):
 class AcquisitionConfigDialog(QtWidgets.QDialog):
     def __init__(self, com, baud, report, parent=None):
         super().__init__(parent)
+        self.setObjectName("dialogWindow")
         self.setWindowTitle(f"F5 采集参数 · {com}")
         self.resize(690, 510)
         self.com, self.baud, self.report = com, baud, report
@@ -105,6 +106,8 @@ class AcquisitionConfigDialog(QtWidgets.QDialog):
         self._applying = False
         config = contract.load_run_config()
         form = QtWidgets.QFormLayout(self)
+        form.setContentsMargins(16, 16, 16, 16)
+        form.setSpacing(10)
         self.rate = QtWidgets.QComboBox()
         self.rate.addItems(["250", "500", "1000"])
         self.rate.setCurrentText(str(int(config.get("eeg_rate_hz") or 1000)))
@@ -142,8 +145,13 @@ class AcquisitionConfigDialog(QtWidgets.QDialog):
         form.addRow(QtWidgets.QLabel("四板 v04 支持 250 / 500 / 1000 SPS，默认 1000。低速档需新版 CFG 固件。"))
         form.addRow(QtWidgets.QLabel("LED 验证会短时点亮光源，请在台架上操作。"))
         actions = QtWidgets.QHBoxLayout()
+        actions.setSpacing(10)
         self.read_btn = QtWidgets.QPushButton("回读设备 EEG 参数")
         self.apply_btn = QtWidgets.QPushButton("应用、回读并保存")
+        for btn in (self.read_btn, self.apply_btn):
+            btn.setObjectName("engAction")
+            btn.setMinimumHeight(38)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.read_btn.clicked.connect(lambda: self._start(False))
         self.apply_btn.clicked.connect(lambda: self._start(True))
         actions.addWidget(self.read_btn)
