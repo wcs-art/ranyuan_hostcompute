@@ -51,7 +51,7 @@ def test_copy_all_puts_full_log_on_clipboard(win, app):
 
 
 def test_bottom_area_can_be_dragged_taller(win):
-    root = win.centralWidget().layout().itemAt(0).widget()
+    root = win.centralWidget().layout().itemAt(1).widget()  # item 0 is the status header
     assert isinstance(root, QtWidgets.QSplitter)
     assert root.orientation() == QtCore.Qt.Vertical
     assert root.count() == 2

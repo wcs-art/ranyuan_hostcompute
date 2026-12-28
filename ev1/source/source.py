@@ -82,6 +82,10 @@ class Source:
     def poll_frames(self) -> list[dict]:
         raise NotImplementedError
 
+    def stats(self) -> dict:
+        """链路统计；纯离线/模拟来源没有底层收发器时返回空字典。"""
+        return {}
+
 
 # --------------------------------------------------------------------------
 # UDP 定点续传：帧序号缺口 -> NACK -> 按序补回

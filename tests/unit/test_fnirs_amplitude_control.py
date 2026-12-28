@@ -124,3 +124,15 @@ def test_eeg_scale_steps_follow_table(mon):
         assert mon.eeg_scale == pytest.approx(want)
     mon.cmb_scale.setCurrentIndex(0)
     assert mon.eeg_scale_auto is True
+
+
+def test_adc_and_concentration_have_different_scale_floors(mon):
+    mon.fnirs_version = 4
+    plot = mon.plots[mon.n_eeg]
+    y = np.linspace(-0.012, 0.014, 300)
+    mon._fit_y(plot, mon.n_eeg, y)
+    lo, hi = plot.getViewBox().viewRange()[1]
+    assert lo <= y.min() and hi >= y.max() and hi - lo < 0.04
+    mon.btn_wave_view.setChecked(True)
+    mon._fit_y(plot, mon.n_eeg, np.full(300, 244500.0))
+    assert plot.getViewBox().viewRange()[1] == pytest.approx([244490., 244510.])

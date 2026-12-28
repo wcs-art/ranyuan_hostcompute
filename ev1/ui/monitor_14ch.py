@@ -452,6 +452,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         # 每个通道是否真的收到过数据。文本链路只有 1 列时, 其余通道是补 0 的,
         # 若照画就会得到一条贴 0 的假平线, 现场会当成"信号一直是 0"。
         self._ch_ok = [False]*self.n_total
+        self._reset_runtime()
         self._t_rx = None            # 最近一次收到帧的时刻, 用于判断"停发"
         # CSV 的 timestamp_s 必须是**采样时刻**，不是写盘挂钟。
         # 40 ms 定时器一拍取多帧时, 写盘时刻会挤在 1 ms 内, 采样率反推错 2~4.5 倍。
@@ -534,7 +535,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             "底层收包次数见左下角链路行的“链路包”。")
         # S3: 各通道信号质量的实时显示(此前只在内存里算, 从没画到界面上)
         self.lbl_quality = QtWidgets.QLabel("通道质量 --")
-        self.lbl_quality.setStyleSheet("color:#888")
+        self.lbl_quality.setStyleSheet("color:#a9c2d8; font-size:8.6pt;")
         self.btn_verify = QtWidgets.QPushButton("离线自检")
         self.btn_verify.clicked.connect(self._open_verify)
         for w in (self.btn_pause, self.cmb_fnirs, self.btn_wave_view,
@@ -571,9 +572,11 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                      if _derive_default_params().input_mode == "dod_direct"
                      else "760/850nm 双波长光强解算")
         self.lbl_fnirs_legend = QtWidgets.QLabel(
-            "fNIRS: ΔHbO2=带氧血红蛋白(脑活动↑) | ΔHbR=脱氧血红蛋白(脑活动↓) "
-            f"| {_mode_txt} | Δ=相对基线变化量, 单位 µM")
-        self.lbl_fnirs_legend.setStyleSheet("color:#666")
+            '<span style="color:#cbd9e6">ΔHbO2</span> 带氧血红蛋白（脑活动↑）'
+            '<br><span style="color:#cbd9e6">ΔHbR</span> 脱氧血红蛋白（脑活动↓）'
+            f'<br><span style="color:#cbd9e6">{_mode_txt}</span>'
+            '<br><span style="color:#cbd9e6">Δ</span> 相对基线变化量，单位 µM')
+        self.lbl_fnirs_legend.setStyleSheet("color:#8fa9c2; font-size:8.4pt;")
         self.lbl_fnirs_legend.setToolTip(
             "ΔHbO2 与 ΔHbR 由两路字段经 MBLL 联立方程解出，两者相加是 ΔHbT。\n"
             + ("当前为用户指定直算：ΔOD≈(I0-I)/|I0|，允许负值、不取 log10；\n"
@@ -949,6 +952,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             return
         self.wave_view = v
         self.fnirs_unit = "ADC码" if v else "µM"
+        self._overlay_fnirs_range = (-10., 10.) if v else (-0.01, 0.01)
+        self._overlay_fnirs_vb.setYRange(*self._overlay_fnirs_range, padding=0)
+        self._fit_new_units = True
         self._set_fnirs_combo_items()
         self.btn_wave_view.setText("图谱: 波长1/波长2" if v else "图谱: ΔHbO2/ΔHbR")
         self.buf_hbo[:] = np.nan
@@ -970,9 +976,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         base = getattr(self, "_fnirs_legend_base", "")
         if self.wave_view:
             self.lbl_fnirs_legend.setText(
-                "fNIRS: 原始码·波长1 / 原始码·波长2（最初的两路显示） "
-                "| 下位机两列原值，单位 ADC码，非 Hb 浓度 | "
-                "下拉框来回切两路；取消勾选恢复 ΔHbO2/ΔHbR")
+                '<span style="color:#cbd9e6">原始码·波长1 / 原始码·波长2</span>（最初的两路显示）'
+                '<br>下位机两列原值，单位 ADC码，非 Hb 浓度'
+                '<br>可切换两路原始码，或选择 ΔHbO2/ΔHbR 恢复浓度图')
         else:
             self.lbl_fnirs_legend.setText(base)
 
@@ -2130,6 +2136,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         except Exception:
             # 失败必须可见：静默返回 None 会让界面看起来正常、数据却是错的。
             self.n_derive_error = getattr(self, "n_derive_error", 0) + 1
+            if getattr(self, "runlog", None) and (self.n_derive_error == 1 or self.n_derive_error % 100 == 0):
+                import traceback
+                self.runlog.write("浓度解算异常", 次数=self.n_derive_error, 栈=traceback.format_exc())
             return None
 
     def fnirs_state(self) -> str:
@@ -2291,12 +2300,6 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             # 只有真带了字段却解不出（NaN/Inf/非正光强）才算一次失败。
             if not placeholder.all() and not self._light_valid.any():
                 self.n_rawpair_invalid += 1
-            active = values[ch_mask]
-            finite = active[np.isfinite(active)]
-            fitted = self._fit_overlay_range(finite, 20.0) if finite.size else None
-            if fitted is not None:
-                self._overlay_fnirs_range = fitted
-                self._overlay_fnirs_vb.setYRange(*fitted, padding=0)
         # 采样时刻：设备单调毫秒 > 设备绝对毫秒 > 本地等间隔合成。
         # 设备复位会让单调毫秒跳变，回退到合成时间，绝不在 CSV 里留下倒退的时间轴。
         self._t_synth += 1.0 / max(1.0, float(self.fs_eeg))
@@ -2377,11 +2380,14 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._n_eeg += gap
         start = self._n_eeg % size
         self.buf_eeg = self._eeg_ring[:, start:start + size]
-        if self.wave_view and firmware_fnirs:
-            # dc9909c 旧路径（现场测试视图）：两列原始字段直接进 hbo/hbr 缓冲，
-            # 下拉框显示"原始码·波长1/波长2"，单位 ADC码。不写 CSV 浓度列。
-            # _fw_fnirs_latest 只在真实字段帧更新，占位帧自然保持上一份真实读数。
-            latest = self._fw_fnirs_latest
+        if self.wave_view:
+            # 固件占位槽保持最近读数。其他来源只显示真实双波长字段，不能把浓度标成 ADC。
+            if firmware_fnirs:
+                latest = self._fw_fnirs_latest
+            elif raw is not None and len(raw) == 2 * N_FNIRS:
+                latest = np.asarray(raw, dtype=float).reshape(N_FNIRS, 2)
+            else:
+                latest = np.full((N_FNIRS, 2), np.nan)
             hbo = latest[:, 0].tolist()
             hbr = latest[:, 1].tolist()
             self._last_od = None
@@ -2448,8 +2454,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         # 原始码视图下 buf_hbo/buf_hbr 装的是波长1/波长2 的 ADC 码，不是浓度；
         # 这两个缓冲照常驱动波形显示，但绝不能进 CSV 的 hbo_/hbr_ 列 ——
         # 否则文件里"浓度"列全是原始码，看着像真解算结果(文档 §1/§3.6)。
-        csv_hbo = None if (self.wave_view and firmware_fnirs) else hbo
-        csv_hbr = None if (self.wave_view and firmware_fnirs) else hbr
+        csv_hbo = None if self.wave_view else hbo
+        csv_hbr = None if self.wave_view else hbr
         self._rec_row(seq, eeg_uv, csv_hbo, csv_hbr, acc_xyz, gyro_xyz,
                       raw=raw, battery=battery,
                       ts_abs_ms=ts_abs_ms, event_type=event_type, event_ts=event_ts,
@@ -2545,6 +2551,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 self._quality_err_n = getattr(self, "_quality_err_n", 0) + 1
                 self._quality_error = (f"质量计算异常 x{self._quality_err_n}: "
                                        f"{type(e).__name__}: {e}")
+                # 界面不再渲染这行红字，但失败必须留痕：首次及每 100 次打到 stderr
+                if self._quality_err_n == 1 or self._quality_err_n % 100 == 0:
+                    print(f"[质量计算异常] {self._quality_error}", file=sys.stderr)
             self._refresh_status()
 
     def _window_loss_rate(self):
@@ -2645,9 +2654,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 flags[i] = fnirs_grade_against_reference(valid, self._fnirs_quality_reference[i])
         return flags
 
-    _Q_COLOR = {"好": "#2e7d32", "接触差": "#e08a00", "坏道": "#c62828",
-                "中": "#b35b00", "差": "#c62828",
-                "正常": "#2e7d32", "饱和": "#e08a00", "暗噪声": "#1565c0", "异常": "#c62828"}
+    _Q_COLOR = {"好": "#34d399", "接触差": "#fbbf24", "坏道": "#f87171",
+                "中": "#fbbf24", "差": "#f87171",
+                "正常": "#34d399", "饱和": "#fbbf24", "暗噪声": "#60a5fa", "异常": "#f87171"}
 
     def _refresh_quality(self):
         """把各通道信号质量显示出来（EEG 坏道、fNIRS 暗噪声/饱和）。"""
@@ -2659,18 +2668,20 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         c = self._Q_COLOR
 
         def seg(name, st):
-            return f'<span style="color:{c.get(st, "#555")}">{name} {st}</span>'
+            return f'<span style="color:{c.get(st, "#8fa9c2")}">{name}&nbsp;{st}</span>'
 
-        eeg = " ".join(seg(self.eeg_names[i] if i < len(self.eeg_names) else f"EEG{i+1}", s)
-                       for i, s in enumerate(self.eeg_quality))
-        fs = " ".join(seg(f"CH{i + 1}", s) for i, s in enumerate(self.fnirs_quality_grades()))
+        eeg = "&nbsp;&nbsp;".join(
+            seg(self.eeg_names[i] if i < len(self.eeg_names) else f"EEG{i + 1}", s)
+            for i, s in enumerate(self.eeg_quality))
+        fs = [seg(f"CH{i + 1}", s) for i, s in enumerate(self.fnirs_quality_grades())]
         self.lbl_quality.setToolTip(
             "EEG：固件报脱落或饱和时显示差。fNIRS：与本次采集开始的光强比较，"
             "开始时请保持正常佩戴或台架光路无遮挡。样本不足时显示中。")
-        line = f"<b>EEG</b> {eeg} &nbsp;|&nbsp; <b>fNIRS</b> {fs}"
-        if self._quality_error:
-            self.lbl_quality.setText(line + f"<br><span style='color:#c62828'>{self._quality_error}</span>")
-            return
+        indent = '<b style="color:#0c1d31">fNIRS</b>&nbsp;&nbsp;'
+        line = (f'<b style="color:#8fa9c2">EEG</b>&nbsp;&nbsp;{eeg}'
+                f'<br><b style="color:#8fa9c2">fNIRS</b>&nbsp;&nbsp;{"&nbsp;&nbsp;".join(fs[:5])}'
+                f'<br>{indent}{"&nbsp;&nbsp;".join(fs[5:])}')
+        # 质量计算异常只在后台留痕（stderr + _quality_err_n），不在界面标签上显示红字
         # S3: 暗噪声基线（每通道中位光强）。未标定时显示原始码值并明确
         # CSV intensity 留空；已标定时才显示 lux 换算结果和真实系数。
         if self._fnirs_levels:
@@ -2740,6 +2751,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         for curve in self._overlay_curves:
             curve.setData([], [])
         self._reset_overlay_scale()
+        self._fit_new_units = True
         self._seq_last = -1
         self._lost = 0
         self._recv = 0
@@ -2758,6 +2770,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._fs_snapped = False      # 换源后重新按实测帧率校准
         self._eeg_scales.fill(0)
         self._ch_ok = [False]*self.n_total     # 换源后重新判定哪些通道有数据
+        self._reset_runtime()
         self._t_rx = None
         self.eeg_quality = ["--"] * self.n_eeg
         self.fnirs_quality = ["--"] * N_FNIRS
@@ -2829,6 +2842,23 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             return 0.0
         return (len(times) - 1) / (times[-1] - times[0])
 
+    def _reset_runtime(self):
+        self.run_seconds = 0.0
+        self._last_batch_at = None
+
+    def receiving_frames(self):
+        return self._last_batch_at is not None and time.monotonic() - self._last_batch_at <= 2.0
+
+    def _count_runtime(self, now):
+        # 仅在成功处理数据时累计，与暂停绘图、录制和系统对时无关。
+        if self._last_batch_at is not None:
+            elapsed = now - self._last_batch_at
+            if 0 < elapsed <= 2.0:
+                self.run_seconds += elapsed
+        self._last_batch_at = now
+        if getattr(self, "runlog", None):
+            self.runlog.batch(now)
+
     def _take_frames(self):
         """Keep the live link drained even while the plot is visually paused."""
         if self._receiver is None:
@@ -2838,10 +2868,16 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             for fr in batch:
                 self.push_frame(*fr) if isinstance(fr, tuple) else self.push_frame(**fr)
             self._flush_filtered_file()
+            if len(batch):
+                self._count_runtime(time.monotonic())
             if len(batch) > self._ui_max_batch:
                 self._ui_max_batch = len(batch)
         except Exception as e:
             self._tick_errors = getattr(self, "_tick_errors", 0) + 1
+            if getattr(self, "runlog", None) and (self._tick_errors == 1 or self._tick_errors % 100 == 0):
+                import traceback
+                self.runlog.write("帧处理异常", 次数=self._tick_errors, 序号=self._seq_last,
+                                  栈=traceback.format_exc())
             if self._tick_errors in (1, 100, 1000):
                 self.lbl.setText(f"⚠ 帧处理异常 x{self._tick_errors}: "
                                  f"{type(e).__name__}: {e}")
@@ -2953,6 +2989,12 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                            or now >= getattr(self, '_scale_next', 0))
         if self._scale_due:
             self._scale_key, self._scale_next = key, now + 0.16
+        if overlay and getattr(self, "_fit_new_units", False) and seg_f is not None:
+            fitted = self._fit_overlay_range(seg_f, 20.0 if self.wave_view else 0.002)
+            if fitted is not None:
+                self._overlay_fnirs_range = fitted
+                self._overlay_fnirs_vb.setYRange(*fitted, padding=0)
+                self._fit_new_units = False
         if self._scale_due and seg_e is not None and self.eeg_scale_auto and not overlay:
             view = seg_e if compare is None else np.hstack((seg_e, compare))
             base = view
@@ -3202,7 +3244,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 rs = self._robust_span(y)
                 finite = np.asarray(y)[np.isfinite(y)]
                 mid = rs[0] if rs is not None else (float(np.median(finite)) if finite.size else 0.0)
-                half = max(rs[1] * 1.1 if rs is not None else 0.0, 10.0)
+                # ADC 码和 µM 不能共用 ±10 下限，否则微小浓度变化不足一个像素。
+                floor = 10.0 if self.wave_view else 0.001
+                half = max(rs[1] * 1.1 if rs is not None else 0.0, floor)
                 plot.setYRange(mid - half, mid + half, padding=0)
             else:
                 plot.setYRange(-self.fnirs_scale, self.fnirs_scale, padding=0)

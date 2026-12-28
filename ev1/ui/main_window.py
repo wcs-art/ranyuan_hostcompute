@@ -4,6 +4,7 @@ import datetime, re, sys, time, threading
 import numpy as np
 from PyQt5 import QtWidgets, QtCore, QtGui
 
+from longtest_log import RunLog, export_session, root_dir, hms
 import contract  # 电量回包诊断文案唯一出处
 from monitor_14ch import REC_IDLE, REC_RUNNING, REC_DONE  # 记录三态唯一出处
 
@@ -865,7 +866,7 @@ def _apply_dark_window(win):
 
 
 class ClassicMainWindow(QtWidgets.QMainWindow):
-    def __init__(self, protocol=None, baud=None):
+    def __init__(self, protocol=None, baud=None, runlog=None):
         super().__init__()
         # 构建标记：重启后看标题栏即可确认跑的是不是新代码（改源码不会影响
         # 已启动的进程，也不会更新 dist 里旧 exe；看到这个标记才说明重载成功）。
@@ -915,7 +916,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         cw = QtWidgets.QWidget(); self.setCentralWidget(cw)
         # ---- 左: 波形区 ----
         from monitor_14ch import Monitor14
+        self.runlog = runlog
         self.mon = Monitor14()
+        self.mon.runlog = runlog
         self.mon.setWindowFlags(QtCore.Qt.Widget)
         self.mon.btn_export.hide()  # S2: 上面内嵌条的导出隐藏, 统一用底部导出 (格式+目录自选)
         self.mon.btn_record.hide()  # S2: 上面内嵌条的记录隐藏, 统一用底部记录 (单窗调试时仍可用)
@@ -1012,18 +1015,21 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.cmb_fnirs.currentIndexChanged.connect(self.mon._set_fnirs_metric)
         self.mon.cmb_fnirs.currentIndexChanged.connect(self.cmb_fnirs.setCurrentIndex)
         self.cmb_fnirs.hide()  # 旧下拉框仅保留兼容同步；界面改用分段按钮
-        metric_row = QtWidgets.QHBoxLayout()
+        metric_row = QtWidgets.QGridLayout()
         metric_row.setSpacing(6)
         self._metric_group = QtWidgets.QButtonGroup(self)
         self._metric_group.setExclusive(True)
         self._metric_btns = []
-        for i in range(2):
-            b = QtWidgets.QPushButton(self.cmb_fnirs.itemText(i))
+        for i, label in enumerate(("ΔHbO2", "ΔHbR", "原始波长1", "原始波长2")):
+            b = QtWidgets.QPushButton(label)
+            if i >= 2:
+                b.setToolTip("显示设备原始 ADC 码。切换浓度与原始码会清空光学曲线并重建基线。"
+                             "原始码模式下 CSV 保留原始码，OD 和浓度列留空。")
             b.setObjectName("segButton")
             b.setCheckable(True)
             self._metric_group.addButton(b, i)
             b.clicked.connect(lambda _=False, k=i: self._on_metric_clicked(k))
-            metric_row.addWidget(b, 1)
+            metric_row.addWidget(b, i // 2, i % 2)
             self._metric_btns.append(b)
         self._metric_btns[0].setChecked(True)
         self.mon.cmb_fnirs.currentIndexChanged.connect(self._sync_metric_buttons)
@@ -1051,7 +1057,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.mon.cmb_win.currentIndexChanged.connect(self._sync_window_choice)
         self._sync_window_choice(self.sld_win.value())
 
-        _adopt(self.mon.btn_wave_view, v)
+        self.mon.btn_wave_view.hide()  # 上方四个按钮共用原有图谱切换逻辑
         v.addWidget(QtWidgets.QLabel("EEG 量程"))
         _adopt(self.mon.cmb_scale, v)
         v.addWidget(QtWidgets.QLabel("fNIRS 量程"))
@@ -1207,6 +1213,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         bl.setSpacing(10)
         # 日志：完整原文、自动折行、可选中复制；高度随底部区域拖动变化。
         self.log = _SelectableLog(self._open_log_dialog)
+        if runlog:
+            self.log.setMaximumBlockCount(5000)  # 全量写盘，限制界面内存
         self.log.setMinimumHeight(84)
         self.log.setContextMenuPolicy(QtCore.Qt.ActionsContextMenu)
         act_copy_sel = QtWidgets.QAction("复制选中", self.log)
@@ -1223,6 +1231,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.btn_log_detail = QtWidgets.QPushButton("详细日志")
         self.btn_log_detail.clicked.connect(self._open_log_dialog)
         log_head.addWidget(self.btn_log_detail)
+        self.btn_longtest = QtWidgets.QPushButton("导出长测日志")
+        self.btn_longtest.clicked.connect(self._export_longtest)
+        log_head.addWidget(self.btn_longtest)
         log_head.addStretch(1)
         log_col.addLayout(log_head)
         log_col.addWidget(self.log)
@@ -1570,9 +1581,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self.lbl_hdr_link = self._make_pill("slate", 104)
         self.lbl_hdr_rate = self._make_pill("cyan", 138)
         self.lbl_hdr_bat = self._make_pill("amber", 108)
+        self.lbl_hdr_run = self._make_pill("green", 168)
+        self.lbl_hdr_run.setToolTip("从首批有效数据开始累计，超过 2 秒的收帧间隔不计。重新连接开始新会话。")
         self.lbl_hdr_dur = self._make_pill("gold", 168)
         for w in (self.lbl_hdr_link, self.lbl_hdr_rate,
-                  self.lbl_hdr_bat, self.lbl_hdr_dur):
+                  self.lbl_hdr_bat, self.lbl_hdr_run, self.lbl_hdr_dur):
             hl.addWidget(w)
         self.lbl_hdr_clock = QtWidgets.QLabel("")
         self.lbl_hdr_clock.setObjectName("headerClock")
@@ -1638,6 +1651,17 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self._hdr_rec_active = True
         else:
             self._hdr_rec_active = False
+        if self.runlog:
+            self.runlog.tick(mon)
+            self.lbl_hdr_run.setToolTip(
+                f"超过 2 秒未收帧即分段。最长连续 {hms(self.runlog.longest)}，"
+                f"中断 {self.runlog.gaps} 次。日志 {self.runlog.path}")
+            if self.runlog.error:
+                self.btn_longtest.setText("日志写入异常")
+                self.btn_longtest.setToolTip(self.runlog.error)
+        self._set_pill(self.lbl_hdr_run,
+                       f"● 正常运行 {self._fmt_hms(mon.run_seconds)}",
+                       "green" if connected and mon.receiving_frames() else "slate")
         self._set_pill(self.lbl_hdr_dur,
                        f"● 记录时长 {self._fmt_hms(self._hdr_rec_last)}", "gold")
         self.lbl_hdr_clock.setText(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -1668,7 +1692,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._set_tone(self.lbl_conn_state, tone)
         if err:
             health, htone = "异常", "err"
-        elif connected and recv > 0:
+        elif connected and self.mon._recv > 0:
             health, htone = "正常", "ok"
         elif connected:
             health, htone = "等待数据", "warn"
@@ -1919,6 +1943,9 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             if drain:
                 self.mon._take_frames()
             self._drain_wifi_events()
+            if self.runlog:
+                self.runlog.end(self.mon)
+            self._say(f"[运行] 本次正常运行 {self._fmt_hms(self.mon.run_seconds)}")
         self.source = None
         self._last_sync_event = None
         self._sync_serial_device({})
@@ -1999,6 +2026,10 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         if hasattr(src, "enable_background_decode"):
             src.enable_background_decode()
         self.mon.attach_receiver(src)
+        if self.runlog:
+            self.runlog.begin(来源=getattr(src, "kind", ""), 类型=self.cmb_src.currentText(),
+                              端口=self.cmb_com.currentText(), 波特率=self.cmb_baud.currentText(),
+                              协议=self.cmb_frame.currentText(), 采样率=self.mon.fs_eeg)
         self._set_paused(False)  # 新会话不能继承上次的暂停状态
         kind = getattr(src, "kind", "")
         title = self._base_title
@@ -2190,6 +2221,12 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         fps = st.get("fps", 0.0)
         idle = st.get("idle_s")
         err = st.get("error")
+        if self.runlog:
+            issue = str(err or ("数据包停滞" if st.get("stall_s") else ""))
+            if issue != self.runlog.link_error:
+                self.runlog.link_error = issue
+                self.runlog.write("链路异常" if issue else "链路告警解除", 原因=issue,
+                                  阶段=st.get("phase"), 包数=pkts, 帧数=frames)
         link = st.get("link", "?")
         extra = ""
         if link == "tcp-client":
@@ -2457,6 +2494,32 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _export_longtest(self):
+        journal = self.runlog
+        root = journal.path.parent if journal else root_dir()
+        paths = sorted((p.parent for p in root.glob("*/events.jsonl")), reverse=True)
+        if not paths:
+            QtWidgets.QMessageBox.warning(self, "长测日志", "没有找到长测记录")
+            return
+        names = [p.name + ("（本次运行）" if journal and p == journal.path else "") for p in paths]
+        choice, ok = QtWidgets.QInputDialog.getItem(self, "导出长测日志", "选择启动日期和时间", names, 0, False)
+        if not ok:
+            return
+        path = paths[names.index(choice)]
+        dest, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "保存长测日志", str(root / (path.name + ".zip")), "ZIP (*.zip)",
+            options=QtWidgets.QFileDialog.DontUseNativeDialog)
+        if not dest:
+            return
+        try:
+            live = journal and path == journal.path
+            if live:
+                journal.snapshot("导出快照", self.mon)
+            export_session(path, dest, live)
+            self._say(f"[长测] 已导出 {dest}")
+        except Exception as exc:
+            self._say(f"[长测] 导出失败 {exc}", False)
+
     def _copy_all_log(self, target=None):
         """把完整日志放进剪贴板；不截断、不改写原文。"""
         widget = target if target is not None else self.log
@@ -2492,6 +2555,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
     def _say(self, text, ok=True):
         """追加一行完整原文；保留原来的成功绿/失败红区分。"""
         text = str(text)
+        if self.runlog:
+            self.runlog.write("日志" if ok else "告警", 内容=text)
         cur = self.log.textCursor()
         cur.movePosition(QtGui.QTextCursor.End)
         fmt = QtGui.QTextCharFormat()
@@ -2541,8 +2606,14 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.sld_win.blockSignals(False)
 
     def _on_metric_clicked(self, index):
-        self.mon._set_fnirs_metric(index)
-        self._sync_metric_buttons(index)
+        raw, metric = divmod(index, 2)
+        mon = self.mon
+        mon.btn_wave_view.setChecked(bool(raw))
+        mon._set_fnirs_metric(metric)
+        self._sync_metric_buttons(metric)
+        if raw and mon._stack.currentWidget() is mon._grid_page and mon._page == 0:
+            mon._show_page(1)
+            mon._tick(repaint_only=True)
 
     def _sync_metric_buttons(self, index):
         """fNIRS 指标切换按钮与内层下拉框保持一致（含图谱切换后的文案）。"""
@@ -2552,8 +2623,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             self.cmb_fnirs.blockSignals(False)
         if not hasattr(self, "_metric_btns"):
             return
+        index += 2 if self.mon.wave_view else 0
         for i, b in enumerate(self._metric_btns):
-            b.setText(self.mon.cmb_fnirs.itemText(i))
             if b.isChecked() != (i == index):
                 b.blockSignals(True)
                 b.setChecked(i == index)
@@ -3315,7 +3386,15 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
     app = QtWidgets.QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(APP_STYLESHEET)
-    w = ClassicMainWindow(protocol=protocol, baud=baud)
+    try:
+        journal = RunLog(root_dir(), "EV1-v04-POWER-longtest")
+    except OSError as exc:
+        journal = None
+        QtWidgets.QMessageBox.warning(None, "长测日志不可用", f"日志创建失败，无法记录长测。{exc}")
+    w = ClassicMainWindow(protocol=protocol, baud=baud, runlog=journal)
+    if journal:
+        w._say(f"[长测] 日志已开启 {journal.path}")
+        w.mon.eegDisplayChanged.connect(lambda msg: journal.write("EEG配置", 内容=msg))
     w.mon.extra_cols = bool(extra_cols)
     if eeg_log is not None:
         w.mon.eegDisplayChanged.connect(eeg_log)
@@ -3339,7 +3418,10 @@ def main(source=None, extra_cols: bool = False, start_error=None, protocol=None,
     else:
         w._say("未接入数据源：选好类型与端口后点「连接并采集」")
     w.showMaximized()
-    sys.exit(app.exec_())
+    code = app.exec_()
+    if journal:
+        journal.close()
+    sys.exit(code)
 
 if __name__ == "__main__":
     main()

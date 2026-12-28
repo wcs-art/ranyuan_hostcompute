@@ -31,3 +31,28 @@ def test_64_button_hidden_but_code_retained(app):
             f"默认通道数 {w.mon.n_eeg}EEG+{w.mon.n_total - w.mon.n_eeg}fNIRS，应为 4+10")
     finally:
         w.close()
+
+
+def test_wave_buttons_and_runtime(app):
+    import main_window
+    w = main_window.ClassicMainWindow()
+    try:
+        m = w.mon
+        w._metric_btns[2].click()
+        assert m.wave_view and m._page == 1 and m.fnirs_unit == "ADC码"
+        m.push_frame(1, [0.] * 4, [0.] * 10, [0.] * 10,
+                     raw=[101., 202.] * 10, fnirs_version=2, fnirs_new=True)
+        assert m.buf_fn[0, 0] == 101.
+        w._metric_btns[3].click()
+        assert m.buf_fn[0, 0] == 202.
+        w._metric_btns[1].click()
+        assert not m.wave_view and not m.show_hbo
+        for now in (10, 11, 12, 20, 21):
+            m._count_runtime(now)
+        w._refresh_header()
+        assert w.lbl_hdr_run.text().endswith("00:00:03")
+        assert w.lbl_hdr_dur.text().endswith("00:00:00")
+        m.reset_buffers()
+        assert m.run_seconds == 0
+    finally:
+        w.close()
