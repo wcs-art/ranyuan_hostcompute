@@ -441,7 +441,11 @@ def verify_eeg_config(ser, rate, gain, mask, log=None):
     return actual
 
 
-_INPUT_STATUS = re.compile(rb"STATE=(\w+) [^\r\n]*lock=(\d+)[^\r\n]*v04=\d+\r?\n")
+# Firmware may append key=value fields after v04. Wait for the full line.
+_INPUT_STATUS = re.compile(
+    rb"STATE=(\w+)[^\r\n]* lock=(\d+)(?= )[^\r\n]* v04=\d+"
+    rb"(?:[ \t]+[A-Za-z_]\w*=[!-~]+)*[ \t]*\r?\n"
+)
 
 
 def _input_supported(status, eeg_input):

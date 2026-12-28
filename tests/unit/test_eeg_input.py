@@ -115,3 +115,23 @@ def test_serial_source_input(monkeypatch):
         assert src._rx.prefer_run and src._rx.eeg_input == (False, False)
     finally:
         device_frame.configure(layout=previous)
+
+
+@pytest.mark.parametrize("suffix", [b"", b" ev1led=1 ev1rev=1"])
+@pytest.mark.parametrize("lock", [0, 1])
+def test_status_firmware_extensions(tmp_path, monkeypatch, suffix, lock):
+    monkeypatch.setattr(receivers, "DEVICE_ID_MAP_PATH", tmp_path / "ids.json")
+    port = Port()
+    reply = (f"STATE=IDLE test=- id=1 lock={lock} EEG=0 rate=0 FNIRS=0 mode=0 "
+             "sync=0 groups=00 UART=0 UDP=0 WIFI=10 cfg=1 REF=- RLD=- v04=0"
+             ).encode() + suffix + b"\r\n"
+    port.replies["STATUS"] = reply
+    assert not receivers._INPUT_STATUS.search(reply[:-1])
+    assert receivers._INPUT_STATUS.search(reply).groups() == (b"IDLE", str(lock).encode())
+    if lock:
+        with pytest.raises(receivers.ChargeLockError):
+            receivers._quick_run(port, "UART")
+        assert "RUN UART" not in port.commands
+    else:
+        receivers._quick_run(port, "UART")
+        assert "RUN UART" in port.commands
