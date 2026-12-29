@@ -668,7 +668,7 @@ class _ConnectionWorker(QtCore.QThread):
 
     def __init__(self, kind, com, baud, port, target_ip, parent=None, protocol=None):
         super().__init__(parent)
-        self.kind, self.com, self.baud = kind, com, baud
+        self.kind, self.com, self.baud = kind, ("" if kind == "udp" else com), baud
         self.port, self.target_ip = port, target_ip
         # 帧布局必须和启动时 main.py 用 config/run.json 选的保持一致。
         # 旧实现只给 udp 传 fw100，串口/tcp 传 None → 默认 v1(104B)，
@@ -697,22 +697,20 @@ class _ConnectionWorker(QtCore.QThread):
             if protocol is None and self.kind in ("serial", "udp", "tcp-client"):
                 # 没有外部传入时退回 parse_argv 的同一处默认定义，不在界面里复制常量。
                 protocol = parse_argv([])["protocol"]
+            import contract
+            cfg = contract.load_run_config()
             src = make_source(self.kind, com=self.com, baud=self.baud,
-                              port=self.port, host="0.0.0.0", target_ip=self.target_ip,
+                              eeg_gain=cfg.get("eeg_gain"), eeg_fs=cfg.get("eeg_rate_hz") or 1000,
+                              eeg_preamp_gain=cfg.get("eeg_preamp_gain"), eeg_vref=cfg.get("eeg_vref"),
+                              port=self.port, host=cfg.get("host") or "0.0.0.0", target_ip=self.target_ip,
+                              fnirs_fs=cfg.get("fnirs_rate_hz") or 100,
                               protocol=protocol, eeg_input=self.eeg_input,
                               proto="serial" if self.kind == "serial" else "udp")
             confirm_pause = self._ask_pause if self.parent() is not None else None
             if self.kind == "serial" and protocol == "fw04" and hasattr(src, "_rx"):
                 src._rx.confirm_pause = confirm_pause
-            if self.kind == "udp":
-                from receivers import request_eeg_udp_mode
-                if protocol == "fw04":
-                    src.quick_udp = request_eeg_udp_mode(self.com, self.baud, prefer_run=True,
-                                                         eeg_input=self.eeg_input,
-                                                         profile=getattr(src, "udp_profile", None),
-                                                         confirm_pause=confirm_pause)
-                else:
-                    request_eeg_udp_mode(self.com, self.baud)
+            # ESP 使用同一个 UDP socket 完成 HELLO/START，不切换串口模式。
+            src.f5_profile = cfg
             src.start()
             if getattr(src, "joint_mode", None):
                 src.confirm_joint_stream()
@@ -1800,7 +1798,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._say("已保存共参考和 RLD 选择，下次连接时生效")
 
     def _input_supported(self):
-        return (self.cmb_src.currentData() in ("udp", "serial")
+        return (self.cmb_src.currentData() == "serial"
                 and self.cmb_frame.currentData() == "fw04")
 
     def _refresh_input(self):
@@ -1813,7 +1811,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._refresh_input()
         kind = self.cmb_src.currentData()
         udp = kind == "udp"
-        control = kind in ("udp", "serial", "text")
+        control = kind in ("serial", "text")
         for widget in (self.lbl_com, self.cmb_com, self.cmb_baud, self.btn_scan):
             widget.setVisible(control)
         self.cmb_frame.setEnabled(kind in ("serial", "udp", "tcp-client") and
@@ -1840,7 +1838,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         baud = self.baud_default
         target_ip = None
         port = 5000
-        if kind in ("udp", "serial", "text"):
+        if kind in ("serial", "text"):
             if not com:
                 self.show_link_error("请先选择设备的控制串口 COM 口")
                 return
@@ -1850,6 +1848,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self.show_link_error("波特率必须是整数")
                 return
         if kind == "udp":
+            com = ""
             import ipaddress
             target_ip = self.ed_udp_ip.text().strip()
             try:
@@ -1861,7 +1860,11 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
                 self.show_link_error("请输入 WIFI STATUS 中的 ESP IPv4 地址和 1～65535 的 UDP 端口")
                 return
         self._disconnect(silent=True)
-        self.mon.extra_cols = False
+        import contract
+        cfg = contract.load_run_config()
+        if kind == "tcp-client":
+            port = int(cfg.get("port") or 5000)
+        self.mon.extra_cols = bool(cfg.get("extra_cols"))
         self._connection_worker = _ConnectionWorker(
             kind, com, baud, port, target_ip, self,
             protocol=self.cmb_frame.currentData())
@@ -1881,12 +1884,8 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         self._install_source(src)
         if getattr(src, "joint_mode", None):
             self._say(f"[MODE] 已收到 v04 变长帧，{src.joint_mode} 各光学组持续更新")
-        if getattr(src, "quick_udp", False) and getattr(src, "udp_profile", None):
-            cfg = src.udp_profile
-            mask = cfg.get("eeg_channel_mask") or 15
-            enabled = "、".join(f"CH{i+1}" for i in range(4) if mask & (1 << i))
-            self._say(f"[MODE] UDP 已启用 {enabled}，增益 {cfg.get('eeg_gain', 24)}，"
-                      "完整停采需要控制串口，拔线测试后请先接回再断开采集")
+        if kind == "udp":
+            self._say("[MODE] 纯 UDP 无线接收，未下发串口配置。请确认设备采样率和增益与本地设置一致。")
         self._link_kind, self._link_com, self._link_baud = kind, com, baud
         self._update_charge_button()
         where = (f"{com} @{baud}" if kind in ("text", "serial") else
@@ -1931,7 +1930,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         target = (getattr(self, "_link_com", ""), getattr(self, "_link_baud", 0))
         check_idle = (not silent and self.source is not None
                       and getattr(self.source, "protocol", "") == "fw04"
-                      and getattr(self, "_link_kind", "") in ("serial", "udp"))
+                      and getattr(self, "_link_kind", "") == "serial")
         if self.source is not None:
             drain = (getattr(self.source, "_decoder", None) is not None
                      and self.mon._receiver is self.source)
@@ -3022,7 +3021,7 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
             worker.pause_answer.set()
 
     def _power_target(self):
-        if self.cmb_src.currentData() not in ("serial", "udp"):
+        if self.cmb_src.currentData() != "serial":
             return None
         com = self.cmb_com.currentText().strip()
         try:
@@ -3262,26 +3261,19 @@ class ClassicMainWindow(QtWidgets.QMainWindow):
         w.show()
         self._wins.append(w); return "工程测试已打开（命令走当前链路）"
     def open_acquisition_config(self):
-        import contract
         from parameter_panel import AcquisitionConfigDialog
 
         if self.source is not None or self._connection_worker is not None or self._power_worker is not None:
             raise RuntimeError("请先结束记录并断开采集")
-        if self.cmb_src.currentData() != "serial" or contract.N_EEG != 4:
-            raise RuntimeError("本窗口用于四路 EEG 样机的二进制串口模式")
-        com = self.cmb_com.currentText().strip()
-        if not com:
-            raise RuntimeError("请先选择设备的控制串口")
-        baud = int(self.cmb_baud.currentText().strip() or self.baud_default)
 
         def report(message, ok):
             self._say(("[PASS]" if ok else "[FAIL]") + " F5\n" + message, ok)
 
-        dialog = AcquisitionConfigDialog(com, baud, report, self)
+        dialog = AcquisitionConfigDialog(report, self)
         dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose)
         _apply_dark_window(dialog)
         dialog.open()
-        return "已打开 F5 串口参数窗口"
+        return "已打开 F5 共用参数窗口"
 
     def soft_mark(self):
         from core_events import EV_SOFT

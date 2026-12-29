@@ -1096,6 +1096,8 @@ class EspUdpReceiver(_ByteReceiver):
             if self.running:
                 self.error = f"发送 {payload.decode('ascii')} 失败: {exc}"
                 self._event("send_error", self.error)
+                if 10049 in (exc.errno, getattr(exc, "winerror", None)):
+                    self._rebind = True
             return False
 
     def _hello(self, reset_tests: bool = False) -> None:
@@ -1130,19 +1132,8 @@ class EspUdpReceiver(_ByteReceiver):
     def start(self) -> None:
         if self.running:
             return
-        self.local_ip = self._wireless_ip()
-        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            # 与 esp_communication_test.py 同口径: 先放大内核缓冲再 bind。
-            # 批帧突发时缓冲不足会整包丢在内核层, 只能靠 seq 缺口事后反推。
-            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RCVBUF)
-            self.rcvbuf = int(sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
-            # ESP 把测试包和 EEG 都回送到 HELLO 的来源端口，不能绑定 ESP 的 5000 端口。
-            sk.bind((self.local_ip, 0))
-            sk.settimeout(0.2)
-        except OSError as exc:
-            sk.close()
-            raise LinkError(f"本机 UDP 接收端口无法打开: {exc}") from exc
+        self._rebind = False
+        self.local_ip, sk = self._open_wireless()
         self._sk = sk
         self.local_port = sk.getsockname()[1]
         root = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
@@ -1158,6 +1149,22 @@ class EspUdpReceiver(_ByteReceiver):
         threading.Thread(target=self._loop, daemon=True, name="esp-udp-rx").start()
         if self.status_probe is not None:
             self.status_probe.start()
+
+    def _open_wireless(self):
+        local_ip = self._wireless_ip()
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            # 与 esp_communication_test.py 同口径: 先放大内核缓冲再 bind。
+            # 批帧突发时缓冲不足会整包丢在内核层, 只能靠 seq 缺口事后反推。
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RCVBUF)
+            self.rcvbuf = int(sk.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF))
+            # ESP 把测试包和 EEG 都回送到 HELLO 的来源端口，不能绑定 ESP 的 5000 端口。
+            sk.bind((local_ip, 0))
+            sk.settimeout(0.2)
+        except OSError as exc:
+            sk.close()
+            raise LinkError(f"本机 UDP 接收端口无法打开: {exc}") from exc
+        return local_ip, sk
 
     def _advance_handshake(self, now):
         """正常启动保留原宽限期，停流恢复按握手进度重发。"""
@@ -1178,6 +1185,27 @@ class EspUdpReceiver(_ByteReceiver):
         sk = self._sk
         while self.running:
             now = time.monotonic()
+            if self._rebind:
+                try:
+                    ip, fresh = self._open_wireless()
+                except (LinkError, OSError) as exc:
+                    self.error = str(exc)
+                    self.phase = "等待无线网卡恢复"
+                    time.sleep(1)
+                    continue
+                self._sk = fresh
+                sk.close()
+                sk = fresh
+                if not self.running:
+                    fresh.close()
+                    break
+                self.local_ip, self.local_port = ip, fresh.getsockname()[1]
+                self._rebind, self.error = False, None
+                self._event("rebind", f"无线地址重新绑定 {ip}:{self.local_port}")
+                self._hello(reset_tests=True)
+                if self._rebind:
+                    time.sleep(1)
+                    continue
             self._advance_handshake(now)
             try:
                 data, addr = sk.recvfrom(self.bufsize)
@@ -1186,6 +1214,10 @@ class EspUdpReceiver(_ByteReceiver):
                     self._check_idle(time.monotonic())
                 continue
             except OSError as exc:
+                if 10049 in (exc.errno, getattr(exc, "winerror", None)):
+                    self._rebind = True
+                    time.sleep(0.2)
+                    continue
                 if getattr(exc, "winerror", None) == 10054 or exc.errno == 10054:
                     # Windows 会把对端端口不可达报告给下一次 recvfrom；继续重试 HELLO。
                     self.port_unreachable += 1

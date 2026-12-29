@@ -53,38 +53,58 @@ ADS_MIN_SCALE = 0.1    # ADS 输入端 μV，与交接版一致
 MAX_DRAW = 20000
 
 
+def short_optical_gaps(x, y, fs, breaks):
+    """仅提取短缺口的两端作虚线提示，不生成测量值。"""
+    valid = np.isfinite(y)
+    if valid.all() or not valid.any():
+        return [], []
+    edges = np.flatnonzero(valid[1:] != valid[:-1])
+    left = edges[valid[edges]]
+    right = edges[~valid[edges]] + 1
+    if not valid[0]:
+        right = right[1:]
+    if not valid[-1]:
+        left = left[:-1]
+    # 缺失不超过 50 ms，且两个端点间没有丢帧或设备时间跳变。
+    ok = (x[right] - x[left]) * fs <= round(0.05 * fs) + 1.01
+    if breaks:
+        from bisect import bisect_right
+        first = bisect_right(breaks, round(x[0]*fs)+1)
+        last = bisect_right(breaks, round(x[-1]*fs)+1)
+        if last > first:
+            cuts = np.asarray(breaks[first:last])
+            ok &= (np.searchsorted(cuts, np.rint(x[left]*fs)+1, side="right") ==
+                   np.searchsorted(cuts, np.rint(x[right]*fs)+1, side="right"))
+    ids = np.column_stack((left[ok], right[ok])).ravel()
+    return x[ids], y[ids]
+
+
 def peak_envelope(x, y, pixels):
     """按像素分桶，保留峰谷的实际时间、首尾和缺口。"""
     bins = min(MAX_DRAW // 3 - 2, max(256, int(pixels)))
     if len(y) <= max(5000, bins * 3):
         return x, y
-    width = (len(y) - 2) // bins
-    stop = 1 + width * bins
-    rows = y[1:stop].reshape(bins, width)
-    offsets = 1 + np.arange(bins) * width
+    # Round up so the last partial bucket never spans more than one bucket.
+    width = (len(y) - 2 + bins - 1) // bins
+    count = (len(y) - 2) // width
+    stop = 1 + width * count
+    rows = y[1:stop].reshape(count, width)
+    offsets = 1 + np.arange(count) * width
     finite = np.isfinite(rows)
+    keep = np.zeros(len(y), dtype=bool)
+    keep[0] = True
+    keep[stop:] = True
     if finite.all():
         lo, hi = rows.argmin(1), rows.argmax(1)
-        idx = np.column_stack((np.minimum(lo, hi) + offsets,
-                               np.maximum(lo, hi) + offsets)).ravel()
     else:
         lo = np.where(finite, rows, np.inf).argmin(1)
         hi = np.where(finite, rows, -np.inf).argmax(1)
-        bad = ~finite.all(1)
-        gaps = offsets[bad] + finite[bad].argmin(1)
-        idx = np.unique(np.concatenate((offsets + lo, offsets + hi, gaps)))
-    # 余数单独处理，不能让最后一个桶吞掉大量样本。
-    tail = y[stop:-1]
-    extra = []
-    if tail.size:
-        valid = np.isfinite(tail)
-        if valid.any():
-            extra.extend([np.where(valid, tail, np.inf).argmin(),
-                          np.where(valid, tail, -np.inf).argmax()])
-        if not valid.all():
-            extra.append(valid.argmin())
-    ids = np.concatenate(([0], idx, stop + np.array(sorted(set(extra)), dtype=int),
-                          [len(y)-1]))
+        # Keep both sides of every gap, including multiple gaps in one bucket.
+        valid = np.isfinite(y)
+        edges = np.flatnonzero(valid[1:] != valid[:-1])
+        keep[edges] = keep[edges + 1] = True
+    keep[offsets + lo] = keep[offsets + hi] = True
+    ids = np.flatnonzero(keep)
     return x[ids], y[ids]
 
 
@@ -403,8 +423,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         # 前 n_baseline 个"新光学帧"建基线 I0，之后逐帧做 MBLL。
         # 帧数按 config 的 fNIRS 速率 × 2s 推导，不再写死 200@100Hz。
         self.n_baseline = max(1, int(round(DEFAULT_FNIRS_RATE * BASELINE_SEC)))
-        self._base_buf = []            # 基线期收集的原始行
-        self._base_rows = None         # 建好的 I0, 形状 (20,)
+        self._reset_baseline()
         self.n_mbll_singular = 0       # 矩阵奇异被置 NaN 的次数(现场坏道计数)
         self.n_mbll_masked = 0         # 质控判异常、按文档 §1.5 不参与反解的次数
         # 文档 §3.4/§3.5：因果三点中值 + 因果滑动平均 + 后向差分运动提示。
@@ -492,6 +511,14 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self.cmb_scale.addItems([f"幅度: EEG±{v:g}μV" for v in EEG_SCALE_CHOICES])
         self.cmb_scale.setCurrentIndex(0)
         self.cmb_scale.setToolTip("自动档按每个 EEG 通道独立缩放。比较绝对幅度请看刻度，或切换固定档。")
+        self._custom_y = {}
+        self._group_y = {}
+        self._group_bounds = {}
+        self._range_history = {}
+        self._scale_index = {"EEG": 0, "fNIRS": 0}
+        self.cmb_scale.addItem("统一自动量程")
+        self.cmb_scale.addItem("自定义 EEG 上下限…")
+        self.cmb_scale.activated.connect(lambda i: self._edit_y("EEG", self.cmb_scale, i))
         self.cmb_scale.currentIndexChanged.connect(self._set_eeg_scale)
         # fNIRS 幅度档位（2026-12-05 用户明确要求加，与 EEG 的 cmb_scale 并列）。
         # 0=自动：沿用原逻辑（固件帧按鲁棒分位贴合，文本帧固定 ±500）；
@@ -508,6 +535,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             "只调整 fNIRS 波形显示的纵轴量程，不改采集数据或 CSV。\n"
             "「自动」按实测峰值贴合；固定档是绝对 ±量程，信号漂移时不跟随。\n"
             "dod_direct 口径下纵轴数值不是经标定的 µM 浓度，档位故不写单位。")
+        self.cmb_fnirs_scale.addItem("统一自动量程")
+        self.cmb_fnirs_scale.addItem("自定义 fNIRS 上下限…")
+        self.cmb_fnirs_scale.activated.connect(lambda i: self._edit_y("fNIRS", self.cmb_fnirs_scale, i))
         self.cmb_fnirs_scale.currentIndexChanged.connect(self._set_fnirs_scale)
         # 缩放后必须能停在当前视野: 否则 40ms 一次的重绘会把手动缩放抢回去
         self.btn_follow = QtWidgets.QPushButton("跟随最新")
@@ -585,6 +615,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                "当前为文档口径：照明下 760/850nm 光强 → log10(I0/I) → MBLL。\n")
             + "切换下拉框时整条历史曲线一起换。")
         lay.addWidget(self.lbl_fnirs_legend)
+        self.lbl_fnirs_legend.setText(self.lbl_fnirs_legend.text() +
+            '<br><span style="color:#ffbd59">橙色虚线</span> 短缺口提示（≤50 ms，无实测浓度）')
         self._fnirs_legend_base = self.lbl_fnirs_legend.text()
         rec = QtWidgets.QHBoxLayout()
         self.btn_record = QtWidgets.QPushButton("● 开始记录"); self.btn_record.setCheckable(True)
@@ -619,6 +651,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         scroll.setWidget(sw_inner); scroll.setMaximumHeight(60)
         lay.addWidget(scroll)
         self.ch_scroll = scroll  # S1: 主界面嵌入时隐藏内嵌通道条, 只留外部通道开关
+        self._gap_hints = {}
         self.plots = []; self.curves = []
         self._tips = []          # 空子图上的灰字提示(等待数据/本链路未发送该通道)
         self._ytick_cache = {}   # 网格小图"上下限两个读数"的上次文本，避免每帧重画
@@ -841,6 +874,18 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._overlay_tip = pg.TextItem("等待数据…", color="#b0b0b0", anchor=(0.5, 0.5))
         self._overlay_tip.setPos(self.win_s / 2.0, 0.0)
         self._overlay.addItem(self._overlay_tip)
+        self._cursor_views = {}
+        for chart in [*self.plots, self._big, self._overlay]:
+            v = pg.InfiniteLine(angle=90, pen="#9dc9db")
+            h = pg.InfiniteLine(angle=0, pen="#9dc9db")
+            label = pg.TextItem(color="#ffffff", fill="#102638")
+            for obj in (v, h, label):
+                obj.setZValue(100)
+                obj.hide()
+                chart.addItem(obj, ignoreBounds=True)
+            self._cursor_views[chart.viewport()] = (chart, v, h, label)
+            chart.viewport().setMouseTracking(True)
+            chart.viewport().installEventFilter(self)
         ol.addWidget(self._overlay, 1)
         self._stack.addWidget(self._overlay_page)
         self._stack.setCurrentWidget(self._grid_page)
@@ -950,6 +995,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         v = bool(enabled)
         if v == self.wave_view:
             return
+        if "fNIRS" in self._custom_y:
+            self.cmb_fnirs_scale.setCurrentIndex(0)
+        self._range_history.clear()
         self.wave_view = v
         self.fnirs_unit = "ADC码" if v else "µM"
         self._overlay_fnirs_range = (-10., 10.) if v else (-0.01, 0.01)
@@ -960,7 +1008,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self.buf_hbo[:] = np.nan
         self.buf_hbr[:] = np.nan
         self._hist_hbo.clear(); self._hist_hbr.clear()
-        self._base_buf = []; self._base_rows = None
+        self._reset_baseline()
         self._od_filter.reset(); self.n_motion = 0; self._last_motion = None
         self._fw_fnirs_latest[:] = np.nan
         self._slot_real_now = None
@@ -1001,6 +1049,10 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self.ch_enable[k] = v
         self.plots[k].setVisible(v)
         self._overlay_curves[k].setVisible(v)
+        if not v:
+            for item in (self.curves[k], self._overlay_curves[k], self._big_curve):
+                if item in self._gap_hints:
+                    self._gap_hints[item].hide()
         if k < self.n_eeg and not v:
             self._overlay_raw[k].hide()
         if self._stack.currentWidget() is self._overlay_page:
@@ -1039,6 +1091,31 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         时间轴的第一入口，必须放行给 ViewBox.wheelEvent（上滑放大、
         下滑缩小）；翻页交给工具栏按钮和左右拖拽，不再抢滚轮。
         """
+        cursor = getattr(self, "_cursor_views", {}).get(obj)
+        if cursor and ev.type() in (QtCore.QEvent.Leave, QtCore.QEvent.MouseMove):
+            chart, v, h, label = cursor
+            vb = chart.getViewBox()
+            pos = chart.mapToScene(ev.pos()) if ev.type() == QtCore.QEvent.MouseMove else None
+            show = pos is not None and vb.sceneBoundingRect().contains(pos)
+            for item in (v, h, label):
+                item.setVisible(show)
+            if show:
+                pt = vb.mapSceneToView(pos)
+                v.setPos(pt.x())
+                h.setPos(pt.y())
+                def unit(name):
+                    return self.eeg_unit if name == "EEG" else self.fnirs_unit
+                if chart is self._overlay:
+                    right = self._overlay_fnirs_vb.mapSceneToView(pos).y()
+                    value = f"EEG {pt.y():.6g} {unit('EEG')}  fNIRS {right:.6g} {unit('fNIRS')}"
+                else:
+                    i = self._solo if chart is self._big else self.plots.index(chart)
+                    name = "EEG" if i is not None and i < self.n_eeg else "fNIRS"
+                    value = f"{pt.y():.6g} {unit(name)}"
+                center = vb.sceneBoundingRect().center()
+                label.setAnchor((int(pos.x()>center.x()), int(pos.y()>center.y())))
+                label.setText(f"游标 {pt.x():.4f} s  {value}")
+                label.setPos(pt)
         watch = obj in self.plots or obj in getattr(self, "_plot_viewboxes", [])
         if getattr(self, "_solo", None) is not None or not watch:
             return super().eventFilter(obj, ev)
@@ -1151,6 +1228,21 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                     setattr(self, attr, fitted)
         self._apply_overlay_scale()
 
+    def _draw_gap_hint(self, view, curve, x, y):
+        if self.wave_view:
+            return
+        gx, gy = short_optical_gaps(x, y, self.fs_fnirs, self._filter_breaks)
+        if not len(gx):
+            return
+        hint = self._gap_hints.get(curve)
+        if hint is None:
+            hint = pg.PlotCurveItem(pen=pg.mkPen("#ffbd59", width=1,
+                                    style=QtCore.Qt.DotLine), connect="pairs")
+            view.addItem(hint, ignoreBounds=True)
+            self._gap_hints[curve] = hint
+        hint.setData(gx, gy, connect="pairs")
+        hint.show()
+
     def _paint_overlay(self, xe, seg_e, xf, seg_f, why=None, compare=None):
         visible = 0
         for i, item in enumerate(self._overlay_raw):
@@ -1165,6 +1257,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 curve.setData(*peak_envelope(xe, seg_e[i], self._overlay.width()))
                 visible += 1
             elif i >= self.n_eeg and seg_f is not None:
+                self._draw_gap_hint(self._overlay_fnirs_vb, curve, xf, seg_f[i - self.n_eeg])
                 curve.setData(*peak_envelope(xf, seg_f[i - self.n_eeg], self._overlay.width()))
                 visible += 1
             else:
@@ -1300,29 +1393,85 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._stack.setCurrentWidget(self._grid_page)
         self.btn_solo.setText("⤢ 单通道放大")
         self._tick(force=True)
-    def _set_eeg_scale(self, i: int):
-        """幅度标尺: 0=自动, 1~3=固定 ±100/±200/±500μV。"""
-        self.eeg_scale_auto = (i == 0)
-        if not self.eeg_scale_auto:
-            self.eeg_scale = EEG_SCALE_CHOICES[i - 1]
-        self._eeg_scales.fill(0)
-        self._log_eeg_display()
+    def _edit_y(self, name, combo, index):
+        if index != combo.count() - 1:
+            return
+        with QtCore.QSignalBlocker(combo):
+            combo.setCurrentIndex(self._scale_index[name])
+        unit = "μV" if name == "EEG" else self.fnirs_unit
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(f"{name} 全部通道纵轴范围（{unit}）")
+        form = QtWidgets.QFormLayout(dialog)
+        fields = []
+        for label, value in zip(("下限", "上限"), self._custom_y.get(name, (0, 500))):
+            field = QtWidgets.QDoubleSpinBox()
+            field.setDecimals(8)
+            field.setRange(-1e9, 1e9)
+            field.setValue(value)
+            form.addRow(label, field)
+            fields.append(field)
+        form.addRow(QtWidgets.QLabel("范围外的波形将被裁剪，记录数据保持不变。"))
+        box = QtWidgets.QDialogButtonBox
+        buttons = box(box.Ok | box.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        while dialog.exec_():
+            lo, hi = (field.value() for field in fields)
+            if lo < hi:
+                self._custom_y[name] = (lo, hi)
+                combo.setItemText(index, f"自定义 {lo:.12g} ～ {hi:.12g}")
+                with QtCore.QSignalBlocker(combo):
+                    combo.setCurrentIndex(index)
+                (self._set_eeg_scale if name == "EEG" else self._set_fnirs_scale)(index)
+                return
+            QtWidgets.QMessageBox.warning(dialog, "范围无效", "上限必须大于下限。")
+
+    def _set_eeg_scale(self, i):
+        self._select_y("EEG", i, EEG_SCALE_CHOICES)
+
+    def _set_fnirs_scale(self, i):
+        self._select_y("fNIRS", i, (50, 100, 500, 1000, 2000))
+
+    def _select_y(self, name, i, choices):
+        custom = i == len(choices) + 2
+        mode = "shared" if i == len(choices) + 1 else None
+        if i < 0 or (custom and name not in self._custom_y):
+            return
+        self._scale_index[name] = i
+        self._group_y[name] = mode
+        self._group_bounds.pop(name, None)
+        self._range_history.clear()
+        self._apply_axis_labels()
+        if not custom:
+            if self._custom_y.pop(name, None):
+                combo = self.cmb_scale if name == "EEG" else self.cmb_fnirs_scale
+                combo.setItemText(combo.count()-1, f"自定义 {name} 上下限…")
+        eeg = name == "EEG"
+        if mode:
+            bounds = (-1., 1.)
+        elif not i:
+            bounds = (-100, 100) if eeg else ((-10, 10) if self.wave_view else (-0.5, 0.5))
+        else:
+            bounds = self._custom_y[name] if custom else (-choices[i-1], choices[i-1])
+        if eeg:
+            self.eeg_scale_auto = i == 0
+            self.eeg_scale = max(map(abs, bounds))
+            self._eeg_scales.fill(0)
+            self._overlay_eeg_range = bounds
+            self._overlay.setYRange(*bounds, padding=0)
+            self._log_eeg_display()
+        else:
+            self.fnirs_scale_auto = i == 0
+            if i and not custom:
+                self.fnirs_scale = bounds[1]
+            self._overlay_fnirs_range = bounds
+            self._overlay_fnirs_vb.setYRange(*bounds, padding=0)
+            self._fit_new_units = not i
+        self._range_history.clear()
+        self._scale_key = None
         self._tick(repaint_only=True)
 
-    def _set_fnirs_scale(self, i: int):
-        """fNIRS 幅度标尺: 0=自动, 1~5=固定 ±50/±100/±500/±1000/±2000。
-
-        只改显示量程：原始码、ΔOD、MBLL 浓度与 CSV 一律不动。
-        切档后强制重绘一次，否则要等下一个 40ms tick 才生效，现场以为按钮没用。
-        """
-        choices = (50.0, 100.0, 500.0, 1000.0, 2000.0)
-        self.fnirs_scale_auto = (i == 0)
-        if not self.fnirs_scale_auto:
-            self.fnirs_scale = choices[max(0, min(i - 1, len(choices) - 1))]
-            self._tick(force=True)
-        elif self.fnirs_version:
-            # 从固定档回自动：立刻回到按实测峰值贴合，不等下一帧数据。
-            self._tick(force=True)
     # ---- 时间轴 / 跟随 ----
     def _set_win(self, i: int):
         """时间窗切换后立刻重设横轴，不然要等下一次重绘才对齐。"""
@@ -1530,6 +1679,36 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             self._overlay.setLabel('right',
                                    ('fNIRS ΔHbO2' if self.show_hbo else 'fNIRS ΔHbR'),
                                    units=self.fnirs_unit)
+
+    def _display_group(self, name, data, other, overlay):
+        mode = self._group_y.get(name)
+        if not mode or data is None:
+            return data, other
+        eeg = name == "EEG"
+        offset = 0 if eeg else self.n_eeg
+        low, high = np.inf, -np.inf
+        for j, row in enumerate(data):
+            i = offset + j
+            if not (self.ch_enable[i] and self._ch_ok[i]):
+                continue
+            samples = row if other is None else np.concatenate((row, other[j]))
+            finite = samples[np.isfinite(samples)]
+            if not finite.size:
+                continue
+            lo, hi = float(finite.min()), float(finite.max())
+            low, high = min(low, lo), max(high, hi)
+        bounds = (-1., 1.)
+        if mode == "shared" and low <= high:
+            margin = (high-low)*0.1 or max(abs(low)*0.1, 0.001)
+            bounds = (low-margin, high+margin)
+        if mode == "shared":
+            bounds = self._stable_bounds(name, *bounds)
+        self._group_bounds[name] = bounds
+        if overlay:
+            axis = self._overlay if eeg else self._overlay_fnirs_vb
+            axis.setYRange(*bounds, padding=0)
+        return data, other
+
     @staticmethod
     def _robust_span(row):
         """一段样本 -> (中心, 半幅)，用分位数定量程，单个毛刺不参与。
@@ -1554,6 +1733,29 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         except Exception:  # noqa: BLE001
             return None
 
+    def _stable_bounds(self, key, lo, hi):
+        """立即容纳新范围，连续五秒只需一半跨度后逐渐收缩。"""
+        now = time.monotonic()
+        state = self._range_history.get(key)
+        if state is None or not self._follow:
+            self._range_history[key] = (lo, hi, None, now)
+            return lo, hi
+        left, right, since, last = state
+        if lo < left or hi > right:
+            since = None
+        left, right = min(left, lo), max(right, hi)
+        shrinking = since is not None and now - since >= 5
+        if hi - lo <= (right - left) * (0.95 if shrinking else 0.5):
+            since = now if since is None else since
+            if now - since >= 5:
+                step = min(0.2, (now - last) * 0.6)
+                left += (lo - left) * step
+                right += (hi - right) * step
+        else:
+            since = None
+        self._range_history[key] = (left, right, since, now)
+        return left, right
+
     def _min_eeg_scale(self):
         if self.unit_unknown:
             return 10.0  # 文本链路保留原量程
@@ -1573,7 +1775,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             if view_seg is not None:
                 want = max(want, self._scale_of(view_seg[i]))
             prev = self._eeg_scales[i]
-            if want > prev * AUTO_HYST or want < prev / AUTO_HYST:
+            if want > prev or want < prev / AUTO_HYST:
                 self._eeg_scales[i] = want
 
     def _open_verify(self):
@@ -2049,6 +2251,42 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._rec_last_timestamp_s = t
         if self._n_saved % 100 == 0:
             self._refresh_record_status()
+    def _reset_baseline(self):
+        self._base_rows = None
+        self._base_sum = np.zeros((N_FNIRS, 2))
+        self._base_count = np.zeros(N_FNIRS, dtype=int)
+        self._base_pending = True
+        self.n_baseline_invalid_cols = 0
+
+    def _baseline_for_sample(self, corrected, light_valid, mode, new_sample):
+        # Each channel freezes independently after N valid dual-wave samples.
+        if self._base_rows is not None and not self._base_count.any():
+            return self._base_rows
+        if self._base_pending and new_sample:
+            pairs = corrected.reshape(N_FNIRS, 2)
+            take = np.isfinite(pairs).all(axis=1) & (self._base_count < self.n_baseline)
+            if mode != "dod_direct":
+                take &= (pairs > 0).all(axis=1)
+            if light_valid is not None:
+                take &= np.asarray(light_valid, dtype=bool)
+            self._base_sum[take] += pairs[take]
+            self._base_count[take] += 1
+            if self._base_count.max() < self.n_baseline:
+                return None
+            if self._base_rows is None:
+                self._od_filter.reset()
+            self._base_rows = np.divide(
+                self._base_sum, self._base_count[:, None],
+                out=np.full_like(self._base_sum, np.nan),
+                where=self._base_count[:, None] > 0).ravel()
+            self.n_baseline_invalid_cols = int(np.isnan(self._base_rows).sum())
+            self._base_pending = bool((self._base_count < self.n_baseline).any())
+        if self._base_rows is None or not self._base_pending:
+            return self._base_rows
+        # Partial means are diagnostic only, never feed them to the OD filter.
+        return np.where(np.repeat(self._base_count >= self.n_baseline, 2),
+                        self._base_rows, np.nan)
+
     def _derive_fnirs(self, raw, light_valid=None, new_sample: bool = True):
         """契约路数码值 -> (ΔHbO/ΔHbR µM, ΔOD)；基线未建完返回 None。
 
@@ -2081,26 +2319,17 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                                 od_delta_direct, mbll_batch, default_params)
             # 文档 §3.1：暗电流修正必须在基线之前；基线不是拿未修正的 raw 建的。
             corrected = dark_correct(r)
-            if self._base_rows is None:
-                # 基线只收 flags bit0 的新光学帧；非新帧携带的是同一份最近值，
-                # 收进去会把 1000 SPS 的 EEG 帧当成 fNIRS 样本，基线窗缩水 10 倍。
-                if not new_sample:
-                    return None
-                self._base_buf.append(corrected)
-                if len(self._base_buf) < self.n_baseline:
-                    return None
-                self._base_rows = np.vstack(self._base_buf).mean(axis=0)
-                self._base_buf = []
-                # 基线刚建完：滤波器历史里没有可用的前值，一并作废。
-                self._od_filter.reset()
             mode = default_params().input_mode
+            baseline = self._baseline_for_sample(corrected, light_valid, mode, new_sample)
+            if baseline is None:
+                return None
             if mode == "dod_direct":
                 # 用户 2026-12-04 指定：ΔOD≈(I0-I)/|I0| 线性近似。
                 # 不做 log10、不要求正值；界面/状态栏必须标注非文档口径。
-                od = od_delta_direct(corrected, self._base_rows)
+                od = od_delta_direct(corrected, baseline)
             else:
                 lux = raw_to_lux(r)                  # 暗修正码值 -> 光强
-                od = od_delta(lux, self._base_rows)  # §3.3 ΔOD = log10(I0/I)
+                od = od_delta(lux, baseline)  # §3.3 ΔOD = log10(I0/I)
             # 文档 §3.4/§3.5：因果中值 + 因果滑动平均 + 后向差分运动提示。
             # t_s 用本帧采样时刻(设备时钟优先，见 push_frame 的 t_sample)。
             fres = self._od_filter.push(od, getattr(self, "_t_sampling", None),
@@ -2173,9 +2402,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                         f"（{tag}：全零字段×{self.n_all_zero_raw}，无有效光强变化）")
             if self._base_rows is None:
                 return (f"0{self.fnirs_version} {kind} {tag} 基线 "
-                        f"{len(self._base_buf)}/{self.n_baseline}")
+                        f"{int(self._base_count.max())}/{self.n_baseline}")
         if self._base_rows is None:
-            return f"基线 {len(self._base_buf)}/{self.n_baseline}"
+            return f"基线 {int(self._base_count.max())}/{self.n_baseline}"
         bits = []
         if self.fnirs_version:
             bits.append("原始码当ΔOD直算"
@@ -2218,8 +2447,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             self._slot_placeholder = None
             self._hold_hbo = [float("nan")] * N_FNIRS
             self._hold_hbr = [float("nan")] * N_FNIRS
-            self._base_buf = []
-            self._base_rows = None
+            self._reset_baseline()
             self._od_filter.reset(); self.n_motion = 0; self._last_motion = None
             self._last_od = None
             self._last_hbt = None
@@ -2246,11 +2474,11 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
         self._light_valid = None
         self._slot_real_now = None
         self._slot_placeholder = None
-        if firmware_fnirs and raw is None and not fnirs_new:
+        if firmware_fnirs and not fnirs_new and (raw is None or v04_mode):
             # 无新光学样本的 EEG 帧保留上一份波形；CSV 本帧不写光学采样。
             self._slot_real_now = np.zeros(N_FNIRS, dtype=bool)
             self._slot_placeholder = np.ones(N_FNIRS, dtype=bool)
-        if (firmware_fnirs and raw is not None and
+        elif (firmware_fnirs and raw is not None and
                 (fnirs_new or derive.default_params().input_mode == "dod_direct")):
             values = np.asarray(raw, dtype=float).reshape(contract.N_FNIRS, len(contract.FNIRS_WLS))
             if v04_mode:
@@ -2391,7 +2619,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             hbo = latest[:, 0].tolist()
             hbr = latest[:, 1].tolist()
             self._last_od = None
-        else:
+        elif not (v04_mode and firmware_fnirs and not fnirs_new):
             # 计算在上位机(文档 §1/§3.6)：固件帧与文本帧都走同一条 MBLL 链。
             # 算不出来(基线未建完/坏道/非光强)时 hbo/hbr 保留 NaN，不画、CSV 留空。
             _d = self._derive_fnirs(raw, light_valid=getattr(self, "_light_valid", None),
@@ -2606,7 +2834,7 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             fps_s = f"{self.fs_measured:.1f}Hz" if self.fs_measured else "--Hz"
             # 文本链路没做过折算, 标 μV 就是假信息
             unit = "原始值" if getattr(self, "unit_unknown", False) else "μV"
-            scale = "逐通道自动量程" if self.eeg_scale_auto else f"量程±{self.eeg_scale:g}{unit}"
+            scale = "逐通道自动量程" if self.eeg_scale_auto else (self.cmb_scale.currentText() if "EEG" in self._custom_y or self._group_y.get("EEG") else f"量程±{self.eeg_scale:g}{unit}")
             if self._stack.currentWidget() is self._overlay_page:
                 scale = "叠加共用纵轴"
             head = f"帧率 {fps_s} | 累计帧 {self._recv} | {loss_s} | {scale}"
@@ -2709,12 +2937,14 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
     def reset_buffers(self):
         """换数据源前清空波形与分析状态，避免上一条链路的旧数据混进新曲线。"""
         self._flush_filtered_file()
+        self._reset_baseline()
         self._filter_breaks.clear()
         self._filter_last_time = None
         self._configure_filter(self.filter_cfg)
         self._clear_comparison()
         self._eeg_ring.fill(0)
         self.buf_eeg = self._eeg_ring[:, :self._eeg_ring.shape[1] // 2]
+        self._range_history.clear()
         self._scale_key = None
         self._last_draw = None
         self._draw_times.clear()
@@ -2917,6 +3147,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             if self._follow and draw == getattr(self, "_last_draw", None):
                 return
             self._last_draw = draw
+        for hint in self._gap_hints.values():
+            if hint.isVisible():
+                hint.hide()
         if self._recv == 0 or stale:
             self._clear_comparison()
             for c in self.curves:
@@ -3004,6 +3237,8 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 if recent is not None:
                     base = recent if recent_raw is None else np.hstack((recent, recent_raw))
             self._auto_eeg_scale(visible, base, None if base is view else view)
+        seg_e, compare = self._display_group("EEG", seg_e, compare, overlay)
+        seg_f, _ = self._display_group("fNIRS", seg_f, None, overlay)
         if seg_e is None and seg_f is None:
             self._clear_comparison()
             if self._stack.currentWidget() is self._overlay_page:
@@ -3195,8 +3430,20 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
             plot.setYRange(-0.01, 0.01, padding=0)
             self._hide_ylabels(i)
             return
+        if not self.wave_view and not np.isfinite(y).any():
+            n = self._base_count[i - self.n_eeg]
+            msg = (f"有效基线 {n}/{self.n_baseline}" if self._base_pending and n < self.n_baseline
+                   else "当前窗口无有效浓度，请检查双波长原始码")
+            curve.setData([], [])
+            tip.setText(msg)
+            tip.setPos(float((x[0]+x[-1])/2) if len(x) else 0., 0.)
+            tip.show()
+            plot.setYRange(-0.01, 0.01, padding=0)
+            self._hide_ylabels(i)
+            return
         tip.hide()
         curve.setData(*peak_envelope(x, y, self._draw_width(plot)))
+        self._draw_gap_hint(plot, curve, x, y)
         self._fit_y(plot, i, y)
 
     def _paint_missing(self, plot, curve, tip, i: int, why: str):
@@ -3225,6 +3472,11 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
 
     def _fit_y(self, plot, i: int, y):
         """按这一路可见数据的鲁棒中心/半幅设 Y 范围（与横轴是否手动缩放无关）。"""
+        name = "EEG" if i < self.n_eeg else "fNIRS"
+        if name in self._group_bounds:
+            plot.setYRange(*self._group_bounds[name], padding=0)
+            self._mark_grid_ticks(plot)
+            return
         if not getattr(self, '_scale_due', True):
             return
         if i < self.n_eeg:
@@ -3233,10 +3485,10 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 finite = y[np.isfinite(y)] if rs is None else None
                 mid = rs[0] if rs is not None else (float(np.median(finite)) if finite.size else 0.0)
                 half = self._eeg_scales[i] or self._min_eeg_scale()
-                plot.setYRange(mid - half, mid + half, padding=0)
+                plot.setYRange(*self._stable_bounds(i, mid - half, mid + half), padding=0)
             else:
                 # 手动档: 保持 ±量程 的绝对语义, 不跟随信号漂移
-                plot.setYRange(-self.eeg_scale, self.eeg_scale, padding=0)
+                plot.setYRange(*self._custom_y.get("EEG", (-self.eeg_scale, self.eeg_scale)), padding=0)
         else:
             # 自动档：固件帧按鲁棒分位贴合（历史行为），文本帧固定 ±500。
             # 固定档：绝对 ±量程，不随信号漂移，与 EEG 固定档语义一致。
@@ -3247,9 +3499,9 @@ class Monitor14(EEGWaveMixin, QtWidgets.QMainWindow):
                 # ADC 码和 µM 不能共用 ±10 下限，否则微小浓度变化不足一个像素。
                 floor = 10.0 if self.wave_view else 0.001
                 half = max(rs[1] * 1.1 if rs is not None else 0.0, floor)
-                plot.setYRange(mid - half, mid + half, padding=0)
+                plot.setYRange(*self._stable_bounds(i, mid - half, mid + half), padding=0)
             else:
-                plot.setYRange(-self.fnirs_scale, self.fnirs_scale, padding=0)
+                plot.setYRange(*self._custom_y.get("fNIRS", (-self.fnirs_scale, self.fnirs_scale)), padding=0)
         self._mark_grid_ticks(plot)
 
     def _mark_grid_ticks(self, plot):

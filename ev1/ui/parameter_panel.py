@@ -1,7 +1,7 @@
-"""F5 串口采集参数：设置、独立读回与缓存已验证的配置。"""
+"""F5 共用配置窗口。串口验证工具独立于窗口。"""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+
 import json
 from pathlib import Path
 import re
@@ -16,11 +16,12 @@ from receivers import (LinkError, _open_serial_handle, _stop_optical_until_idle,
                        engineering_reply, read_eeg_config, verify_eeg_config)
 
 
-def _save_profile(rate, gain, mask, leds):
+def _save_profile(rate, gain, mask, leds, **settings):
     root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
     path = root / "config" / "run.json"
     profile = (json.loads(path.read_text(encoding="utf-8")) if path.is_file()
                else contract.load_run_config())
+    profile.update(settings)
     profile.update(eeg_rate_hz=rate, eeg_gain=gain, eeg_channel_mask=mask, optical_led_codes=leds)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = None
@@ -92,117 +93,209 @@ def _run_f5(com, baud, requested=None):
         return False, str(exc), None, log
 
 
+class _FactorSpinBox(QtWidgets.QDoubleSpinBox):
+    def textFromValue(self, value):
+        text = super().textFromValue(value)
+        if self.decimals() and self.locale().decimalPoint() in text:
+            return text.rstrip("0").rstrip(self.locale().decimalPoint())
+        return text
+
+
 class AcquisitionConfigDialog(QtWidgets.QDialog):
-    def __init__(self, com, baud, report, parent=None):
+    def __init__(self, report, parent=None):
         super().__init__(parent)
         self.setObjectName("dialogWindow")
-        self.setWindowTitle(f"F5 采集参数 · {com}")
-        self.resize(690, 510)
-        self.com, self.baud, self.report = com, baud, report
-        self._pool = ThreadPoolExecutor(max_workers=1)
-        self._future = None
-        self._timer = QtCore.QTimer(self)
-        self._timer.timeout.connect(self._collect)
-        self._applying = False
-        config = contract.load_run_config()
-        form = QtWidgets.QFormLayout(self)
+        self.setWindowTitle("F5 共用采集参数")
+        self.report = report
+        self.resize(690, 560)
+        layout = QtWidgets.QVBoxLayout(self)
+        tabs = QtWidgets.QTabWidget()
+        tabs.setObjectName("f5Tabs")
+        tabs.setStyleSheet("""
+            QTabWidget#f5Tabs::pane {
+                background: #07111f;
+                border: 0;
+            }
+            QWidget#f5Page { background: #07111f; }
+            QWidget#f5Page QLabel, QWidget#f5Page QCheckBox { color: #c6dbef; }
+        """)
+        layout.addWidget(tabs)
+        def page(title):
+            panel = QtWidgets.QWidget()
+            panel.setObjectName("f5Page")
+            panel.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+            tabs.addTab(panel, title)
+            return QtWidgets.QFormLayout(panel)
+        form = page("采集与折算")
+        link = page("连接")
+        advanced = page("高级")
+        self.fields = {}
+
+        def add(panel, key, label, default, options=None, limits=None):
+            if options:
+                w = QtWidgets.QComboBox()
+                for text, value in options:
+                    w.addItem(text, value)
+            elif isinstance(default, bool):
+                w = QtWidgets.QCheckBox()
+            elif limits:
+                w = _FactorSpinBox() if isinstance(default, float) else QtWidgets.QSpinBox()
+                if isinstance(default, float):
+                    w.setDecimals(8)
+                w.setRange(*limits)
+            else:
+                w = QtWidgets.QLineEdit()
+            w.setObjectName(key)
+            w.setToolTip(key)
+            self.fields[key] = (w, default)
+            panel.addRow(label, w)
+
+        add(link, "source", "默认数据源", "real", [("设备", "real"), ("文本串口", "text"), ("模拟数据", "sim")])
+        add(link, "proto", "设备协议", "serial", [("二进制串口", "serial"), ("EEG UDP", "udp"), ("TCP 客户端", "tcp-client")])
+        add(link, "protocol", "帧格式", "fw04", [(v,v) for v in ("fw04","fw100","v1","v1r5","compat90")])
+        add(link, "com", "串口（可留空）", "")
+        add(link, "baud", "波特率", 3000000, limits=(1, 2147483647))
+        add(link, "target_ip", "ESP IPv4（可留空）", "")
+        add(link, "host", "TCP 主机 / 监听地址", "0.0.0.0")
+        add(link, "port", "网络端口", 5000, limits=(1,65535))
+        add(advanced, "eeg_channels", "EEG 总通道数（重启）", 4, [(str(n), n) for n in contract.EEG_CHANNEL_CHOICES])
+        advanced.addRow(QtWidgets.QLabel("通道数须与固件帧长一致。通道使能掩码仅用于四路样机。"))
+        add(advanced, "fnirs_rate_hz", "fNIRS 标称采样率 Hz（重启）", 100, limits=(1,10000))
+        add(advanced, "optical_mode", "光学模式", "SEQ", [("顺序 SEQ","SEQ"),("并行 PAR","PAR")])
+        add(advanced, "extra_cols", "CSV 附加姿态和指标列", False)
+        add(advanced, "raw_dump", "启动抓包路径（留空关闭）", "")
+        advanced.addRow(QtWidgets.QLabel("启动抓包会覆盖同名文件，请使用新 .bin 路径或留空。"))
         form.setContentsMargins(16, 16, 16, 16)
         form.setSpacing(10)
         self.rate = QtWidgets.QComboBox()
         self.rate.addItems(["250", "500", "1000"])
-        self.rate.setCurrentText(str(int(config.get("eeg_rate_hz") or 1000)))
         form.addRow("采样率 (SPS)", self.rate)
         self.gain = QtWidgets.QComboBox()
         self.gain.addItems(["1", "2", "4", "6", "8", "12", "24"])
-        self.gain.setCurrentText(str(int(config.get("eeg_gain") or 24)))
         form.addRow("ADS1299 增益", self.gain)
+        add(form, "eeg_preamp_gain", "EEG 前置增益（折算倍数）", 1000.0, limits=(0.00000001,1e8))
+        add(form, "eeg_vref", "ADC 参考电压（V）", 4.5, limits=(0.00000001,100.0))
+        form.addRow(QtWidgets.QLabel("折算参数须与硬件一致，影响 EEG 显示及记录电压。"))
         channels = QtWidgets.QHBoxLayout()
         self.channels = []
-        mask = int(config.get("eeg_channel_mask", 15))
         for i in range(4):
             channel = QtWidgets.QCheckBox(f"EEG{i + 1}")
-            channel.setChecked(bool(mask & (1 << i)))
             self.channels.append(channel)
             channels.addWidget(channel)
         form.addRow("设备通道使能", channels)
         self.leds = []
-        led_codes = config.get("optical_led_codes") or []
-        if (len(led_codes) != 4 or any(not isinstance(pair, list) or len(pair) != 2
-                                      for pair in led_codes)):
-            led_codes = [[0, 0] for _ in range(4)]
-        for i, pair in enumerate(led_codes, 1):
+        for i in range(1, 5):
             row = QtWidgets.QHBoxLayout()
             controls = []
-            for wave, code in enumerate(pair, 1):
+            for wave in (1, 2):
                 spin = QtWidgets.QSpinBox()
                 spin.setRange(0, 63)
-                spin.setValue(code)
                 row.addWidget(QtWidgets.QLabel(f"wave{wave}"))
                 row.addWidget(spin)
                 controls.append(spin)
             self.leds.append(controls)
             form.addRow(f"S{i} LED 电流码", row)
         form.addRow(QtWidgets.QLabel("四板 v04 支持 250 / 500 / 1000 SPS，默认 1000。低速档需新版 CFG 固件。"))
-        form.addRow(QtWidgets.QLabel("LED 验证会短时点亮光源，请在台架上操作。"))
+        form.addRow(QtWidgets.QLabel("所有数据源共用本地配置。保存后重新连接生效，不启动设备。"))
         actions = QtWidgets.QHBoxLayout()
-        actions.setSpacing(10)
-        self.read_btn = QtWidgets.QPushButton("回读设备 EEG 参数")
-        self.apply_btn = QtWidgets.QPushButton("应用、回读并保存")
-        for btn in (self.read_btn, self.apply_btn):
-            btn.setObjectName("engAction")
-            btn.setMinimumHeight(38)
-            btn.setCursor(QtCore.Qt.PointingHandCursor)
-        self.read_btn.clicked.connect(lambda: self._start(False))
-        self.apply_btn.clicked.connect(lambda: self._start(True))
-        actions.addWidget(self.read_btn)
-        actions.addWidget(self.apply_btn)
-        form.addRow(actions)
-        self.log = QtWidgets.QPlainTextEdit()
-        self.log.setReadOnly(True)
-        form.addRow(self.log)
+        for title, callback in (("回读", self._read), ("保存", self._save)):
+            button = QtWidgets.QPushButton(title)
+            button.setObjectName("engAction")
+            button.setMinimumHeight(38)
+            button.setCursor(QtCore.Qt.PointingHandCursor)
+            button.clicked.connect(callback)
+            actions.addWidget(button)
+            if title == "保存":
+                self.save_btn = button
+        layout.addLayout(actions)
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self._read()
 
-    def _set_controls_enabled(self, enabled):
-        for widget in (self.rate, self.gain, self.read_btn, self.apply_btn, *self.channels,
-                       *(spin for pair in self.leds for spin in pair)):
-            widget.setEnabled(enabled)
+    def _read(self):
+        self.save_btn.setEnabled(False)
+        try:
+            self._load_fields()
+        except (ValueError, TypeError, OverflowError) as exc:
+            self.status.setText(f"回读失败，请检查 config/run.json（{exc}）")
 
-    def _start(self, apply):
-        if self._future is not None:
+    def _load_fields(self):
+        cfg = contract.load_run_config()
+        if not cfg:
+            self.status.setText("未读取到共用配置，请检查 config/run.json")
             return
-        requested = None
-        if apply:
-            mask = sum(1 << i for i, widget in enumerate(self.channels) if widget.isChecked())
-            if not mask:
-                self.log.setPlainText("至少启用一个 EEG 通道")
-                return
-            requested = (int(self.rate.currentText()), int(self.gain.currentText()), mask,
-                         [[spin.value() for spin in pair] for pair in self.leds])
-        self._applying = apply
-        self._set_controls_enabled(False)
-        self.log.setPlainText("等待设备回包…")
-        self._future = self._pool.submit(_run_f5, self.com, self.baud, requested)
-        self._timer.start(50)
-
-    def _collect(self):
-        if not self._future.done():
+        for key, (widget, default) in self.fields.items():
+            value = cfg.get(key)
+            if value is None:
+                value = default
+            if isinstance(widget, QtWidgets.QComboBox):
+                if widget.findData(value) < 0:
+                    widget.addItem(str(value), value)
+                widget.setCurrentIndex(widget.findData(value))
+            elif isinstance(widget, QtWidgets.QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QtWidgets.QLineEdit):
+                widget.setText(str(value))
+            else:
+                number = type(default)(value)
+                if not widget.minimum() <= number <= widget.maximum():
+                    raise ValueError(f"{key} 超出范围")
+                widget.setValue(number)
+        for key, combo, default in (("eeg_rate_hz", self.rate, 1000), ("eeg_gain", self.gain, 24)):
+            number = float(cfg.get(key, default))
+            if not number.is_integer() or combo.findText(str(int(number))) < 0:
+                raise ValueError(f"{key} 档位无效")
+            combo.setCurrentText(str(int(number)))
+        mask = int(cfg.get("eeg_channel_mask", 15))
+        if not 1 <= mask <= 15:
+            raise ValueError("四路 EEG 掩码无效")
+        for i, channel in enumerate(self.channels):
+            channel.setChecked(bool(mask & (1 << i)))
+        leds = cfg.get("optical_led_codes") or [[0, 0] for _ in range(4)]
+        if len(leds) != 4 or any(not isinstance(row, list) or len(row) != 2 for row in leds):
+            self.status.setText("LED 配置格式错误，请检查 config/run.json")
             return
-        self._timer.stop()
-        ok, error, actual, lines = self._future.result()
-        self._future = None
-        failure = [f"失败：{error}"] if error else []
-        if error and self._applying and ">>> STOP" in lines:
-            failure.append("未保存本次设置。设备可能已执行前面的命令，请回读确认。")
-        status = "\n".join(lines + failure)
-        if actual:
-            self.rate.setCurrentText(str(actual["selected_rate"]))
-            self.gain.setCurrentText(str(actual["selected_gain"]))
-            for i, channel in enumerate(self.channels):
-                channel.setChecked(bool(actual["selected_mask"] & (1 << i)))
-        self.log.setPlainText(status)
-        self.report(status, ok)
-        self._set_controls_enabled(True)
+        for controls, pair in zip(self.leds, leds):
+            for spin, value in zip(controls, pair):
+                if type(value) is not int or not 0 <= value <= 63:
+                    raise ValueError("LED 电流码应为 0～63 的整数")
+                spin.setValue(value)
+        self.save_btn.setEnabled(True)
+        self.status.setText("已回读本地共用配置")
 
-    def done(self, result):
-        if self._future is None:
-            self._pool.shutdown(wait=False)
-            super().done(result)
+    def _save(self):
+        mask = sum(1 << i for i, ch in enumerate(self.channels) if ch.isChecked())
+        if not mask:
+            self.status.setText("至少启用一个 EEG 通道")
+            return
+        try:
+            from ipaddress import IPv4Address
+            settings = {}
+            for key, (widget, _) in self.fields.items():
+                if isinstance(widget, QtWidgets.QComboBox):
+                    settings[key] = widget.currentData()
+                elif isinstance(widget, QtWidgets.QCheckBox):
+                    settings[key] = widget.isChecked()
+                elif isinstance(widget, QtWidgets.QLineEdit):
+                    settings[key] = widget.text().strip()
+                else:
+                    settings[key] = widget.value()
+            if settings["target_ip"]:
+                IPv4Address(settings["target_ip"])
+            if not settings["host"]:
+                raise ValueError("主机地址不能为空")
+            path = settings["raw_dump"]
+            if path and Path(path).suffix.lower() != ".bin":
+                raise ValueError("抓包路径请使用 .bin 文件")
+            if path and path != contract.load_run_config().get("raw_dump"):
+                if Path(path).exists() or Path(path + ".chunks.txt").exists():
+                    raise ValueError("抓包文件已存在，请选择新文件名")
+            _save_profile(int(self.rate.currentText()), int(self.gain.currentText()), mask,
+                          [[spin.value() for spin in row] for row in self.leds], **settings)
+        except Exception as exc:
+            self.status.setText(f"保存失败 {exc}")
+            self.report(self.status.text(), False)
+            return
+        self.status.setText("已保存。折算参数重连生效，通道数及启动默认项重启生效。")
+        self.report(self.status.text(), True)

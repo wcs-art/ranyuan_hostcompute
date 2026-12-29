@@ -135,3 +135,102 @@ def test_serial_decoder_drains_on_stop():
     finally:
         src.stop()
         device_frame.set_layout(old)
+
+
+@pytest.mark.parametrize("pixels", [724, 1366, 1440])
+def test_no_long_tail_or_duplicate_points(pixels):
+    x = np.arange(10000)
+    y = np.repeat(np.sin(np.arange(1000)), 10)
+    xx, yy = peak_envelope(x, y, pixels)
+    assert xx[0] == 0 and xx[-1] == 9999
+    assert 0 < np.diff(xx).min() <= np.diff(xx).max() <= 2*np.ceil(len(x)/pixels)
+    np.testing.assert_equal(yy, y[xx])
+
+
+def test_multiple_gaps_in_one_bucket():
+    x = np.arange(10000)
+    y = np.ones(10000)
+    y[[3, 7]] = np.nan
+    xx, yy = peak_envelope(x, y, 700)
+    assert {2, 3, 4, 6, 7, 8}.issubset(xx)
+    assert np.isnan(yy).sum() == 2
+
+
+def test_v04_placeholder_holds_display_but_not_real_loss():
+    from monitor_14ch import Monitor14, QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    m = Monitor14()
+    m.timer.stop()
+    m.n_baseline = 2
+    try:
+        def push(seq, new):
+            m.push_frame(seq, [0.]*4, [np.nan]*10, [np.nan]*10,
+                         raw=[100000., 120000.]*10 if new else [0.]*20,
+                         fnirs_version=4, fnirs_new=new, slot_mask=tuple(range(10)) if new else ())
+        push(1, True)
+        push(2, True)
+        push(3, False)
+        assert not m._slot_real_now.any()
+        for buf in (m.buf_hbo, m.buf_hbr):
+            assert np.isfinite(buf[:, 1]).all()
+            np.testing.assert_equal(buf[:, 1], buf[:, 2])
+        push(5, True)
+        assert np.isnan(m.buf_hbo[:, 3]).all()
+    finally:
+        m.close()
+
+
+def test_gap_hints_only_for_bounded_short_optical_gaps():
+    from monitor_14ch import short_optical_gaps
+    x = np.arange(200) / 1000.
+    y = np.arange(200, dtype=float)
+    for start, end in [(0, 4), (10, 20), (30, 40), (50, 101), (130, 140), (190, 200)]:
+        y[start:end] = np.nan
+    before = y.copy()
+    xx, yy = short_optical_gaps(x, y, 1000., [36])
+    np.testing.assert_equal(yy, [9, 20, 129, 140])
+    np.testing.assert_equal(xx, yy/1000.)
+    np.testing.assert_equal(y, before)
+
+
+def test_optical_hint_is_separate_from_measured_curve():
+    from monitor_14ch import Monitor14, QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    m = Monitor14()
+    m.timer.stop()
+    try:
+        m.fs_fnirs = 1000.
+        x = np.arange(100) / 1000.
+        y = np.ones(100)
+        y[30:50] = np.nan
+        for view, curve in [(m.plots[8], m.curves[8]), (m._big, m._big_curve),
+                            (m._overlay_fnirs_vb, m._overlay_curves[8])]:
+            m._draw_gap_hint(view, curve, x, y)
+            hint = m._gap_hints[curve]
+            np.testing.assert_equal(hint.getData()[0], [0.029, 0.05])
+            assert hint.opts["connect"] == "pairs"
+        assert np.isnan(y[30:50]).all()
+    finally:
+        m.close()
+
+
+def test_late_baseline_recovers_independently():
+    from monitor_14ch import Monitor14, QtWidgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    m = Monitor14()
+    m.timer.stop()
+    try:
+        m.n_baseline = 2
+        for seq in range(1, 5):
+            raw = [100000.] * 20
+            raw[9] = -1000. if seq <= 2 else 120000.
+            m.push_frame(seq, [0.]*4, [np.nan]*10, [np.nan]*10, raw=raw,
+                         fnirs_version=4, fnirs_new=True, slot_mask=tuple(range(10)))
+        assert np.isfinite(m.buf_hbo[0, 1:4]).all()
+        assert np.isnan(m.buf_hbo[4, :3]).all()
+        assert np.isfinite(m.buf_hbo[4, 3])
+        assert (m._base_count == 2).all()
+        m.reset_buffers()
+        assert not m._base_count.any() and m._base_rows is None
+    finally:
+        m.close()

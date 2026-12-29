@@ -160,6 +160,17 @@ class RunLog:
             data = np.take(buf[0], np.arange(m._n_fn-count, m._n_fn), mode="wrap")
             valid = data[np.isfinite(data)]
             stats["CH1_" + name] = [float(valid.min()), float(valid.max())] if valid.size else None
+        # 最近 50 个光学采样中的实际 ADC 值。未上报的槽不计入分母。
+        if m.raw_tail and m.fnirs_version:
+            tail = np.asarray(m.raw_tail, dtype=float).reshape(-1, 10, 2)
+            channels = {}
+            for i, pair in enumerate(tail.transpose(1, 0, 2), 1):
+                pair = pair[np.isfinite(pair).all(axis=1)]
+                if len(pair):
+                    channels[str(i)] = dict(样本数=len(pair), 最小值=pair.min(axis=0).tolist(),
+                                            最大值=pair.max(axis=0).tolist(),
+                                            非正数=(pair <= 0).sum(axis=0).tolist())
+            stats["双波长原始码"] = channels
         self.write(event, **stats, 状态=("未采集" if not self.active else "等待数据" if self.stalled or
                    self.last is None else "收帧中"), 本段连续=hms(self.segment),
                    设备=m._device_id, 收帧=m._recv, 丢帧=m._lost, 重复=m._dups,

@@ -74,6 +74,10 @@ class EEGWaveMixin:
         rate = getattr(rx, "eeg_rate_hz", None) or getattr(receiver, "eeg_fs", None)
         self.filter_fs = float(rate or cfg.get("eeg_rate_hz") or 1000)
         mask = getattr(rx, "eeg_channel_mask", cfg.get("eeg_channel_mask")) if real else None
+        profile = getattr(receiver, "f5_profile", None)
+        if profile and getattr(receiver, "proto", "") != "serial":
+            mask = profile.get("eeg_channel_mask", 15)
+            self.filter_fs = float(profile.get("eeg_rate_hz") or self.filter_fs)
         self.filter_active = [mask is None or bool(mask & (1 << i)) for i in range(self.n_eeg)]
         self._filter_breaks.clear()
         self._filter_last_time = None
@@ -146,7 +150,7 @@ class EEGWaveMixin:
         mask = sum(1 << i for i, enabled in enumerate(self.filter_active) if enabled)
         inputs = getattr(getattr(self._receiver, "_rx", None), "eeg_input", None)
         ref = "" if inputs is None else f" REF={int(inputs[0])} RLD={int(inputs[1])}"
-        scale = "逐通道自动" if self.eeg_scale_auto else f"±{self.eeg_scale:g} μV"
+        scale = "逐通道自动" if self.eeg_scale_auto else (self.cmb_scale.currentText() if "EEG" in self._custom_y or self._group_y.get("EEG") else f"±{self.eeg_scale:g} μV")
         self.eegDisplayChanged.emit(
             f"[EEG] 采集配置 MASK={mask:02X}{ref} fs={self.filter_fs:g}Hz "
             f"前置增益={self._preamp:g} 显示={self._voltage_view.currentText()} "
@@ -157,6 +161,7 @@ class EEGWaveMixin:
         self._log_eeg_display()
         self._clear_comparison()
         self._eeg_scales.fill(0)
+        self._range_history.clear()
         self._scale_key = self._last_draw = None
         self._tick(repaint_only=True)
 
